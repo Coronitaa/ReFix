@@ -89,3 +89,7 @@ client_secret_*.json
 *.swp
 *~
 .claude/worktrees/
+
+# Local AI-agent files and audit reports
+.agents/
+anti-slop/
