@@ -111,10 +111,9 @@ EOS_DECLARE_FUNC(EOS_EpicAccountId) EOS_Auth_GetLoggedInAccountByIndex(EOS_HAuth
 }
 
 EOS_DECLARE_FUNC(EOS_ELoginStatus) EOS_Auth_GetLoginStatus(EOS_HAuth Handle, EOS_EpicAccountId LocalUserId) {
-    if (!LocalUserId || LocalUserId == Identity::Get().LocalEaid()) {
-        return ELS::EOS_LS_LoggedIn;
-    }
-    return ELS::EOS_LS_NotLoggedIn;
+    // A null id is never logged in: titles probe with their still empty user id to decide whether to log in.
+    if (!LocalUserId) return ELS::EOS_LS_NotLoggedIn;
+    return LocalUserId == Identity::Get().LocalEaid() ? ELS::EOS_LS_LoggedIn : ELS::EOS_LS_NotLoggedIn;
 }
 
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Auth_GetSelectedAccountId(EOS_HAuth Handle, const EOS_EpicAccountId LocalUserId, EOS_EpicAccountId* OutSelectedAccountId) {

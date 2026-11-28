@@ -120,13 +120,15 @@ void InstallPacketHook() {
                         needRequest = true;
                     }
                 }
-                IncomingPacket p;
-                p.FromPuid   = fromPuid;
-                p.SocketName = socketName;
-                p.Channel    = channel;
-                p.Data.assign(data, data + len);
-                st.QueuedBytes += len;
-                st.Queue.push_back(std::move(p));
+                if (len) {   // an empty one is only the connection request AcceptConnection sends
+                    IncomingPacket p;
+                    p.FromPuid   = fromPuid;
+                    p.SocketName = socketName;
+                    p.Channel    = channel;
+                    p.Data.assign(data, data + len);
+                    st.QueuedBytes += len;
+                    st.Queue.push_back(std::move(p));
+                }
             }
             if (needRequest) {
                 std::string puid = fromPuid, sock = socketName;
@@ -227,12 +229,22 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_P2P_AcceptConnection(EOS_HP2P Handle, const EO
     std::string peer = PuidString(Options->RemoteUserId);
     std::string sock = SocketNameOf(Options->SocketId);
     if (peer.empty()) return ER::EOS_InvalidUser;
+    bool newlyAccepted = false;
     {
         auto& st = State();
         std::lock_guard<std::mutex> lock(st.Mutex);
-        if (!Contains(st.Accepted, peer, sock)) st.Accepted.emplace_back(peer, sock);
+        if (!Contains(st.Accepted, peer, sock)) {
+            st.Accepted.emplace_back(peer, sock);
+            newlyAccepted = true;
+        }
     }
     RFLOG(P2P, "accepted connection from %s on socket '%s'", peer.c_str(), sock.c_str());
+    // Like the real SDK, accepting a peer that has not asked yet asks it: titles open a connection this way
+    // and wait for the other side's request handler before either sends anything.
+    if (newlyAccepted && EnsureOnline()) {
+        InstallPacketHook();
+        LobbyDirectory::Get().SendP2P(peer, sock, 0, nullptr, 0);
+    }
     Dispatcher::Get().Post([peer, sock]() { RaiseConnectionEstablished(peer, sock); });
     return ER::EOS_Success;
 }

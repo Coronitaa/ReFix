@@ -124,6 +124,9 @@ namespace UnrealSteamEmu {
     static bool g_bGameServerInitialized = false;
     static std::recursive_mutex g_emuMutex;
     static std::atomic<bool> g_shuttingDown{ false };
+    // Set once the running Initialize() ends. It can sit in the profile picker for as long as the player takes.
+    static HANDLE g_initDone = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    static DWORD g_initThread = 0;
     static std::atomic<int> g_detachedWorkers{ 0 };
     struct WorkerScope {
         WorkerScope() { g_detachedWorkers.fetch_add(1, std::memory_order_acq_rel); }
@@ -9991,15 +9994,46 @@ namespace UnrealSteamEmu {
         }).detach();
     }
 
+    // Holds a second caller until the first one finishes, still pumping its window messages (it may own the
+    // game window). WM_QUIT is put back for the game.
+    static void WaitForInitialize() {
+        bool quit = false;
+        int quitCode = 0;
+        while (MsgWaitForMultipleObjectsEx(1, &g_initDone, INFINITE, quit ? 0 : QS_ALLINPUT,
+                                           quit ? 0 : MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+            MSG msg;
+            while (!quit && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    quit = true;
+                    quitCode = (int)msg.wParam;
+                } else {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        if (quit) PostQuitMessage(quitCode);
+    }
+
     bool Initialize() {
         g_shuttingDown.store(false, std::memory_order_release);
+        bool owner = false;
         {
             std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
-            if (g_bInitialized) return true;
-            g_bInitialized = true;
-            g_manualCallbackQueue.clear();
-            g_manualServerCallbackQueue.clear();
+            if (!g_bInitialized) {
+                g_bInitialized = owner = true;
+                g_initThread = GetCurrentThreadId();
+                ResetEvent(g_initDone);
+                g_manualCallbackQueue.clear();
+                g_manualServerCallbackQueue.clear();
+            }
         }
+        if (!owner) {
+            // The owner itself gets here when its message pump re-enters the game: it must not wait on itself.
+            if (g_initThread != GetCurrentThreadId()) WaitForInitialize();
+            return g_bInitialized;
+        }
+        struct SignalDone { ~SignalDone() { SetEvent(g_initDone); } } signalDone;
 
         LoadConfig();
 

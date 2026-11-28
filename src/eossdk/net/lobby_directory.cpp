@@ -819,6 +819,8 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
                     (from.Udp.Valid() && kv.second.Udp == from.Udp)) { fromPuid = kv.first; break; }
             }
         }
+        // The answer goes back where this came from: a joiner may reach the host before the host heard of it.
+        RememberAddress(fromPuid, from);
         if (FirstP2PFor("in:" + fromPuid + "/" + socketName))
             RFLOG(P2P, "first packet from %s socket '%s' (%s)", fromPuid.empty() ? "<unknown>" : fromPuid.c_str(),
                   socketName.c_str(), from.Udp.Valid() ? from.Udp.ToString().c_str() : "Steam");
