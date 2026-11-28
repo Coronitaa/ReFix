@@ -330,7 +330,20 @@ EOS_DECLARE_FUNC(void) EOS_P2P_QueryNATType(EOS_HP2P Handle, const EOS_P2P_Query
 EOS_DECLARE_FUNC(EOS_NotificationId) EOS_P2P_AddNotifyPeerConnectionRequest(EOS_HP2P Handle, const EOS_P2P_AddNotifyPeerConnectionRequestOptions* Options, void* ClientData, const EOS_P2P_OnIncomingConnectionRequestCallback ConnectionRequestHandler) {
     EnsureOnline();
     InstallPacketHook();
-    return Dispatcher::Get().Register(NotifyKind::P2PIncomingConnectionRequest, (void*)ConnectionRequestHandler, ClientData);
+    const bool nobodyListened = Dispatcher::Get().Handlers(NotifyKind::P2PIncomingConnectionRequest).empty();
+    const EOS_NotificationId id = Dispatcher::Get().Register(NotifyKind::P2PIncomingConnectionRequest, (void*)ConnectionRequestHandler, ClientData);
+    if (nobodyListened) {
+        // Requests that arrived before anyone listened are still pending: a peer that waits for the answer
+        // sends nothing else that would raise them again.
+        auto& st = State();
+        std::lock_guard<std::mutex> lock(st.Mutex);
+        for (const auto& r : st.Requested) {
+            if (Contains(st.Accepted, r.first, r.second)) continue;
+            const std::string puid = r.first, sock = r.second;
+            Dispatcher::Get().Post([puid, sock]() { RaiseConnectionRequest(puid, sock); });
+        }
+    }
+    return id;
 }
 
 EOS_DECLARE_FUNC(void) EOS_P2P_RemoveNotifyPeerConnectionRequest(EOS_HP2P Handle, EOS_NotificationId NotificationId) {
