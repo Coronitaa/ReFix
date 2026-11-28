@@ -1,6 +1,28 @@
 # ReFix v2.6.6
 
-ReFix v2.6.6 fixes a critical recursive process-spawning loop on Microsoft Store / GDK titles, resolves exit deadlocks that left game and helper processes lingering in Task Manager, extends the `0x800705b4` launch error watchdog to WinGDK game executables, and expands XStore DLC hook detection.
+## What's New Since v2.6.5
+
+ReFix v2.6.6 makes cross-store online play through the emulated Epic Online Services work end to end, fixes Microsoft Store / GDK games hanging on exit or refusing to launch again, and fixes a startup crash and a Steam link drop on some PCs.
+
+---
+
+### Cross-Store Multiplayer (EOS)
+* **Hosting and joining:** `EOS_Auth_GetLoginStatus(NULL)` no longer reports a logged-in user, so titles run their login before creating a lobby instead of failing with an empty user id.
+* **P2P handshake:** `EOS_P2P_AcceptConnection` now asks the other peer for a connection, as the real SDK does, and the host learns the joiner's address from the first packet. Requests that arrive before the game starts listening are delivered when it does.
+
+### Profiles and Startup
+* **Profile picker holds the game:** with a second instance, the game now waits until a profile is picked instead of loading on without one.
+* **Unreal startup crash:** ReFix no longer leaves COM initialised on the game's main thread, which made some games close right after launch.
+
+### Microsoft Store Exit and Relaunch
+* The GDK runtime is closed before the process ends, so the game no longer hangs on exit and the next launch is not refused.
+* The launch watchdog no longer ends the new game's Steam helper.
+
+### Steam Online Services
+* The link stays up on PCs whose Steam client reports no active user in the registry while signed in (it dropped a few seconds after connecting).
+
+### Performance
+* Lighter logging with a size cap, a capped idle server callback queue, fewer background threads and a slower overlay fallback loop.
 
 ---
 
