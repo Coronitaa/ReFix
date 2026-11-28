@@ -1599,6 +1599,7 @@ int Run(int argc, wchar_t** argv) {
     }
     ULONGLONG lastFriends = GetTickCount64(), lastHide = 0, lastDiag = GetTickCount64(), lastAccCheck = GetTickCount64();
     ULONGLONG zeroAccountSince = 0;
+    bool sawRegistryAccount = false;
     const ULONGLONG hideUntil = g_startedSteam ? GetTickCount64() + kKeepSteamInTrayMs : 0;
     while (Wait(2)) {
         g_api.RunCallbacks();
@@ -1623,12 +1624,15 @@ int Run(int argc, wchar_t** argv) {
                 g_quit = true;
             } else if (curAcc == 0) {
                 if (!zeroAccountSince) zeroAccountSince = now;
-                if (!SteamRunning() || (now - zeroAccountSince >= 3500)) {
+                // Current Steam clients can keep ActiveUser at 0 while signed in (see StartSteamAndWait), so 0
+                // means signed out only after the registry has shown this account.
+                if (!SteamRunning() || (sawRegistryAccount && now - zeroAccountSince >= 3500)) {
                     Log("Active Steam account signed out");
                     Post(Writer(kAccountChanged).Put<uint64_t>(0));
                     g_quit = true;
                 }
             } else {
+                sawRegistryAccount = true;
                 zeroAccountSince = 0;
             }
         }
