@@ -10,6 +10,9 @@
 #include "overlay_settings.h"
 #include "overlay_sound_wav.h"
 #include "overlay_ui_appearance.h"
+#include "overlay_ui_blu.h"
+#include "blu_keys.h"
+#include "blu_license.h"
 #include "overlay_ui_settings_sound.h"
 #include "overlay_text.h"
 #include "profile_sync.h"
@@ -167,7 +170,7 @@ bool NavItem(const NavEntry& e, bool active, float width) {
     return clicked;
 }
 
-enum SettingsSection { kGeneral, kNotifications, kSound, kLanguage, kPerformance, kEmulation, kSync, kAppearance };   // App::settingsSection_
+enum SettingsSection { kGeneral, kNotifications, kSound, kLanguage, kPerformance, kEmulation, kSync, kAppearance, kBlu };   // App::settingsSection_
 
 void SyncSection(const char* glyph, const char* text) {
     const ui::Fonts& f = ui::F();
@@ -461,7 +464,8 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                                   { kNotifications, ui::icon::Bell, "Notifications", "Notificaciones" },
                                   { kLanguage, ui::icon::Globe, "Language", "Idioma" } }, 3 },
         { "PERSONALIZATION", "PERSONALIZACIÓN", { { kAppearance, ui::icon::Edit, "Appearance", "Aspecto" },
-                                                  { kSound, ui::icon::Volume, "Sound", "Sonido" } }, 2 },
+                                                  { kSound, ui::icon::Volume, "Sound", "Sonido" },
+                                                  { kBlu, ui::icon::StarFill, "BLU membership", "Membresía BLU" } }, 3 },
         { "GAME", "JUEGO", { { kPerformance, ui::icon::Speed, "Performance", "Rendimiento" },
                              { kEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 2 },
         { "PROFILES", "PERFILES", { { kSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
@@ -704,7 +708,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                               "Estilo, colores y opacidad del overlay. Los cambios se aplican al momento."));
         SyncSection(ui::icon::Star, i18n::T("Style", "Estilo"));
         changed |= DrawStyleBubbles(v);
-        const bool styleAnimates = ui::StyleAt(v.appearance.style).animated;
+        const bool styleAnimates = ui::StyleAt(blu::Gate(v.appearance, blu::Active()).style).animated;
         SyncSection(ui::icon::Speed, i18n::T("Animations", "Animaciones"));
         changed |= SettingRow("animated", i18n::T("Animated effects", "Efectos animados"),
                               i18n::T("Moving light, glitter and glow on styles that have them. Off shows a still frame.",
@@ -717,6 +721,11 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         changed |= DrawOpacitySlider(v);
         break;
     }
+    case kBlu:
+        SectionHeader("ReFix BLU", i18n::T("The membership that unlocks the look and the sounds.",
+                                           "La membresía que desbloquea el aspecto y los sonidos."));
+        if (DrawBluSection()) OpenUrl(blu::kStoreUrl);
+        break;
     case kLanguage: {
         SectionHeader(i18n::T("Language", "Idioma"),
                       i18n::T("Language of the ReFix overlay.",
@@ -754,6 +763,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         break;
     }
     ImGui::EndChild();
+    if (TakeBluRequest()) settingsSection_ = kBlu;
 
     if (restore) {
         settings::MarkDisplayCustomized(false);

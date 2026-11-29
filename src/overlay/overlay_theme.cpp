@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "overlay_theme.h"
+#include "blu_license.h"
 #include "overlay_appearance.h"
 #include "overlay_settings.h"
 #include "overlay_sound.h"
@@ -233,7 +234,10 @@ static void ApplyPalette(const Palette& p) {
 
 float RoundScale() { return CurrentStyle().rounding / 14.0f; }
 
-void ApplyStyle(float scale) { ApplyLook(settings::Get().appearance, scale); }
+void ApplyStyle(float scale) {
+    const Appearance saved = settings::Get().appearance;   // kept as chosen; drawn as the membership allows
+    ApplyLook(blu::Gate(saved, blu::Active()), scale);
+}
 
 void ApplyLook(const Appearance& wanted, float scale) {
     const Appearance look = Sanitize(wanted);

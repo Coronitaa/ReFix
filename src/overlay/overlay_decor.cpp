@@ -163,6 +163,56 @@ void DrawBackdrop(ImDrawList* dl, ImVec2 mn, ImVec2 mx, bool gameHidden) {
     else dl->AddRectFilled(mn, mx, gameHidden ? look.pal->backdropSolid : look.pal->backdrop);
 }
 
+namespace {
+
+// Copies the triangles of `src` into `dst`, cut to a convex outline (ImGui only clips to rectangles).
+void AddClipped(ImDrawList* dst, const ImDrawList& src, const ImVector<ImVec2>& outline) {
+    auto side = [&](ImVec2 p, int e) {   // >= 0: inside edge e (the outline runs clockwise on screen)
+        const ImVec2 a = outline[e], b = outline[(e + 1) % outline.Size];
+        return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    };
+    auto cut = [](const ImDrawVert& a, const ImDrawVert& b, float t) {
+        const ImVec4 ca = ImGui::ColorConvertU32ToFloat4(a.col), cb = ImGui::ColorConvertU32ToFloat4(b.col);
+        ImDrawVert v;
+        v.pos = ImVec2(a.pos.x + (b.pos.x - a.pos.x) * t, a.pos.y + (b.pos.y - a.pos.y) * t);
+        v.uv = ImVec2(a.uv.x + (b.uv.x - a.uv.x) * t, a.uv.y + (b.uv.y - a.uv.y) * t);
+        v.col = ImGui::ColorConvertFloat4ToU32(ImVec4(ca.x + (cb.x - ca.x) * t, ca.y + (cb.y - ca.y) * t,
+                                                      ca.z + (cb.z - ca.z) * t, ca.w + (cb.w - ca.w) * t));
+        return v;
+    };
+    ImVector<ImDrawVert> poly, next;
+    for (const ImDrawCmd& cmd : src.CmdBuffer) {
+        if (!cmd.ElemCount) continue;
+        dst->PushClipRect(ImVec2(cmd.ClipRect.x, cmd.ClipRect.y), ImVec2(cmd.ClipRect.z, cmd.ClipRect.w), true);
+        for (unsigned i = 0; i + 2 < cmd.ElemCount; i += 3) {
+            poly.resize(0);
+            for (int k = 0; k < 3; ++k) poly.push_back(src.VtxBuffer[cmd.VtxOffset + src.IdxBuffer[cmd.IdxOffset + i + k]]);
+            for (int e = 0; e < outline.Size && poly.Size; ++e) {
+                next.resize(0);
+                for (int v = 0; v < poly.Size; ++v) {
+                    const ImDrawVert &a = poly[v], &b = poly[(v + 1) % poly.Size];
+                    const float da = side(a.pos, e), db = side(b.pos, e);
+                    if (da >= 0) next.push_back(a);
+                    if ((da >= 0) != (db >= 0)) next.push_back(cut(a, b, da / (da - db)));
+                }
+                poly.swap(next);
+            }
+            if (poly.Size < 3) continue;
+            dst->PrimReserve((poly.Size - 2) * 3, poly.Size);
+            const unsigned base = dst->_VtxCurrentIdx;
+            for (int v = 2; v < poly.Size; ++v) {
+                dst->PrimWriteIdx((ImDrawIdx)base);
+                dst->PrimWriteIdx((ImDrawIdx)(base + v - 1));
+                dst->PrimWriteIdx((ImDrawIdx)(base + v));
+            }
+            for (const ImDrawVert& v : poly) dst->PrimWriteVtx(v.pos, v.uv, v.col);
+        }
+        dst->PopClipRect();
+    }
+}
+
+} // namespace
+
 // A miniature of style `index` with the given colours: its backdrop in the whole rect, a small panel on top.
 void DrawStylePreview(ImDrawList* dl, ImVec2 mn, ImVec2 mx, int index, ImU32 primary, ImU32 secondary, bool animated) {
     const StyleDef& d = StyleAt(index);
@@ -173,20 +223,29 @@ void DrawStylePreview(ImDrawList* dl, ImVec2 mn, ImVec2 mx, int index, ImU32 pri
     const Palette pal = MakePalette(a);
     LookCtx look = MakeLook(d, pal, primary, secondary, 1.0f, animated && d.animated);
     look.solid = true;
-    dl->PushClipRect(mn, mx, true);
-    if (d.hooks.backdrop) d.hooks.backdrop(dl, mn, mx, look);
-    else dl->AddRectFilled(mn, mx, pal.backdropSolid);
+    // The whole miniature is drawn aside, then cut to the tile's rounded corners (backdrops and shadows reach them).
+    ImDrawList square(ImGui::GetDrawListSharedData());
+    square._ResetForNewFrame();
+    square.PushTextureID(ImGui::GetIO().Fonts->TexID);
+    square.PushClipRect(mn, mx);
+    if (d.hooks.backdrop) d.hooks.backdrop(&square, mn, mx, look);
+    else square.AddRectFilled(mn, mx, pal.backdropSolid);
     const float u = S(1), inset = S(9);
     const ImVec2 p0(mn.x + inset, mn.y + inset * 0.8f), p1(mx.x - inset, mx.y - inset * 0.8f);
     const float r = std::min(S(10) * d.rounding / 14.0f, (p1.y - p0.y) * 0.5f);
-    Paint(dl, p0, p1, (d.panel & ~IM_COL32_A_MASK) | IM_COL32_A_MASK, r, true, false, 1.0f, d, look, false);
+    Paint(&square, p0, p1, (d.panel & ~IM_COL32_A_MASK) | IM_COL32_A_MASK, r, true, false, 1.0f, d, look, false);
     const float x = p0.x + S(8), w = p1.x - p0.x;
-    dl->AddRectFilled(ImVec2(x, p0.y + S(8)), ImVec2(x + w * 0.38f, p0.y + S(8) + 4 * u), d.text, 2 * u);
-    dl->AddRectFilled(ImVec2(x, p0.y + S(16)), ImVec2(x + w * 0.62f, p0.y + S(16) + 3 * u), d.muted, 2 * u);
+    square.AddRectFilled(ImVec2(x, p0.y + S(8)), ImVec2(x + w * 0.38f, p0.y + S(8) + 4 * u), d.text, 2 * u);
+    square.AddRectFilled(ImVec2(x, p0.y + S(16)), ImVec2(x + w * 0.62f, p0.y + S(16) + 3 * u), d.muted, 2 * u);
     const float by = p1.y - S(8) - S(11);
-    dl->AddRectFilled(ImVec2(x, by), ImVec2(x + w * 0.34f, by + S(11)), primary, S(6));
-    dl->AddCircleFilled(ImVec2(p1.x - S(14), by + S(5.5f)), S(4), secondary, 12);
-    dl->PopClipRect();
+    square.AddRectFilled(ImVec2(x, by), ImVec2(x + w * 0.34f, by + S(11)), primary, S(6));
+    square.AddCircleFilled(ImVec2(p1.x - S(14), by + S(5.5f)), S(4), secondary, 12);
+    const float corner = S(kPreviewRounding);
+    ImDrawList outline(ImGui::GetDrawListSharedData());
+    outline._ResetForNewFrame();
+    outline.PathRect(mn, mx, corner);
+    AddClipped(dl, square, outline._Path);
+    dl->AddRect(mn, mx, IM_COL32(255, 255, 255, 28), corner);   // anti-aliases the cut edge
 }
 
 } // namespace refix::overlay::ui

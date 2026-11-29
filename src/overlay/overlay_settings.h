@@ -71,6 +71,7 @@ struct ResolutionOption {
 // Host thread (UI). Loaded on first use.
 const Values& Get();
 void Set(const Values& v);           // saves at once
+void ApplyEntitlements();            // after the BLU membership changed (also done by Get and Set)
 bool HasSavedDisplay();              // true once the user explicitly saved/customized display settings
 void MarkDisplayCustomized(bool customized);
 bool ApplyDisplayToWindow(HWND gameHwnd, const Values& v); // applies DisplayMode + WindowWidth/Height at runtime

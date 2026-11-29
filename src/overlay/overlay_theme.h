@@ -152,6 +152,7 @@ void ToastCard(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 fill, float roundin
 // The style's full-screen backdrop over [min, max]: draw it on the background list before the panels, only while the
 // overlay is open. `gameHidden`: the game was minimised, paint the opaque base.
 void DrawBackdrop(ImDrawList* dl, ImVec2 min, ImVec2 max, bool gameHidden);
+constexpr float kPreviewRounding = 10.0f;   // corner radius of a style preview, before UI scale
 // A miniature of style `index` (its backdrop plus a small panel) in the given colours (settings: the style picker).
 void DrawStylePreview(ImDrawList* dl, ImVec2 min, ImVec2 max, int index, ImU32 primary, ImU32 secondary, bool animated);
 

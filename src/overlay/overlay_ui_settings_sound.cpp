@@ -3,6 +3,8 @@
 #define NOMINMAX
 #endif
 #include "overlay_ui_settings_sound.h"
+#include "overlay_ui_blu.h"
+#include "blu_license.h"
 #include "overlay_i18n.h"
 #include "overlay_sound_packs.h"
 #include "overlay_theme.h"
@@ -271,15 +273,22 @@ bool DrawSoundPacks(settings::Values& v) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     bool changed = false;
     std::string pick;
+    const bool member = blu::Active();
+    const std::string shown = blu::GatePack(v.soundPack, member);
     for (int i = 0; i < total; ++i) {
         const ImVec2 pos(origin.x + (i % perRow) * (tileW + gap), origin.y + (i / perRow) * (tileH + gap));
         if (i < (int)packs.size()) {
             const snd::PackInfo& p = packs[i];
             bool demo = false;
             const std::string tip = i18n::T(p.descEn.c_str(), p.descEs.c_str());
-            if (PackTile(p.id.c_str(), PackIcon(p), i18n::T(p.nameEn.c_str(), p.nameEs.c_str()), v.soundPack == p.id, pos, tip.c_str(), &demo,
-                         snd::DemoRunning(p.id)) && v.soundPack != p.id)
-                pick = p.id;
+            const bool allowed = blu::PackAllowed(p.id, member);
+            if (PackTile(p.id.c_str(), PackIcon(p), i18n::T(p.nameEn.c_str(), p.nameEs.c_str()), shown == p.id, pos, tip.c_str(), &demo,
+                         snd::DemoRunning(p.id)) && shown != p.id) {
+                if (allowed) pick = p.id;
+                else RequestBlu();
+            }
+            if (!allowed)   // bottom of the icon bubble: the corner above holds the "try" button
+                DrawBluBadge(ImGui::GetWindowDrawList(), ImVec2(pos.x + tileW * 0.5f + ui::S(14), pos.y + ui::S(44)));
             if (demo) {
                 if (snd::DemoRunning(p.id)) snd::StopDemo();
                 else snd::PlayDemo(p.id);
@@ -298,7 +307,7 @@ bool DrawSoundPacks(settings::Values& v) {
         QueuePreview(snd::Cue::Select);
         changed = true;
     }
-    if (snd::IsBuiltinPackId(v.soundPack)) {
+    if (snd::IsBuiltinPackId(shown)) {
         ImGui::Dummy(ImVec2(0, ui::S(4)));
         DrawListenList();
     }

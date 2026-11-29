@@ -1,6 +1,6 @@
-// See overlay_sound.h. Played on the overlay's own waveOut stream (not PlaySound, which is one sound per process
-// and would cut a game's PlaySound). The device is opened on the first cue. PlaySound/waveOut have no volume,
-// so the volume is applied to the samples when a cue is built.
+// See overlay_sound.h. Played on the overlay's own WASAPI stream in its own audio session, so muting the game
+// while the overlay is open never mutes the overlay's cues. The device is opened on the first cue. The volume is
+// applied to the samples when a cue is built.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -12,17 +12,24 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <audiopolicy.h>
+#include <combaseapi.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace refix::overlay::sound {
 namespace {
 
 constexpr ULONGLONG kMoveGapMs = 45;
+// The overlay's own audio session (and grouping id, which is how SetProcessAudioMute tells it from the game's).
+constexpr GUID kSessionId = { 0x7c1f0a52, 0x9d3e, 0x4b8a, { 0xa1, 0x6f, 0x2e, 0x54, 0xc9, 0x80, 0x3b, 0x17 } };
+constexpr REFERENCE_TIME kStreamLength = (REFERENCE_TIME)((kMaxCustomSeconds + 1.0f) * 10000000);   // holds any cue whole
 
 std::mutex g_mu;                      // Play can come from the UI thread and from the settings screen
 std::atomic<bool> g_enabled{true};
@@ -31,15 +38,45 @@ std::string g_pack = "soft";
 int g_volume = 100;
 std::array<std::vector<int16_t>, kCueCount> g_cache;   // only the active pack, filled cue by cue
 std::array<bool, kCueCount> g_built{};
-HWAVEOUT g_out = nullptr;
-bool g_openFailed = false;
-WAVEHDR g_hdr{};
-bool g_hdrPrepared = false;
+IAudioClient* g_client = nullptr;
+IAudioRenderClient* g_render = nullptr;
+std::wstring g_deviceId;   // the device the stream was opened on: a new default device reopens it
 ULONGLONG g_lastMove = 0;
 
+void StopStream() {
+    if (!g_client) return;
+    g_client->Stop();
+    g_client->Reset();
+}
+
+void CloseDevice() {
+    StopStream();
+    if (g_render) { g_render->Release(); g_render = nullptr; }
+    if (g_client) { g_client->Release(); g_client = nullptr; }
+    g_deviceId.clear();
+}
+
+IMMDevice* DefaultDevice() {
+    // Keeps a multithreaded apartment alive without joining it from the caller's thread (a game thread may need STA).
+    static CO_MTA_USAGE_COOKIE mta = nullptr;
+    if (!mta) CoIncrementMTAUsage(&mta);
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IMMDevice* device = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&enumerator))) {
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) device = nullptr;
+        enumerator->Release();
+    }
+    return device;
+}
+
 bool EnsureDevice() {
-    if (g_out) return true;
-    if (g_openFailed) return false;
+    IMMDevice* device = DefaultDevice();
+    if (!device) { CloseDevice(); return false; }   // no audio device: stay silent
+    LPWSTR raw = nullptr;
+    const std::wstring id = SUCCEEDED(device->GetId(&raw)) ? raw : L"";
+    CoTaskMemFree(raw);
+    if (g_client && id == g_deviceId) { device->Release(); return true; }
+    CloseDevice();
     WAVEFORMATEX fmt{};
     fmt.wFormatTag = WAVE_FORMAT_PCM;
     fmt.nChannels = 1;
@@ -47,21 +84,26 @@ bool EnsureDevice() {
     fmt.wBitsPerSample = 16;
     fmt.nBlockAlign = 2;
     fmt.nAvgBytesPerSec = kRate * 2;
-    if (waveOutOpen(&g_out, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-        g_out = nullptr;
-        g_openFailed = true;   // no audio device: stay silent
-        return false;
+    HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&g_client);
+    device->Release();
+    if (SUCCEEDED(hr))
+        hr = g_client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                                  kStreamLength, 0, &fmt, &kSessionId);
+    if (SUCCEEDED(hr)) hr = g_client->GetService(__uuidof(IAudioRenderClient), (void**)&g_render);
+    if (FAILED(hr)) { CloseDevice(); return false; }
+    IAudioSessionControl* session = nullptr;
+    if (SUCCEEDED(g_client->GetService(__uuidof(IAudioSessionControl), (void**)&session))) {
+        session->SetGroupingParam(&kSessionId, nullptr);
+        session->SetDisplayName(L"ReFix Overlay", nullptr);
+        session->Release();
     }
+    g_deviceId = id;
     return true;
 }
 
-// Stops what is playing and frees every built buffer (the stream points into them). Lock held.
+// Stops what is playing and frees every built buffer. Lock held.
 void DropBuffers() {
-    if (g_out) {
-        waveOutReset(g_out);
-        if (g_hdrPrepared) waveOutUnprepareHeader(g_out, &g_hdr, sizeof(g_hdr));
-        g_hdrPrepared = false;
-    }
+    StopStream();
     for (std::vector<int16_t>& b : g_cache) std::vector<int16_t>().swap(b);
     g_built.fill(false);
 }
@@ -83,17 +125,24 @@ const std::vector<int16_t>& Buffer(Cue cue) {
     return g_cache[i];
 }
 
-// Starts `pcm` on our stream (it must stay alive until the next call). Lock held.
+// Starts `pcm` on our stream (it is copied into it). Lock held.
 void EmitPcm(const std::vector<int16_t>& pcm) {
-    if (pcm.empty() || !EnsureDevice()) return;
-    // One cue at a time on our stream: the new one replaces whatever is still fading out.
-    waveOutReset(g_out);
-    if (g_hdrPrepared) waveOutUnprepareHeader(g_out, &g_hdr, sizeof(g_hdr));
-    g_hdr = WAVEHDR{};
-    g_hdr.lpData = (LPSTR)pcm.data();
-    g_hdr.dwBufferLength = (DWORD)(pcm.size() * sizeof(int16_t));
-    g_hdrPrepared = waveOutPrepareHeader(g_out, &g_hdr, sizeof(g_hdr)) == MMSYSERR_NOERROR;
-    if (g_hdrPrepared) waveOutWrite(g_out, &g_hdr, sizeof(g_hdr));
+    if (pcm.empty()) return;
+    for (int attempt = 0; attempt < 2; ++attempt) {   // the second try is for a lost device
+        if (!EnsureDevice()) return;
+        // One cue at a time on our stream: the new one replaces whatever is still fading out.
+        StopStream();
+        UINT32 capacity = 0;
+        BYTE* data = nullptr;
+        if (SUCCEEDED(g_client->GetBufferSize(&capacity))) {
+            const UINT32 frames = (UINT32)std::min<size_t>(pcm.size(), capacity);
+            if (SUCCEEDED(g_render->GetBuffer(frames, &data))) {
+                memcpy(data, pcm.data(), frames * sizeof(int16_t));
+                if (SUCCEEDED(g_render->ReleaseBuffer(frames, 0)) && SUCCEEDED(g_client->Start())) return;
+            }
+        }
+        CloseDevice();
+    }
 }
 
 void Emit(Cue cue) {
@@ -113,29 +162,18 @@ constexpr ULONGLONG kDemoMinGapMs = 350, kDemoStallMs = 1500;
 std::string g_demoPack;
 int g_demoStep = 0;
 ULONGLONG g_demoNext = 0;
-std::vector<int16_t> g_demoPcm;   // the stream points into it until the next step replaces it
 
 void StopDemoLocked() {
     if (g_demoPack.empty()) return;
     g_demoPack.clear();
-    if (g_out) {
-        waveOutReset(g_out);
-        if (g_hdrPrepared) waveOutUnprepareHeader(g_out, &g_hdr, sizeof(g_hdr));
-        g_hdrPrepared = false;
-    }
-    std::vector<int16_t>().swap(g_demoPcm);   // RAM back
+    StopStream();
 }
 
 void DemoStepLocked() {
-    std::vector<int16_t> next = Build(g_demoPack, kDemoCues[g_demoStep]);
+    const std::vector<int16_t> next = Build(g_demoPack, kDemoCues[g_demoStep]);
     const ULONGLONG ms = (ULONGLONG)next.size() * 1000 / kRate;
-    if (g_out) {
-        waveOutReset(g_out);
-        if (g_hdrPrepared) waveOutUnprepareHeader(g_out, &g_hdr, sizeof(g_hdr));
-        g_hdrPrepared = false;
-    }
-    g_demoPcm = std::move(next);
-    if (!g_forcedOff && g_volume > 0) EmitPcm(g_demoPcm);
+    StopStream();
+    if (!g_forcedOff && g_volume > 0) EmitPcm(next);
     g_demoNext = GetTickCount64() + std::max(kDemoMinGapMs, ms + 120);   // let a cue finish before the next
     if (++g_demoStep >= kDemoSteps) g_demoStep = -1;   // -1: the last one is playing, then stop
 }
@@ -211,7 +249,8 @@ void TickDemo() {
 }
 
 
-void SetProcessAudioMute(bool mute) {
+bool SetProcessAudioMute(bool mute) {
+    bool found = false;
     // Balanced: this can run on the game's own thread (from SteamAPI_Init). A COM apartment left behind there made
     // games that later ask that thread for an STA (Unreal's CoInitializeEx check at startup) quit at once.
     const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -236,10 +275,12 @@ void SetProcessAudioMute(bool mute) {
                             IAudioSessionControl2* session2 = nullptr;
                             if (SUCCEEDED(session->QueryInterface(__uuidof(IAudioSessionControl2), (void**)&session2)) && session2) {
                                 DWORD pid = 0;
-                                if (SUCCEEDED(session2->GetProcessId(&pid)) && pid == myPid) {
+                                GUID group{};
+                                const bool ours = SUCCEEDED(session->GetGroupingParam(&group)) && IsEqualGUID(group, kSessionId);
+                                if (!ours && SUCCEEDED(session2->GetProcessId(&pid)) && pid == myPid) {
                                     ISimpleAudioVolume* vol = nullptr;
                                     if (SUCCEEDED(session->QueryInterface(__uuidof(ISimpleAudioVolume), (void**)&vol)) && vol) {
-                                        vol->SetMute(mute ? TRUE : FALSE, nullptr);
+                                        found = SUCCEEDED(vol->SetMute(mute ? TRUE : FALSE, nullptr)) || found;
                                         vol->Release();
                                     }
                                 }
@@ -257,6 +298,7 @@ void SetProcessAudioMute(bool mute) {
         enumerator->Release();
     }
     if (SUCCEEDED(comInit)) CoUninitialize();
+    return found;
 }
 
 } // namespace refix::overlay::sound

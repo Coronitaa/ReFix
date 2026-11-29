@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "overlay_settings.h"
+#include "blu_license.h"
 #include "overlay_appearance_store.h"
 #include "overlay_sound.h"
 #include "overlay_sound_wav.h"
@@ -75,7 +76,7 @@ void LoadSoundValues(const std::wstring& ini) {
     for (const wchar_t* c = buf; *c && *c < 128; ++c) id += (char)*c;
     g_values.soundPack = sound::IsValidPackId(id) ? id : "soft";
     g_values.soundVolume = std::clamp(ReadInt(ini, kSection, L"SoundVolume", 100), 0, 100);
-    sound::SetPack(g_values.soundPack);
+    sound::SetPack(blu::GatePack(g_values.soundPack, blu::Active()));
     sound::SetVolume(g_values.soundVolume);
 }
 
@@ -111,6 +112,7 @@ const Values& Get() {
             const int v = ReadBool(ini, kSection, k.name);
             if (v >= 0) g_values.*k.field = v == 1;
         }
+        blu::Init(profiles::RootDir());
         LoadSoundValues(ini);
         LoadAppearanceValues(ini);
         int beh = ReadInt(ini, kSection, L"OpenBehavior", (int)GameOpenBehavior::KeepActive);
@@ -178,8 +180,12 @@ void Set(const Values& v) {
     WritePrivateProfileStringW(dispSec.c_str(), L"WindowWidth", std::to_wstring(v.windowWidth).c_str(), ini.c_str());
     WritePrivateProfileStringW(dispSec.c_str(), L"WindowHeight", std::to_wstring(v.windowHeight).c_str(), ini.c_str());
     sound::SetEnabled(v.uiSounds);
-    sound::SetPack(v.soundPack);
+    ApplyEntitlements();
     sound::SetVolume(v.soundVolume);
+}
+
+void ApplyEntitlements() {   // the saved pack is kept; without BLU a members-only one is not played
+    sound::SetPack(blu::GatePack(Get().soundPack, blu::Active()));
 }
 
 bool ApplyDisplayToWindow(HWND gameHwnd, const Values& v) {

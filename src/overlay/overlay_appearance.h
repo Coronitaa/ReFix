@@ -91,7 +91,7 @@ struct Appearance {
     bool animated = true;
     uint32_t primary = 0;
     uint32_t secondary = 0;
-    int backdropOpacity = 100;   // percent, kMinBackdropOpacity..100: the full-screen backdrop
+    int backdropOpacity = 60;    // percent, kMinBackdropOpacity..100: the full-screen backdrop
     int cardOpacity = 100;       // percent, kMinCardOpacity..100: the big cards (elements and modals keep readable floors)
 };
 constexpr int kMinBackdropOpacity = 0;

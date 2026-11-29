@@ -46,7 +46,7 @@ Appearance LoadAppearance(const std::wstring& ini) {
     a.style = std::max(0, StyleIndexFromSaved(ReadText(ini, L"Style", 48).c_str()));
     const int legacy = ReadPercent(ini, L"Opacity");
     const int backdrop = ReadPercent(ini, L"BackdropOpacity"), card = ReadPercent(ini, L"CardOpacity");
-    a.backdropOpacity = backdrop != kAbsent ? backdrop : legacy != kAbsent ? legacy : 100;
+    a.backdropOpacity = backdrop != kAbsent ? backdrop : legacy != kAbsent ? legacy : a.backdropOpacity;
     a.cardOpacity = card != kAbsent ? card : legacy != kAbsent ? legacy : 100;
     const std::string anim = ReadText(ini, L"Animations", 8);
     a.animated = anim.empty() || anim == "1" || _stricmp(anim.c_str(), "true") == 0;

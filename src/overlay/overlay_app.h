@@ -289,6 +289,7 @@ private:
     std::deque<Toast> toasts_;
     bool welcomed_ = false;
     ULONGLONG lastNvidiaCheck_ = 0;
+    bool audioRestored_ = false;   // the game's audio session was unmuted once after start
     ULONGLONG lastRegAccCheck_ = 0;
     uint32_t lastRegAccount_ = 0;
     bool regAccInit_ = false;

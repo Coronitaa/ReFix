@@ -1,6 +1,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "blu_license.h"
 #include "overlay_host.h"
 #include "overlay_gamepad.h"
 #include "overlay_theme.h"
@@ -847,6 +848,12 @@ bool InitThread() {
 }
 
 void MaybeRescale(const GameWindow& gw) {
+    static bool member = blu::Active();
+    if (blu::Active() != member) {   // activated or expired while playing
+        member = !member;
+        settings::ApplyEntitlements();
+        ui::ApplyStyle(ui::F().scale);
+    }
     const float want = ScaleFor(&gw);
     if (std::fabs(want - ui::F().scale) < 0.01f) return;
     ui::BuildFonts(want);

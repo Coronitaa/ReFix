@@ -597,6 +597,8 @@ void App::Frame(const host::GameWindow& game, ImVec2 viewport) {
     if (now - lastNvidiaCheck_ >= kNvidiaCheckMs) {
         lastNvidiaCheck_ = now;
         SetNvidiaOverlayHidden(settings::Get().blockReflex && game.foreground);
+        // Windows remembers a mute: a game closed while muted starts muted, and its session may not exist yet in Begin().
+        if (!audioRestored_ && !overlayOpen_) audioRestored_ = sound::SetProcessAudioMute(false);
     }
     if (started_) {
         Refresh(game);

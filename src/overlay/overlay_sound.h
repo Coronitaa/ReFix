@@ -43,6 +43,7 @@ void PlayDemo(const std::string& packId);
 void StopDemo();
 bool DemoRunning(const std::string& packId = "");   // "" = any pack
 void TickDemo();
-void SetProcessAudioMute(bool mute);
+// Mutes / unmutes the game's audio session (never the overlay's own). True when a session of the game was found.
+bool SetProcessAudioMute(bool mute);
 
 } // namespace refix::overlay::sound

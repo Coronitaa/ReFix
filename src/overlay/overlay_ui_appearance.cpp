@@ -2,6 +2,8 @@
 #define NOMINMAX
 #endif
 #include "overlay_ui_appearance.h"
+#include "overlay_ui_blu.h"
+#include "blu_license.h"
 #include "overlay_color_presets.h"
 #include "overlay_i18n.h"
 #include "overlay_theme.h"
@@ -50,7 +52,7 @@ bool StyleTile(int index, ImVec2 p0, float width, bool selected, const ui::Appea
     if (hover && !selected) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     const ImVec2 p1(p0.x + width, p0.y + h);
     ui::DrawStylePreview(dl, p0, p1, index, ui::PrimaryOf(a), ui::SecondaryOf(a), a.animated);
-    const float ring = ui::S(3), r = ui::S(10) * ui::StyleAt(index).rounding / 14.0f + ring;
+    const float ring = ui::S(3), r = ui::S(ui::kPreviewRounding) + ring;
     if (selected) dl->AddRect(Offset(p0, -ring, -ring), Offset(p1, ring, ring), ui::color::Accent, r, 0, ui::S(2));
     else if (hover) dl->AddRect(Offset(p0, -ring, -ring), Offset(p1, ring, ring), ui::Fade(ui::color::Text, 0.35f), r, 0, ui::S(1.5f));
     const ui::StyleDef& d = ui::StyleAt(index);
@@ -59,6 +61,7 @@ bool StyleTile(int index, ImVec2 p0, float width, bool selected, const ui::Appea
     dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + (width - ts.x) * 0.5f, p1.y + ui::S(8)),
                 selected ? ui::color::Accent : (hover ? ui::color::Text : ui::color::Muted), name);
     if (selected) CheckBadge(dl, Offset(p1, -ui::S(6), ui::S(6) - h), ui::S(10));
+    if (!blu::StyleAllowed(index, blu::Active())) DrawBluBadge(dl, ImVec2(p1.x - ui::S(5), p0.y + ui::S(5)));
     return clicked && !selected;
 }
 
@@ -218,13 +221,19 @@ bool DrawStyleBubbles(settings::Values& v) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const int count = ui::StyleCount();
     bool changed = false;
+    const bool member = blu::Active();
+    const ui::Appearance shown = blu::Gate(v.appearance, member);
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + ui::S(4)));
     const ImVec2 start = ImGui::GetCursorScreenPos();
     for (int i = 0; i < count; ++i) {
         const ImVec2 p0(start.x + (i % cols) * (width + gap), start.y + (i / cols) * rowH);
-        if (StyleTile(i, p0, width, v.appearance.style == i, v.appearance)) {
-            v.appearance.style = i;
-            changed = true;
+        if (StyleTile(i, p0, width, shown.style == i, v.appearance)) {
+            if (blu::StyleAllowed(i, member)) {
+                v.appearance.style = i;
+                changed = true;
+            } else {
+                RequestBlu();
+            }
         }
     }
     ImGui::SetCursorScreenPos(ImVec2(origin.x, start.y + ((count + cols - 1) / cols) * rowH));
@@ -233,6 +242,12 @@ bool DrawStyleBubbles(settings::Values& v) {
 }
 
 bool DrawAppearanceColors(settings::Values& v) {
+    if (!blu::Active()) {
+        ui::TextColored(ui::color::Muted, i18n::T("Your own colours are part of ReFix BLU.",
+                                                  "Elegir tus colores es parte de ReFix BLU."));
+        if (ui::SecondaryButton(i18n::T("Unlock with BLU", "Desbloquear con BLU"))) RequestBlu();
+        return false;
+    }
     ui::Appearance& a = v.appearance;
     const ui::StyleDef& d = ui::StyleAt(a.style);
     bool changed = PresetRow(a, a.primary ? a.primary : d.primary, a.secondary ? a.secondary : d.secondary);

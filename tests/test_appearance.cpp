@@ -303,11 +303,41 @@ static std::wstring TempIni(const wchar_t* name) {
     return path;
 }
 
+// The style tiles of the picker are rounded: no backdrop triangle may reach into the square corners.
+static void CheckPreviewCorners() {
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1920, 1080);
+    unsigned char* px = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&px, &w, &h);
+    ImGui::NewFrame();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImVec2 mn(100, 100), mx(260, 190);
+    const float r = S(kPreviewRounding);
+    for (int i = 0; i < StyleCount(); ++i) {
+        const int before = dl->IdxBuffer.Size;
+        DrawStylePreview(dl, mn, mx, i, StyleAt(i).primary, StyleAt(i).secondary, true);
+        assert(dl->IdxBuffer.Size > before);
+        for (const ImDrawCmd& cmd : dl->CmdBuffer)
+            for (unsigned k = 0; k < cmd.ElemCount; ++k) {
+                if ((int)(cmd.IdxOffset + k) < before) continue;
+                const ImVec2 p = dl->VtxBuffer[cmd.VtxOffset + dl->IdxBuffer[cmd.IdxOffset + k]].pos;
+                const float dx = std::max({ mn.x + r - p.x, p.x - (mx.x - r), 0.0f });
+                const float dy = std::max({ mn.y + r - p.y, p.y - (mx.y - r), 0.0f });
+                assert(std::sqrt(dx * dx + dy * dy) <= r + 1.25f);   // 1px of anti-aliasing fringe
+            }
+    }
+    ImGui::EndFrame();
+    ImGui::DestroyContext();
+}
+
 static void CheckStore() {
     // No file: defaults.
     std::wstring ini = TempIni(L"refix_test_appearance_a.ini");
     Appearance a = LoadAppearance(ini);
-    assert(a.style == 0 && a.animated && a.backdropOpacity == 100 && a.cardOpacity == 100 && a.primary == 0 && a.secondary == 0);
+    assert(a.style == 0 && a.animated && a.backdropOpacity == 60 && a.cardOpacity == 100 && a.primary == 0 && a.secondary == 0);
 
     // Round trip, and the old single key is gone afterwards.
     Appearance want;
@@ -379,7 +409,9 @@ int main() {
 
     // Classic is the overlay's original look and the default.
     assert(Appearance().style == 0 && !StyleAt(0).hooks.backdrop && StyleAt(0).metrics.plainBorder && !StyleAt(0).animated);
-    const Palette classic = MakePalette(Appearance());
+    Appearance full;   // the original look: nothing dimmed (the default dims the backdrop to 60%)
+    full.backdropOpacity = 100;
+    const Palette classic = MakePalette(full);
     assert(classic.accent == Rgba(43, 212, 164) && classic.panel == Rgba(18, 22, 29, 242) && classic.backdrop == Rgba(6, 9, 14, 235));
     assert(classic.accentHover == Rgba(72, 227, 182) && classic.accentInk == Rgba(6, 37, 28) && classic.switchOff == Rgba(58, 66, 80));
 
@@ -407,7 +439,7 @@ int main() {
     assert(animated == StyleCount() - 2);
 
     // The card slider thins the cards but never the modals; the backdrop slider only the backdrop.
-    Appearance half;
+    Appearance half = full;
     half.cardOpacity = 50;
     const Palette h = MakePalette(half);
     assert(Alpha(h.panel) < Alpha(classic.panel) && Alpha(h.panel) > 100 && h.panelModal == classic.panelModal && h.backdrop == classic.backdrop);
@@ -438,6 +470,7 @@ int main() {
 
     CheckRegistry();
     CheckHooks();
+    CheckPreviewCorners();
     CheckShapes();
     CheckScopes();
     CheckStore();
