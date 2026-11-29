@@ -8,7 +8,7 @@
 
 param(
     [string]$OutDir = "",
-    [string]$Version = "2.6.6"
+    [string]$Version = "2.7.0"
 )
 
 $ErrorActionPreference = "Stop"
