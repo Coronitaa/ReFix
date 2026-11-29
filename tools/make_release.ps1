@@ -41,7 +41,7 @@ function Copy-Into([string]$relative) {
 }
 
 # Entry points
-foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "DLC_Unlocker.bat", "ReFix.ini", "LICENSE") { Copy-Into $f }
+foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "ReFix.ini", "LICENSE") { Copy-Into $f }
 
 # Game mods AutoDeploy installs from the catalog without downloading them
 Get-ChildItem -LiteralPath (Join-Path $repo "refix_mods") -File | Where-Object { $_.Extension -in ".tsv", ".rfmod" } |

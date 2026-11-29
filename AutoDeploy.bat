@@ -229,7 +229,7 @@ echo:
 set "ONLINE_MODE_CHOICE=1"
 :: Unattended deploys pick the product with REFIX_DEPLOY_MODE=1 (Mixed: LAN + Online), 2 (Offline LAN) or 3 (Online Legacy)
 if not "%REFIX_DEPLOY_MODE%"=="" set "ONLINE_MODE_CHOICE=%REFIX_DEPLOY_MODE%"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "ONLINE_MODE_CHOICE=Select Option [1-3] (Default: 1): "
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "ONLINE_MODE_CHOICE=Select Option [1-2] (Default: 1): "
 if "%ONLINE_MODE_CHOICE%"=="" set "ONLINE_MODE_CHOICE=1"
 
 :: ONLINE_MODE_NAME drives the prompts ("goldberg" = a LAN product, "valve" = Online Legacy); HELPER_MODE tells
@@ -329,7 +329,7 @@ echo:
 set "OVERLAY_CHOICE=1"
 :: Unattended deploys: REFIX_OVERLAY_MODE=1/2/3 or refix/steam/none
 if not "%REFIX_OVERLAY_MODE%"=="" set "OVERLAY_CHOICE=%REFIX_OVERLAY_MODE%"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "OVERLAY_CHOICE=Select Option [1-3] (Default: 1): "
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "OVERLAY_CHOICE=Select Option [1-2] (Default: 1): "
 set "OVERLAY_MODE=refix"
 if "%OVERLAY_CHOICE%"=="2" set "OVERLAY_MODE=steam"
 if /i "%OVERLAY_CHOICE%"=="steam" set "OVERLAY_MODE=steam"
@@ -344,7 +344,7 @@ set "CUSTOM_PUBLIC_IP="
 set "FIREWALL_AUTO_APPLY=false"
 
 :: ====================================================================
-:: DLC Selection Prompt (All, None, or Custom)
+:: DLC Selection Prompt (All or None)
 :: ====================================================================
 echo:
 echo ====================================================================
@@ -353,10 +353,9 @@ echo ====================================================================
 echo:
 echo  [1] Unlock ALL DLCs (Universal auto-unlock mode)
 echo  [2] Unlock NO DLCs (Lock all DLCs)
-echo  [3] Choose specific DLCs (Steam Store catalog or manual IDs)
 echo:
 set "DLC_CHOICE=1"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "DLC_CHOICE=Select Option [1-3] (Default: 1): "
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "DLC_CHOICE=Select Option [1-2] (Default: 1): "
 if "%DLC_CHOICE%"=="" set "DLC_CHOICE=1"
 
 set "DLC_MODE=all"
@@ -365,30 +364,6 @@ set "DLCS=all"
 if "%DLC_CHOICE%"=="2" (
     set "DLC_MODE=none"
     set "DLCS=none"
-)
-if "%DLC_CHOICE%"=="3" goto DLC_CUSTOM_SELECT
-goto AFTER_DLC_SELECT
-
-:DLC_CUSTOM_SELECT
-set "DLC_MODE=custom"
-set "TMP_DLC_OUT=%TEMP%\refix_dlc_sel_%RANDOM%.txt"
-if exist "%BIN_DIR%\select_dlcs.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\select_dlcs.ps1" -AppId "%REAL_APPID%" -GameName "%GAME_NAME%" -OutputFile "%TMP_DLC_OUT%"
-    if exist "%TMP_DLC_OUT%" (
-        set "DLC_MODE_SET="
-        for /f "usebackq delims=" %%L in ("%TMP_DLC_OUT%") do (
-            if not defined DLC_MODE_SET (
-                set "DLC_MODE=%%L"
-                set "DLC_MODE_SET=1"
-            ) else (
-                set "DLCS=%%L"
-            )
-        )
-        set "DLC_MODE_SET="
-        del "%TMP_DLC_OUT%" >nul 2>&1
-    )
-) else (
-    set /p "DLCS=Enter DLC AppIDs [Comma-separated, e.g. 12345,67890]: "
 )
 
 :AFTER_DLC_SELECT
