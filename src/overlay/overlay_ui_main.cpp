@@ -123,8 +123,7 @@ bool CanJoin(const PlayerRow& r, uint64_t localLobby) {
 void App::DrawOverlay(ImVec2 viewport) {
     // A fullscreen game that minimised when we took the focus leaves the desktop behind: hide it.
     const bool gameHidden = host::CurrentGame().minimized;
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), viewport,
-                                                  gameHidden ? ui::color::BackdropSolid : ui::color::Backdrop);
+    ui::DrawBackdrop(ImGui::GetBackgroundDrawList(), ImVec2(0, 0), viewport, gameHidden);
     // Soft top band so the bar reads over bright games.
     ImGui::GetBackgroundDrawList()->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(viewport.x, ui::S(160)),
                                                             IM_COL32(0, 0, 0, 90), IM_COL32(0, 0, 0, 90),
@@ -222,8 +221,7 @@ void App::DrawTopBar(ImVec2 viewport) {
     // Left: game title.
     const ImVec2 barMin(m, m);
     const ImVec2 barMax(viewport.x - m, m + h);
-    dl->AddRectFilled(barMin, barMax, ui::color::Panel, ui::S(12));
-    dl->AddRect(barMin, barMax, ui::color::Border, ui::S(12));
+    ui::DrawPanel(dl, barMin, barMax, ui::color::Panel, ui::S(12) * ui::RoundScale(), false);
     const std::string title = gameTitle_.empty() ? i18n::T("Game", "Juego") : ToUtf8(gameTitle_);
     const float cy = m + h * 0.5f;
     // The game's own icon in the circle; the joystick when its exe has none.
@@ -330,7 +328,7 @@ void App::DrawCommunity(ImVec2 pos, float width) {
         const bool hover = ImGui::IsItemHovered();
         ImGui::PopID();
         if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        dl->AddRectFilled(p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(10));
+        ui::DrawElement(dl, p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(10));
         if (hover) dl->AddRect(p0, p1, ui::Fade(ui::color::Accent, 0.55f), ui::S(10));
         TextAt(dl, ui::F().heading, ImVec2(p0.x + ui::S(12), p0.y + ui::S(10)), ui::color::Accent, kLinks[i].glyph);
         ImGui::PushFont(ui::F().caption);
@@ -471,7 +469,7 @@ void App::DrawPlayerRow(const PlayerRow& row, float width, bool pickerStyle) {
     ImGui::PushID((int)p.port);
 
     const bool hover = ImGui::IsMouseHoveringRect(p0, p1) && ImGui::IsWindowHovered();
-    dl->AddRectFilled(p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(12));
+    ui::DrawElement(dl, p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(12));
     if (highlight_ == p.steamId) {
         dl->AddRect(p0, p1, ui::color::Accent, ui::S(12), 0, ui::S(1.5f));
         ImGui::SetScrollHereY(0.3f);
@@ -644,7 +642,7 @@ void App::DrawToasts(ImVec2 viewport, bool ownWindow) {
         ImGui::PushID(index);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, a);
 
-        if (t.kind != Toast::Kind::Achievement) ui::Card(dl, p0, p1, ui::Fade(ui::color::PanelRaised, a), 14.0f);   // draws its own
+        if (t.kind != Toast::Kind::Achievement) ui::ToastCard(dl, p0, p1, ui::Fade(ui::color::PanelRaised, a), 14.0f);   // draws its own
         if (t.kind != Toast::Kind::Achievement)
             dl->AddRectFilled(ImVec2(p0.x, p0.y + ui::S(14)), ImVec2(p0.x + ui::S(3), p1.y - ui::S(14)),
                               ui::Fade(invite ? ui::color::Invite : ui::color::Accent, a), ui::S(2));

@@ -696,7 +696,7 @@ void ApplyMode(Mode m, const GameWindow& gw) {
             SetFocus(g_hwnd);
             ClipCursor(nullptr);
         }
-    } else if (m == Mode::Overlay || m == Mode::Dialog) {
+    } else if ((m == Mode::Overlay || m == Mode::Dialog) && IsWindowEnabled(g_hwnd)) {   // disabled: its file picker is up
         const bool needFg = fg != g_hwnd;
         const bool needFocus = GetFocus() != g_hwnd && !IsChild(g_hwnd, GetFocus());
         if (needFg && fgOurs && (justShown || IsOurProcessWindow(fg))) {

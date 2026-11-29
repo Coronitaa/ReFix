@@ -2,6 +2,8 @@
 #define NOMINMAX
 #endif
 #include "overlay_theme.h"
+#include "overlay_appearance.h"
+#include "overlay_settings.h"
 #include "overlay_sound.h"
 #include "refix_icons_font.h"
 #include "../imgui/imgui_internal.h"
@@ -134,9 +136,9 @@ bool StyledButton(const char* label, ImVec2 size, bool enabled, ImU32 fill, ImU3
     const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float r = S(10);
-    const ImU32 bg = !enabled ? IM_COL32(30, 35, 44, 255) : held ? Darken(hover, 0.82f) : hovered ? hover : fill;
-    dl->AddRectFilled(mn, mx, bg, r);
-    if (!enabled) dl->AddRect(mn, mx, IM_COL32(255, 255, 255, 14), r);
+    const ImU32 bg = !enabled ? color::Row : held ? Darken(hover, 0.82f) : hovered ? hover : fill;
+    DrawControl(dl, mn, mx, bg, r);
+    if (!enabled) dl->AddRect(mn, mx, Fade(color::Text, 0.06f), r);
     else if (border) dl->AddRect(mn, mx, hovered ? Alpha(color::Text, 0.22f) : border, r);
     const float maxW = (std::max)(0.0f, mx.x - mn.x - S(16));
     if (natural.x > maxW) text = Ellipsize(text, maxW);
@@ -200,19 +202,58 @@ void BuildFonts(float scale) {
     io.Fonts->Build();
 }
 
-void ApplyStyle(float scale) {
+static void ApplyPalette(const Palette& p) {
+    color::Backdrop = p.backdrop;
+    color::BackdropSolid = p.backdropSolid;
+    color::Panel = p.panel;
+    color::PanelRaised = p.raised;
+    color::PanelModal = p.panelModal;
+    color::Popup = p.popup;
+    color::Row = p.row;
+    color::RowHover = p.rowHover;
+    color::Frame = p.frame;
+    color::Chip = p.chip;
+    color::SwitchOff = p.switchOff;
+    color::Border = p.border;
+    color::Text = p.text;
+    color::Muted = p.muted;
+    color::Faint = p.faint;
+    color::Accent = p.accent;
+    color::AccentHover = p.accentHover;
+    color::AccentInk = p.accentInk;
+    color::AccentSoft = p.accentSoft;
+    color::AccentLine = p.accentLine;
+    color::Secondary = p.secondary;
+    // Status colours are text on the panels: styles with hard-ink light panels (Brutalist) get darker twins that read on them.
+    color::Star = p.inkStatus ? IM_COL32(140, 84, 0, 255) : IM_COL32(255, 192, 70, 255);
+    color::Danger = p.inkStatus ? IM_COL32(190, 24, 24, 255) : IM_COL32(255, 107, 107, 255);
+    color::Online = p.inkStatus ? IM_COL32(0, 112, 64, 255) : IM_COL32(43, 212, 164, 255);
+    color::InGame = p.inkStatus ? IM_COL32(18, 70, 200, 255) : IM_COL32(90, 169, 255, 255);
+}
+
+float RoundScale() { return CurrentStyle().rounding / 14.0f; }
+
+void ApplyStyle(float scale) { ApplyLook(settings::Get().appearance, scale); }
+
+void ApplyLook(const Appearance& wanted, float scale) {
+    const Appearance look = Sanitize(wanted);
+    SetCurrent(look);
+    const Palette pal = MakePalette(look);
+    ApplyPalette(pal);
+    const StyleDef& d = CurrentStyle();
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
-    style.WindowRounding = 14.0f;
-    style.ChildRounding = 12.0f;
-    style.FrameRounding = 10.0f;
-    style.PopupRounding = 12.0f;
-    style.GrabRounding = 8.0f;
-    style.ScrollbarRounding = 8.0f;
-    style.TabRounding = 8.0f;
+    const float r = d.rounding;
+    style.WindowRounding = r;
+    style.ChildRounding = r * 12.0f / 14.0f;
+    style.FrameRounding = r * 10.0f / 14.0f;
+    style.PopupRounding = r * 12.0f / 14.0f;
+    style.GrabRounding = r * 8.0f / 14.0f;
+    style.ScrollbarRounding = r * 8.0f / 14.0f;
+    style.TabRounding = r * 8.0f / 14.0f;
     style.WindowBorderSize = 0.0f;
     style.ChildBorderSize = 0.0f;
-    style.PopupBorderSize = 1.0f;
+    style.PopupBorderSize = d.metrics.plainBorder ? 1.0f : 0.0f;   // decorated styles draw their own border
     style.FrameBorderSize = 0.0f;
     style.WindowPadding = ImVec2(20, 20);
     style.FramePadding = ImVec2(12, 9);
@@ -226,11 +267,11 @@ void ApplyStyle(float scale) {
     c[ImGuiCol_TextDisabled] = v(color::Faint);
     c[ImGuiCol_WindowBg] = v(color::Panel);
     c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = v(color::PanelRaised);
+    c[ImGuiCol_PopupBg] = v(color::Popup);
     c[ImGuiCol_Border] = v(color::Border);
-    c[ImGuiCol_FrameBg] = v(IM_COL32(10, 13, 18, 255));
-    c[ImGuiCol_FrameBgHovered] = v(IM_COL32(14, 18, 25, 255));
-    c[ImGuiCol_FrameBgActive] = v(IM_COL32(14, 18, 25, 255));
+    c[ImGuiCol_FrameBg] = v(color::Frame);
+    c[ImGuiCol_FrameBgHovered] = v(Lighten(color::Frame, 0.02f));
+    c[ImGuiCol_FrameBgActive] = v(Lighten(color::Frame, 0.02f));
     c[ImGuiCol_Button] = v(color::Row);
     c[ImGuiCol_ButtonHovered] = v(color::RowHover);
     c[ImGuiCol_ButtonActive] = v(color::RowHover);
@@ -239,11 +280,12 @@ void ApplyStyle(float scale) {
     c[ImGuiCol_HeaderActive] = v(color::RowHover);
     c[ImGuiCol_CheckMark] = v(color::Accent);
     c[ImGuiCol_SliderGrab] = v(color::Accent);
+    c[ImGuiCol_SliderGrabActive] = v(color::AccentHover);
     c[ImGuiCol_TextSelectedBg] = v(Alpha(color::Accent, 0.35f));
     c[ImGuiCol_NavCursor] = v(color::Accent);
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ScrollbarGrab] = v(IM_COL32(255, 255, 255, 40));
-    c[ImGuiCol_ScrollbarGrabHovered] = v(IM_COL32(255, 255, 255, 70));
+    c[ImGuiCol_ScrollbarGrab] = v(pal.light ? IM_COL32(0, 0, 0, 70) : IM_COL32(255, 255, 255, 40));
+    c[ImGuiCol_ScrollbarGrabHovered] = v(pal.light ? IM_COL32(0, 0, 0, 110) : IM_COL32(255, 255, 255, 70));
     c[ImGuiCol_Separator] = v(color::Border);
     c[ImGuiCol_ModalWindowDimBg] = v(IM_COL32(0, 0, 0, 120));
     style.ScaleAllSizes(scale);
@@ -340,6 +382,50 @@ void GlyphCentered(ImDrawList* dl, ImFont* font, float size, ImVec2 center, ImU3
     dl->AddText(font, size, ImVec2(std::round(center.x - mid.x), std::round(center.y - mid.y)), col, glyph);
 }
 
+SliderState SliderRow(const char* id, const char* label, int& value, int lo, int hi) {
+    const Fonts& f = F();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float width = ImGui::GetContentRegionAvail().x, pad = S(14), trackH = S(6), knobR = S(9);
+    const float sliderH = knobR * 2 + S(4);
+    const float h = pad * 2 + f.strong->FontSize + S(8) + sliderH;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + width, p0.y + h);
+    DrawPanel(dl, p0, p1, color::Row, S(12), false);
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, p0.y + pad), color::Text, label);
+    const std::string pct = std::to_string(value) + "%";
+    const float pw = f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, pct.c_str()).x;
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p1.x - pad - pw, p0.y + pad), color::Accent, pct.c_str());
+
+    // ImGui's slider does the input (mouse, keyboard, controller); it is drawn invisible and painted over.
+    const ImVec2 s0(p0.x + pad, p0.y + pad + f.strong->FontSize + S(8));
+    const float sw = width - pad * 2;
+    ImGui::SetCursorScreenPos(s0);
+    ImGui::SetNextItemWidth(sw);
+    for (ImGuiCol c : { ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive, ImGuiCol_SliderGrab,
+                        ImGuiCol_SliderGrabActive })
+        ImGui::PushStyleColor(c, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, (sliderH - ImGui::GetFontSize()) * 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, knobR * 2);
+    SliderState st;
+    st.changed = ImGui::SliderInt(id, &value, lo, hi, "", ImGuiSliderFlags_AlwaysClamp);
+    st.active = ImGui::IsItemActive();
+    st.released = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(5);
+    const bool hot = st.active || ImGui::IsItemHovered() || ImGui::IsItemFocused();
+
+    const float t = hi > lo ? (float)(value - lo) / (float)(hi - lo) : 0.0f;
+    const float cy = s0.y + sliderH * 0.5f, x0 = s0.x + knobR, x1 = s0.x + sw - knobR, kx = x0 + (x1 - x0) * t;
+    dl->AddRectFilled(ImVec2(x0, cy - trackH * 0.5f), ImVec2(x1, cy + trackH * 0.5f), Fade(color::Text, 0.14f), trackH);
+    dl->AddRectFilled(ImVec2(x0, cy - trackH * 0.5f), ImVec2(kx, cy + trackH * 0.5f), color::Accent, trackH);
+    if (hot) dl->AddCircleFilled(ImVec2(kx, cy), knobR + S(4), Fade(color::Accent, 0.22f), 32);
+    dl->AddCircleFilled(ImVec2(kx, cy), knobR, color::Accent, 32);
+    dl->AddCircleFilled(ImVec2(kx, cy), knobR * 0.42f, color::AccentInk, 24);
+
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
+    ImGui::Dummy(ImVec2(0, 0));
+    return st;
+}
+
 void Tooltip(const char* text) {
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) return;
     if (g_tooltipsAbove) {
@@ -368,7 +454,7 @@ bool IconButton(const char* id, const char* glyph, const char* tooltip, ImU32 ti
         dl->AddCircleFilled(c, d * 0.5f, hovered ? Alpha(tint, held ? 0.32f : 0.22f) : Alpha(tint, 0.10f), 32);
         if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     } else {
-        dl->AddCircle(c, d * 0.5f - 0.5f, IM_COL32(255, 255, 255, 18), 32, 1.0f);
+        dl->AddCircle(c, d * 0.5f - 0.5f, Fade(color::Text, 0.07f), 32, 1.0f);
     }
     GlyphCentered(dl, F().body, d * 0.48f, c, enabled ? tint : color::Faint, glyph);
     return Clicked(clicked);
@@ -382,8 +468,8 @@ void Keycap(const char* text) {
     const ImVec2 max(pos.x + ts.x + pad.x * 2, pos.y + ts.y + pad.y * 2);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(ImVec2(pos.x, pos.y + S(2)), ImVec2(max.x, max.y + S(2)), IM_COL32(0, 0, 0, 90), S(6));
-    dl->AddRectFilled(pos, max, IM_COL32(48, 56, 70, 255), S(6));
-    dl->AddRect(pos, max, IM_COL32(255, 255, 255, 30), S(6));
+    dl->AddRectFilled(pos, max, color::Chip, S(6));
+    dl->AddRect(pos, max, Fade(color::Text, 0.12f), S(6));
     dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), color::Text, text);
     ImGui::Dummy(ImVec2(max.x - pos.x, max.y - pos.y + S(2)));
     ImGui::PopFont();
@@ -399,23 +485,14 @@ float KeycapAt(ImDrawList* dl, ImVec2 leftCenter, const char* text, float alpha)
     const ImVec2 pos(leftCenter.x, leftCenter.y - h * 0.5f);
     const ImVec2 max(pos.x + ts.x + padX * 2, pos.y + h);
     dl->AddRectFilled(ImVec2(pos.x, pos.y + S(2)), ImVec2(max.x, max.y + S(2)), Fade(IM_COL32(0, 0, 0, 90), alpha), S(6));
-    dl->AddRectFilled(pos, max, Fade(IM_COL32(48, 56, 70, 255), alpha), S(6));
-    dl->AddRect(pos, max, Fade(IM_COL32(255, 255, 255, 30), alpha), S(6));
+    dl->AddRectFilled(pos, max, Fade(color::Chip, alpha), S(6));
+    dl->AddRect(pos, max, Fade(Fade(color::Text, 0.12f), alpha), S(6));
     dl->AddText(font, font->FontSize, ImVec2(pos.x + padX, leftCenter.y - ts.y * 0.5f), Fade(color::Text, alpha), text);
     return max.x - pos.x;
 }
 
 void Card(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 fill, float rounding) {
-    const float r = S(rounding);
-    for (int i = 3; i >= 1; --i) {
-        const float o = S(3.0f * i);
-        dl->AddRectFilled(ImVec2(min.x - o * 0.3f, min.y + o * 0.2f), ImVec2(max.x + o * 0.3f, max.y + o),
-                          IM_COL32(0, 0, 0, 22), r + o);
-    }
-    dl->AddRectFilled(min, max, fill, r);
-    dl->AddRect(min, max, color::Border, r, 0, 1.0f);
-    // Light catch on the top edge.
-    dl->AddLine(ImVec2(min.x + r, min.y + 0.5f), ImVec2(max.x - r, min.y + 0.5f), IM_COL32(255, 255, 255, 18));
+    DrawPanel(dl, min, max, fill, S(rounding) * RoundScale(), true);
 }
 
 void TextColored(ImU32 col, const char* text) {
@@ -490,6 +567,7 @@ bool BeginCenteredModal(const char* id, float width) {
     const bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                                               ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleVar();
+    if (open) WindowDecor();
     return open;
 }
 

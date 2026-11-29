@@ -2,7 +2,9 @@
 #define NOMINMAX
 #endif
 #include "overlay_settings.h"
+#include "overlay_appearance_store.h"
 #include "overlay_sound.h"
+#include "overlay_sound_wav.h"
 #include "profile_store.h"
 
 #include <windows.h>
@@ -65,6 +67,27 @@ int ReadInt(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, int
     return (int)GetPrivateProfileIntW(sec, key, def, ini.c_str());
 }
 
+// Sound pack and volume: the file only ever holds a valid id and a 0..100 volume; anything else loads as the default.
+void LoadSoundValues(const std::wstring& ini) {
+    wchar_t buf[32] = {};
+    GetPrivateProfileStringW(kSection, L"SoundPack", L"soft", buf, 32, ini.c_str());
+    std::string id;
+    for (const wchar_t* c = buf; *c && *c < 128; ++c) id += (char)*c;
+    g_values.soundPack = sound::IsValidPackId(id) ? id : "soft";
+    g_values.soundVolume = std::clamp(ReadInt(ini, kSection, L"SoundVolume", 100), 0, 100);
+    sound::SetPack(g_values.soundPack);
+    sound::SetVolume(g_values.soundVolume);
+}
+
+void SaveSoundValues(const std::wstring& ini) {
+    const std::string& id = g_values.soundPack;
+    WritePrivateProfileStringW(kSection, L"SoundPack", std::wstring(id.begin(), id.end()).c_str(), ini.c_str());
+    WritePrivateProfileStringW(kSection, L"SoundVolume", std::to_wstring(std::clamp(g_values.soundVolume, 0, 100)).c_str(), ini.c_str());
+}
+
+void LoadAppearanceValues(const std::wstring& ini) { g_values.appearance = ui::LoadAppearance(ini); }
+void SaveAppearanceValues(const std::wstring& ini) { ui::SaveAppearance(ini, g_values.appearance); }
+
 std::string FindReFixIni() {
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
@@ -88,6 +111,8 @@ const Values& Get() {
             const int v = ReadBool(ini, kSection, k.name);
             if (v >= 0) g_values.*k.field = v == 1;
         }
+        LoadSoundValues(ini);
+        LoadAppearanceValues(ini);
         int beh = ReadInt(ini, kSection, L"OpenBehavior", (int)GameOpenBehavior::KeepActive);
         if (beh >= 0 && beh <= 2) g_values.openBehavior = static_cast<GameOpenBehavior>(beh);
         int sc = ReadInt(ini, kSection, L"Shortcut", (int)OverlayShortcut::ShiftTab);
@@ -140,6 +165,8 @@ void Set(const Values& v) {
     CreateDirectoryW(profiles::RootDir().c_str(), nullptr);
     const std::wstring ini = Ini();
     for (const Key& k : kKeys) WritePrivateProfileStringW(kSection, k.name, (v.*k.field) ? L"1" : L"0", ini.c_str());
+    SaveSoundValues(ini);
+    SaveAppearanceValues(ini);
     WritePrivateProfileStringW(kSection, L"OpenBehavior", std::to_wstring((int)v.openBehavior).c_str(), ini.c_str());
     WritePrivateProfileStringW(kSection, L"Shortcut", std::to_wstring((int)v.shortcut).c_str(), ini.c_str());
     const std::wstring gameSec = DisplaySectionForGame();
@@ -151,6 +178,8 @@ void Set(const Values& v) {
     WritePrivateProfileStringW(dispSec.c_str(), L"WindowWidth", std::to_wstring(v.windowWidth).c_str(), ini.c_str());
     WritePrivateProfileStringW(dispSec.c_str(), L"WindowHeight", std::to_wstring(v.windowHeight).c_str(), ini.c_str());
     sound::SetEnabled(v.uiSounds);
+    sound::SetPack(v.soundPack);
+    sound::SetVolume(v.soundVolume);
 }
 
 bool ApplyDisplayToWindow(HWND gameHwnd, const Values& v) {

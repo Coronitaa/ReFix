@@ -41,13 +41,14 @@ void App::DrawWebModal(ImVec2 viewport) {
     ImGui::SetNextWindowSize(size);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(12));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Panel);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelModal);
     const bool open = ImGui::BeginPopupModal("##web", nullptr,
                                              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                                  ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
     if (!open) return;
+    ui::WindowDecor();
 
     const ui::Fonts& f = ui::F();
     ImDrawList* dl = ImGui::GetWindowDrawList();

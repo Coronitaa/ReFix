@@ -58,39 +58,41 @@ std::string SystemIconFontPath();
 const wchar_t* GdiIconFamily(bool* isMdl2);
 
 namespace color {
+// The `inline` ones follow the player's look (ApplyStyle rewrites them, UI thread only) and start as Classic.
+// The status colours (Invite .. SyncPending) never change.
 // Dark background scrims for overlay immersion without obstructing gameplay context
-constexpr ImU32 Backdrop = IM_COL32(6, 9, 14, 235);
-constexpr ImU32 BackdropSolid = IM_COL32(8, 11, 16, 250);
+inline ImU32 Backdrop = IM_COL32(6, 9, 14, 235);
+inline ImU32 BackdropSolid = IM_COL32(8, 11, 16, 250);
 // Structural card and panel surfaces providing clear depth elevation
-constexpr ImU32 Panel = IM_COL32(18, 22, 29, 242);
-constexpr ImU32 PanelRaised = IM_COL32(26, 31, 40, 255);
+inline ImU32 Panel = IM_COL32(18, 22, 29, 242);
+inline ImU32 PanelRaised = IM_COL32(26, 31, 40, 255);
 // Table and list rows with deliberate interactive hover states
-constexpr ImU32 Row = IM_COL32(28, 34, 44, 255);
-constexpr ImU32 RowHover = IM_COL32(36, 43, 55, 255);
+inline ImU32 Row = IM_COL32(28, 34, 44, 255);
+inline ImU32 RowHover = IM_COL32(36, 43, 55, 255);
 // Subtle border token separating visual layers without harsh contrast
-constexpr ImU32 Border = IM_COL32(255, 255, 255, 22);
+inline ImU32 Border = IM_COL32(255, 255, 255, 22);
 // High-legibility foreground text meeting WCAG AA standards (>7:1 on dark)
-constexpr ImU32 Text = IM_COL32(232, 237, 244, 255);
+inline ImU32 Text = IM_COL32(232, 237, 244, 255);
 // Secondary text for labels and non-critical descriptions (>4.5:1 ratio)
-constexpr ImU32 Muted = IM_COL32(140, 150, 165, 255);
+inline ImU32 Muted = IM_COL32(140, 150, 165, 255);
 // Low-emphasis token reserved for disabled items and dividers
-constexpr ImU32 Faint = IM_COL32(90, 100, 114, 255);
+inline ImU32 Faint = IM_COL32(90, 100, 114, 255);
 // Primary brand mint-green accent color for active interactive elements
-constexpr ImU32 Accent = IM_COL32(43, 212, 164, 255);
-constexpr ImU32 AccentHover = IM_COL32(72, 227, 182, 255);
-constexpr ImU32 AccentInk = IM_COL32(6, 37, 28, 255);
-constexpr ImU32 AccentSoft = IM_COL32(43, 212, 164, 34);    // selected item fill (settings sidebar, choices)
-constexpr ImU32 AccentLine = IM_COL32(43, 212, 164, 110);   // its outline
+inline ImU32 Accent = IM_COL32(43, 212, 164, 255);
+inline ImU32 AccentHover = IM_COL32(72, 227, 182, 255);
+inline ImU32 AccentInk = IM_COL32(6, 37, 28, 255);
+inline ImU32 AccentSoft = IM_COL32(43, 212, 164, 34);    // selected item fill (settings sidebar, choices)
+inline ImU32 AccentLine = IM_COL32(43, 212, 164, 110);   // its outline
 // Contextual blue for invites and network discovery
 constexpr ImU32 Invite = IM_COL32(90, 169, 255, 255);
 // Gold accent for high-value items, passes, and achievements
-constexpr ImU32 Star = IM_COL32(255, 192, 70, 255);
+inline ImU32 Star = IM_COL32(255, 192, 70, 255);
 // High-visibility coral-red for destructive operations and warning modals
-constexpr ImU32 Danger = IM_COL32(255, 107, 107, 255);
+inline ImU32 Danger = IM_COL32(255, 107, 107, 255);
 // WCAG AA compliant muted text against dark crimson backgrounds (>4.5:1 ratio)
 constexpr ImU32 DangerMuted = IM_COL32(240, 185, 190, 255);
-constexpr ImU32 Online = IM_COL32(43, 212, 164, 255);
-constexpr ImU32 InGame = IM_COL32(90, 169, 255, 255);
+inline ImU32 Online = IM_COL32(43, 212, 164, 255);
+inline ImU32 InGame = IM_COL32(90, 169, 255, 255);
 // Steam's own friend colours, so the friends list reads like Steam's.
 constexpr ImU32 SteamOnline = IM_COL32(87, 203, 222, 255);
 constexpr ImU32 SteamInGame = IM_COL32(144, 186, 60, 255);
@@ -98,6 +100,13 @@ constexpr ImU32 SteamOffline = IM_COL32(137, 137, 137, 255);
 constexpr ImU32 SteamBlue = IM_COL32(23, 29, 37, 255);
 constexpr ImU32 SyncOk = IM_COL32(76, 201, 112, 255);
 constexpr ImU32 SyncPending = IM_COL32(255, 159, 67, 255);
+// More of the look: second accent, popups/modals (never thinner than ~88%), text fields, keycaps, switches.
+inline ImU32 Secondary = IM_COL32(90, 169, 255, 255);
+inline ImU32 PanelModal = IM_COL32(18, 22, 29, 242);
+inline ImU32 Popup = IM_COL32(26, 31, 40, 255);
+inline ImU32 Frame = IM_COL32(10, 13, 18, 255);
+inline ImU32 Chip = IM_COL32(48, 56, 70, 255);
+inline ImU32 SwitchOff = IM_COL32(58, 66, 80, 255);
 } // namespace color
 
 struct Fonts {
@@ -119,7 +128,32 @@ Fonts& F();
 //   * Widget sizes (ImVec2) passed to Button, Dummy, etc. must be scaled by caller via ui::S().
 float S(float px);               // scaled pixels
 void BuildFonts(float scale);    // rebuilds the atlas; call before NewFrame
+// Applies the saved look (settings Appearance): ui::color, ImGui's style and the decorations. Call again after the
+// player changes it, with F().scale.
 void ApplyStyle(float scale);
+struct Appearance;
+void ApplyLook(const Appearance& look, float scale);   // same, for a look that is not saved (yet)
+// Corner radius of the current style relative to Classic (1 = Classic, 0 = square).
+float RoundScale();
+// A panel background in the current style: shadow, fill, border and decoration. `card` = floating card (with
+// shadow and the Classic light catch); otherwise a flat surface. `rounding` is already scaled.
+void DrawPanel(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 fill, float rounding, bool card);
+// A row, tile or other element inside a card: fill plus the style's element decor (Classic: a plain fill). `rounding` is
+// already scaled; the style's corner scale is applied here. Use it for every element fill that is not a button.
+void DrawElement(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 fill, float rounding);
+// A control (button, input, progress bar): fill, decorated only by styles that define an element decor of their own.
+void DrawControl(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 fill, float rounding);
+// Decorates the window being built (popup, modal) whose background ImGui already filled. Call right after Begin.
+void WindowDecor();
+// Same for an in-game toast (overlay closed): the style's toast decor, never a backdrop.
+void ToastDecor();
+// Card background of an in-game toast: like Card, with the style's toast decor.
+void ToastCard(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 fill, float rounding = 14.0f);
+// The style's full-screen backdrop over [min, max]: draw it on the background list before the panels, only while the
+// overlay is open. `gameHidden`: the game was minimised, paint the opaque base.
+void DrawBackdrop(ImDrawList* dl, ImVec2 min, ImVec2 max, bool gameHidden);
+// A miniature of style `index` (its backdrop plus a small panel) in the given colours (settings: the style picker).
+void DrawStylePreview(ImDrawList* dl, ImVec2 min, ImVec2 max, int index, ImU32 primary, ImU32 secondary, bool animated);
 
 // Avatar picture: a stock gradient badge or a texture.
 struct AvatarRef {
@@ -141,6 +175,9 @@ bool LinkButton(const char* label);
 bool IconButton(const char* id, const char* glyph, const char* tooltip, ImU32 tint, bool enabled = true,
                 float diameter = 0.0f);
 void Tooltip(const char* text);
+// Settings row: label, value in % at the right and a slider with a visible track.
+struct SliderState { bool changed = false, active = false, released = false; };   // released: let go after an edit
+SliderState SliderRow(const char* id, const char* label, int& value, int lo, int hi);
 // Pass-through for "was it clicked": plays the select sound when it was.
 bool Clicked(bool clicked);
 // Invisible button that keyboard/controller navigation can reach.

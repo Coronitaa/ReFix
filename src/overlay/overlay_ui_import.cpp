@@ -148,7 +148,7 @@ int DrawProfileGridModal(const char* popupId, const char* title, const char* sub
     ImGui::SetNextWindowSize(ImVec2(std::min(ui::S(kWidth), vp.x - ui::S(24)), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(22)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelRaised);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
     const bool open = ImGui::BeginPopupModal(popupId, nullptr,
                                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
@@ -156,6 +156,7 @@ int DrawProfileGridModal(const char* popupId, const char* title, const char* sub
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
     if (!open) return -1;
+    ui::WindowDecor();
 
     const ui::Fonts& f = ui::F();
     ImGui::PushFont(f.heading);
@@ -189,7 +190,7 @@ int DrawProfileGridModal(const char* popupId, const char* title, const char* sub
         ImGui::EndGroup();
         const ImVec2 cardMax(cardMin.x + avail, ImGui::GetItemRectMax().y + pad);
         dl->ChannelsSetCurrent(0);
-        dl->AddRectFilled(cardMin, cardMax, ui::color::Row, ui::S(8));
+        ui::DrawElement(dl, cardMin, cardMax, ui::color::Row, ui::S(8));
         dl->AddRect(cardMin, cardMax, ui::color::Border, ui::S(8), 0, 1.0f);
         dl->ChannelsMerge();
         ImGui::SetCursorScreenPos(ImVec2(cardMin.x, cardMax.y));
@@ -509,7 +510,7 @@ void App::DrawCloudImportModal() {
     ImGui::SetNextWindowSize(ImVec2(std::min(ui::S(kWidth), vp.x - ui::S(24)), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(14));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelRaised);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
 
     const bool open = ImGui::BeginPopupModal("##cloud_import_modal", nullptr,
                                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -517,6 +518,7 @@ void App::DrawCloudImportModal() {
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
     if (!open) return;
+    ui::WindowDecor();
 
     const ui::Fonts& f = ui::F();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -565,7 +567,7 @@ void App::DrawCloudImportModal() {
 
         // Card background & border
         const bool cardHovered = ImGui::IsMouseHoveringRect(p0, p1);
-        childDl->AddRectFilled(p0, p1, item.selected ? ui::color::AccentSoft : (cardHovered ? ui::color::RowHover : ui::color::Row), ui::S(14));
+        ui::DrawElement(childDl, p0, p1, item.selected ? ui::color::AccentSoft : (cardHovered ? ui::color::RowHover : ui::color::Row), ui::S(14));
         if (item.selected) {
             childDl->AddRect(p0, p1, ui::color::Accent, ui::S(14), 0, ui::S(1.5f));
         } else if (cardHovered) {

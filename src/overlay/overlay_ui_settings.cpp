@@ -8,6 +8,9 @@
 #include "nvidia_reflex_block.h"
 #include "overlay_i18n.h"
 #include "overlay_settings.h"
+#include "overlay_sound_wav.h"
+#include "overlay_ui_appearance.h"
+#include "overlay_ui_settings_sound.h"
 #include "overlay_text.h"
 #include "profile_sync.h"
 #include "cloud_account.h"
@@ -51,7 +54,7 @@ void Switch(ImDrawList* dl, ImGuiID id, ImVec2 rightCenter, bool on, bool enable
     *t = on ? std::min(1.0f, *t + step) : std::max(0.0f, *t - step);
     const float w = ui::S(kSwitchW), h = ui::S(kSwitchH), r = h * 0.5f;
     const ImVec2 p0(rightCenter.x - w, rightCenter.y - r), p1(rightCenter.x, rightCenter.y + r);
-    const ImU32 offTrack = IM_COL32(58, 66, 80, 255);
+    const ImU32 offTrack = ui::color::SwitchOff;
     dl->AddRectFilled(p0, p1, enabled ? Mix(offTrack, ui::color::Accent, *t) : IM_COL32(40, 46, 56, 255), r);
     const float knobR = r - ui::S(3);
     const ImVec2 kc(p0.x + r + (w - h) * *t, rightCenter.y);
@@ -80,7 +83,7 @@ bool SettingRow(const char* id, const char* title, const char* desc, bool* value
     const ImGuiID switchId = ImGui::GetID("##switch");
     ImGui::PopID();
     if (hover && enabled) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    dl->AddRectFilled(p0, p1, hover && enabled ? ui::color::RowHover : ui::color::Row, ui::S(12));
+    ui::DrawElement(dl, p0, p1, hover && enabled ? ui::color::RowHover : ui::color::Row, ui::S(12));
     float y = p0.y + pad;
     dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, y), enabled ? ui::color::Text : ui::color::Muted, title);
     y += f.strong->FontSize + ui::S(4);
@@ -109,7 +112,7 @@ bool ChoiceRow(const char* id, const char* title, const char* desc, bool selecte
     const bool hover = ImGui::IsItemHovered();
     ImGui::PopID();
     if (hover && !selected) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    dl->AddRectFilled(p0, p1, selected ? ui::color::AccentSoft : (hover ? ui::color::RowHover : ui::color::Row), ui::S(12));
+    ui::DrawElement(dl, p0, p1, selected ? ui::color::AccentSoft : (hover ? ui::color::RowHover : ui::color::Row), ui::S(12));
     if (selected) dl->AddRect(p0, p1, ui::color::Accent, ui::S(12), 0, ui::S(1.5f));
     dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, p0.y + pad), selected ? ui::color::Accent : ui::color::Text, title);
     dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, p0.y + pad + f.strong->FontSize + ui::S(4)), ui::color::Muted,
@@ -152,7 +155,7 @@ bool NavItem(const NavEntry& e, bool active, float width) {
         dl->AddRectFilled(p0, p1, ui::color::AccentSoft, ui::S(10));
         dl->AddRect(p0, p1, ui::color::AccentLine, ui::S(10));
     } else if (hover) {
-        dl->AddRectFilled(p0, p1, ui::color::RowHover, ui::S(10));
+        ui::DrawElement(dl, p0, p1, ui::color::RowHover, ui::S(10));
     }
     const ImU32 ink = active ? ui::color::Accent : (hover ? ui::color::Text : ui::color::Muted);
     const float cy = p0.y + h * 0.5f;
@@ -164,7 +167,7 @@ bool NavItem(const NavEntry& e, bool active, float width) {
     return clicked;
 }
 
-enum SettingsSection { kGeneral, kNotifications, kSound, kLanguage, kPerformance, kEmulation, kSync };   // App::settingsSection_
+enum SettingsSection { kGeneral, kNotifications, kSound, kLanguage, kPerformance, kEmulation, kSync, kAppearance };   // App::settingsSection_
 
 void SyncSection(const char* glyph, const char* text) {
     const ui::Fonts& f = ui::F();
@@ -203,7 +206,7 @@ bool ComboRow(const char* id, const char* title, const char* desc, const char* c
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + h);
 
-    dl->AddRectFilled(p0, p1, ui::color::Row, ui::S(12));
+    ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
     float y = p0.y + pad;
     dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, y), ui::color::Text, title);
     y += f.strong->FontSize + ui::S(4);
@@ -218,7 +221,7 @@ bool ComboRow(const char* id, const char* title, const char* desc, const char* c
     ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui::color::AccentSoft);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelRaised);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
     ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
     ImGui::PushStyleColor(ImGuiCol_Header, ui::color::AccentSoft);
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::color::RowHover);
@@ -413,7 +416,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.2f + 0.8f * intro);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(16));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Panel);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelModal);
     const bool open = ImGui::BeginPopupModal("##settings", nullptr,
                                              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleColor();
@@ -422,6 +425,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         settingsOpen_ = false;
         return;
     }
+    ui::WindowDecor();
 
     const ui::Fonts& f = ui::F();
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -455,8 +459,9 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     static const NavGroup kGroups[] = {
         { "OVERLAY", "OVERLAY", { { kGeneral, ui::icon::Settings, "General", "General" },
                                   { kNotifications, ui::icon::Bell, "Notifications", "Notificaciones" },
-                                  { kSound, ui::icon::Volume, "Sound", "Sonido" },
-                                  { kLanguage, ui::icon::Globe, "Language", "Idioma" } }, 4 },
+                                  { kLanguage, ui::icon::Globe, "Language", "Idioma" } }, 3 },
+        { "PERSONALIZATION", "PERSONALIZACIÓN", { { kAppearance, ui::icon::Edit, "Appearance", "Aspecto" },
+                                                  { kSound, ui::icon::Volume, "Sound", "Sonido" } }, 2 },
         { "GAME", "JUEGO", { { kPerformance, ui::icon::Speed, "Performance", "Rendimiento" },
                              { kEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 2 },
         { "PROFILES", "PERFILES", { { kSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
@@ -684,7 +689,34 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                               v.achievementToasts || v.progressToasts ? nullptr
                                   : i18n::T("Turn on an achievement notice in Notifications to hear it.",
                                             "Activa un aviso de logros en Notificaciones para oírlo."));
+        SyncSection(ui::icon::Volume, i18n::T("Volume", "Volumen"));
+        changed |= DrawSoundVolume(v);
+        SyncSection(ui::icon::Bell, i18n::T("Sound pack", "Paquete de sonidos"));
+        changed |= DrawSoundPacks(v);
+        if (sound::IsCustomPackId(v.soundPack)) {
+            SyncSection(ui::icon::Folder, i18n::T("Your sounds", "Tus sonidos"));
+            changed |= DrawSoundPackEditor(v);
+        }
         break;
+    case kAppearance: {
+        SectionHeader(i18n::T("Appearance", "Aspecto"),
+                      i18n::T("Style, colours and opacity of the overlay. Changes apply at once.",
+                              "Estilo, colores y opacidad del overlay. Los cambios se aplican al momento."));
+        SyncSection(ui::icon::Star, i18n::T("Style", "Estilo"));
+        changed |= DrawStyleBubbles(v);
+        const bool styleAnimates = ui::StyleAt(v.appearance.style).animated;
+        SyncSection(ui::icon::Speed, i18n::T("Animations", "Animaciones"));
+        changed |= SettingRow("animated", i18n::T("Animated effects", "Efectos animados"),
+                              i18n::T("Moving light, glitter and glow on styles that have them. Off shows a still frame.",
+                                      "Luz en movimiento, brillos y destellos en los estilos que los tienen. Apagado muestra una imagen fija."),
+                              &v.appearance.animated, styleAnimates,
+                              styleAnimates ? nullptr : i18n::T("This style has no animation.", "Este estilo no tiene animación."));
+        SyncSection(ui::icon::Edit, i18n::T("Colours", "Colores"));
+        changed |= DrawAppearanceColors(v);
+        SyncSection(ui::icon::Settings, i18n::T("Opacity", "Opacidad"));
+        changed |= DrawOpacitySlider(v);
+        break;
+    }
     case kLanguage: {
         SectionHeader(i18n::T("Language", "Idioma"),
                       i18n::T("Language of the ReFix overlay.",
@@ -731,6 +763,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         g_draftWindowH = v.windowHeight;
         g_draftPerGameDisplay = v.perGameDisplay;
         settings::Set(v);
+        ui::ApplyStyle(ui::F().scale);
         settings::SetBridgeSettings(settings::BridgeSettings{ settings::BridgeMode::Spacewar, 0 });
 #if REFIX_STEAM_LINK
         steamlink::SetMaskAppId(0);
@@ -749,6 +782,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     }
     if (changed) {
         settings::Set(v);
+        if (settingsSection_ == kAppearance) ui::ApplyStyle(ui::F().scale);
     }
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close = true;
@@ -838,8 +872,9 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
     ImGui::SetNextWindowSize(ImVec2(ui::S(540), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelRaised);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
     if (ImGui::BeginPopupModal("##overlay_warn1", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ui::WindowDecor();
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const bool isSteam = (g_pendingOverlayAction == OverlayAction::Steam);
         const float availW = ImGui::GetContentRegionAvail().x;
@@ -895,7 +930,7 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
         ImGui::Dummy(ImVec2(0, ui::S(14)));
         const ImVec2 cardP1(cardP0.x + availW, ImGui::GetCursorScreenPos().y);
         dl->ChannelsSetCurrent(0);
-        dl->AddRectFilled(cardP0, cardP1, ui::color::Row, ui::S(8));
+        ui::DrawElement(dl, cardP0, cardP1, ui::color::Row, ui::S(8));
         dl->AddRect(cardP0, cardP1, ui::Fade(ui::color::Danger, 0.45f), ui::S(8), 0, ui::S(1.0f));
         dl->ChannelsMerge();
 
@@ -932,8 +967,9 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
     ImGui::SetNextWindowSize(ImVec2(ui::S(540), 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelRaised);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
     if (ImGui::BeginPopupModal("##overlay_warn2", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ui::WindowDecor();
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const bool isSteam = (g_pendingOverlayAction == OverlayAction::Steam);
         const float availW = ImGui::GetContentRegionAvail().x;
@@ -993,7 +1029,7 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
         ImGui::Dummy(ImVec2(0, ui::S(14)));
         const ImVec2 cardP1(cardP0.x + availW, ImGui::GetCursorScreenPos().y);
         dl->ChannelsSetCurrent(0);
-        dl->AddRectFilled(cardP0, cardP1, ui::color::Row, ui::S(8));
+        ui::DrawElement(dl, cardP0, cardP1, ui::color::Row, ui::S(8));
         dl->AddRect(cardP0, cardP1, ui::Fade(ui::color::Danger, 0.45f), ui::S(8), 0, ui::S(1.0f));
         dl->ChannelsMerge();
 
@@ -1191,7 +1227,7 @@ void App::DrawDisplayConfirmModal(ImVec2 viewport) {
     ImGui::EndGroup();
     const ImVec2 cardMax(cardMin.x + cardW, ImGui::GetItemRectMax().y + pad);
     dl->ChannelsSetCurrent(0);
-    dl->AddRectFilled(cardMin, cardMax, ui::color::Row, ui::S(8));
+    ui::DrawElement(dl, cardMin, cardMax, ui::color::Row, ui::S(8));
     dl->AddRect(cardMin, cardMax, ui::color::Border, ui::S(8), 0, 1.0f);
     dl->ChannelsMerge();
     ImGui::SetCursorScreenPos(ImVec2(cardMin.x, cardMax.y));
@@ -1333,7 +1369,7 @@ Card BeginCard(float h, bool active) {
     c.p0 = ImGui::GetCursorScreenPos();
     c.p1 = ImVec2(c.p0.x + ImGui::GetContentRegionAvail().x, c.p0.y + h);
     c.cy = c.p0.y + h * 0.5f;
-    dl->AddRectFilled(c.p0, c.p1, active ? ui::color::AccentSoft : ui::color::Row, ui::S(12));
+    ui::DrawElement(dl, c.p0, c.p1, active ? ui::color::AccentSoft : ui::color::Row, ui::S(12));
     if (active) dl->AddRect(c.p0, c.p1, ui::color::AccentLine, ui::S(12));
     return c;
 }
@@ -1670,7 +1706,7 @@ void App::DrawEmulationSettings() {
         const float h = std::max(pad * 2 + titleSize.y + ui::S(4) + descSize.y, pad * 2 + btnH);
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const ImVec2 p1(p0.x + w, p0.y + h);
-        dl->AddRectFilled(p0, p1, ui::color::Row, ui::S(12));
+        ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
 
         dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, p0.y + pad), accCol, accTitle.c_str(), nullptr, textW);
         dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, p0.y + pad + titleSize.y + ui::S(4)),
@@ -1752,7 +1788,7 @@ void App::DrawEmulationSettings() {
         const float h = std::max(pad * 2 + f.strong->FontSize + ui::S(4) + descSize.y, pad * 2 + comboH);
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const ImVec2 p1(p0.x + width, p0.y + h);
-        dl->AddRectFilled(p0, p1, ui::color::Row, ui::S(12));
+        ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
         dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, p0.y + pad), ui::color::Text, title);
         dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, p0.y + pad + f.strong->FontSize + ui::S(4)),
                     ui::color::Muted, desc, nullptr, textW);
@@ -1763,7 +1799,7 @@ void App::DrawEmulationSettings() {
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui::color::AccentSoft);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelRaised);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
         ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
         ImGui::PushStyleColor(ImGuiCol_Header, ui::color::AccentSoft);
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::color::RowHover);
@@ -1909,7 +1945,7 @@ void App::DrawEmulationSettings() {
         ImGui::EndGroup();
         const ImVec2 p1(p0.x + w, ImGui::GetItemRectMax().y + pad);
         dl->ChannelsSetCurrent(0);
-        dl->AddRectFilled(p0, p1, ui::color::Row, ui::S(12));
+        ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
         dl->ChannelsMerge();
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
         ImGui::Dummy(ImVec2(w, ui::S(kRowGap)));

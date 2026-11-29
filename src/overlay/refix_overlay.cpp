@@ -103,6 +103,7 @@ void LoadConfig(const std::string& iniPath) {
     // The player's choice in the overlay settings (profiles.ini) wins over the game folder's ReFix.ini.
     g_cfg.blockNvidiaReflex = settings::BlockReflexEarly(read("BlockNvidiaReflex", true));
     sound::SetEnabled(g_cfg.sounds);
+    if (!g_cfg.sounds) sound::ForceOff();   // [Overlay] Sounds = false silences every cue, whatever the settings say
     GetPrivateProfileStringA("Steam", "OnlineServices", "auto", g_cfg.steamOnline, sizeof(g_cfg.steamOnline), iniPath.c_str());
 }
 

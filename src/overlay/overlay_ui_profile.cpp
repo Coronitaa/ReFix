@@ -51,7 +51,7 @@ RowAction MenuRow(const char* id, const char* glyph, const ui::AvatarRef* avatar
     const bool hover = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_AllowWhenOverlappedByItem);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (hover && enabled) {
-        dl->AddRectFilled(p0, ImVec2(p0.x + w, p0.y + h), ui::color::RowHover, ui::S(10));
+        ui::DrawElement(dl, p0, ImVec2(p0.x + w, p0.y + h), ui::color::RowHover, ui::S(10));
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
     const ImU32 ink = enabled ? ui::color::Text : ui::color::Faint;
@@ -170,6 +170,7 @@ void App::DrawProfileMenu() {
         ImGui::PopStyleVar(2);
         return;
     }
+    ui::WindowDecor();
     const ui::Fonts& f = ui::F();
     const std::wstring activeId = active_ ? active_->id : L"";
     const bool guest = active_ && active_->guest;
@@ -672,6 +673,7 @@ void App::DrawEditorModal() {
         ImGui::PopStyleVar();
         return;
     }
+    ui::WindowDecor();
     const bool creating = editor_.creating;
     const bool firstRun = editor_.firstRun;
     if (DrawEditorBody(firstRun)) {
@@ -701,8 +703,7 @@ void App::DrawDialog(ImVec2 viewport) {
                      ImGuiWindowFlags_NoBackground);
     ImGui::PopStyleVar();
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
-    bg->AddRectFilled(ImVec2(0, 0), viewport, ui::color::Panel, ui::S(14));
-    bg->AddRect(ImVec2(0.5f, 0.5f), ImVec2(viewport.x - 0.5f, viewport.y - 0.5f), ui::color::Border, ui::S(14));
+    ui::DrawPanel(bg, ImVec2(0.5f, 0.5f), ImVec2(viewport.x - 0.5f, viewport.y - 0.5f), ui::color::Panel, ui::S(14) * ui::RoundScale(), false);
     bg->AddRectFilled(ImVec2(ui::S(14), 0), ImVec2(viewport.x - ui::S(14), ui::S(3)), ui::color::Accent);
 
     // Language first, on a row of its own above the title.
@@ -772,7 +773,7 @@ void App::DrawPicker() {
         const bool clicked = ui::Clicked(ui::NavButton("##card", ImVec2(cardW, cardH)) && enabled);
         const bool hover = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
         if (hover && enabled) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-        dl->AddRectFilled(p0, p1, hover && enabled ? ui::color::RowHover : ui::color::Row, ui::S(14));
+        ui::DrawElement(dl, p0, p1, hover && enabled ? ui::color::RowHover : ui::color::Row, ui::S(14));
         if (hover && enabled) dl->AddRect(p0, p1, ui::Fade(ui::color::Accent, 0.7f), ui::S(14), 0, ui::S(1.5f));
         else dl->AddRect(p0, p1, ui::color::Border, ui::S(14), 0, 1.0f);
         const ImVec2 ac(p0.x + cardW * 0.5f, p0.y + ui::S(18 + 34));

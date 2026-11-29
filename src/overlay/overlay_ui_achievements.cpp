@@ -159,7 +159,7 @@ float TextWidth(ImFont* font, const std::string& text) {
 
 void Bar(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float frac, ImU32 col, float alpha = 1.0f) {
     const float r = (p1.y - p0.y) * 0.5f;
-    dl->AddRectFilled(p0, p1, ui::Fade(IM_COL32(255, 255, 255, 30), alpha), r);
+    ui::DrawControl(dl, p0, p1, ui::Fade(IM_COL32(255, 255, 255, 30), alpha), r);
     if (frac > 0) dl->AddRectFilled(p0, ImVec2(p0.x + std::max(p1.y - p0.y, (p1.x - p0.x) * frac), p1.y), ui::Fade(col, alpha), r);
 }
 
@@ -307,7 +307,7 @@ void App::DrawAchievementToast(ImDrawList* dl, const Toast& t, ImVec2 p0, ImVec2
     // The frame unfolds leftwards from the corner it is anchored to.
     const float unfold = EaseOutCubic(age / kUnfoldSec);
     const ImVec2 c0(p1.x - (h + (p1.x - p0.x - h) * unfold), p0.y);
-    ui::Card(dl, c0, p1, ui::Fade(ui::color::PanelRaised, a), 14.0f);
+    ui::ToastCard(dl, c0, p1, ui::Fade(ui::color::PanelRaised, a), 14.0f);
     if (rare) {
         // Rarity border: traced once around the card, then kept as a plain outline.
         const float trace = (age - kTraceStart) / kTraceSec;
@@ -460,7 +460,7 @@ void App::DrawAchievementsCard(ImVec2 pos, ImVec2 size) {
         const bool hover = ImGui::IsItemHovered();
         ui::Tooltip(Description(*e).c_str());
         ImGui::PopID();
-        dl->AddRectFilled(p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(10));
+        ui::DrawElement(dl, p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(10));
         Icon(dl, AchievementIcon(*e), ImVec2(p0.x + ui::S(8), p0.y + (h - icon) * 0.5f), icon, !e->unlocked, 1.0f);
         const float tx = p0.x + ui::S(8) + icon + ui::S(12);
         const float right = p1.x - ui::S(10);
@@ -513,7 +513,7 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.2f + 0.8f * intro);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(14));
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Panel);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelModal);
     const bool open = ImGui::BeginPopupModal("##achall", nullptr,
                                              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleColor();
@@ -522,6 +522,7 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
         achModalOpen_ = false;
         return;
     }
+    ui::WindowDecor();
     const float grow = EaseOutCubic((float)(GetTickCount64() - achModalOpenedAt_) / 1000.0f / kBarGrowSec);
 
     const ui::Fonts& f = ui::F();
@@ -575,7 +576,7 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
         ui::NavButton("##row", ImVec2(w, h));
         const bool hover = ImGui::IsItemHovered() || ImGui::IsItemFocused();
         ImGui::PopID();
-        dl->AddRectFilled(p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(12));
+        ui::DrawElement(dl, p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(12));
         Icon(dl, AchievementIcon(*e), ImVec2(p0.x + ui::S(12), p0.y + (h - icon) * 0.5f), icon, !e->unlocked, 1.0f);
 
         const float tx = p0.x + ui::S(12) + icon + ui::S(16);

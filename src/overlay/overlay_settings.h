@@ -1,6 +1,8 @@
 // Player settings of the overlay, per PC, in %APPDATA%\ReFix\profiles.ini [Overlay] (next to the language).
 // ReFix.ini [Overlay] keeps the defaults a game folder ships with; a value set here wins over it.
 #pragma once
+#include "overlay_appearance.h"
+
 #include <windows.h>
 #include <cstdint>
 #include <string>
@@ -47,6 +49,10 @@ struct Values {
     bool welcomeToast = true;        // "Press Shift+Tab" when the game starts
     bool otherToasts = true;         // other notices that arrive while playing (overlay closed)
     bool uiSounds = true;            // clicks, open/close
+    // Sound packs (overlay_sound_packs.h): the chosen pack id (unknown = "soft") and the volume of the cues, 0..100.
+    std::string soundPack = "soft";
+    int soundVolume = 100;
+    ui::Appearance appearance;       // style, colours and opacity of the overlay ([Appearance] in profiles.ini)
     bool blockReflex = true;         // NVIDIA Reflex never runs in the game (from the next start)
     GameOpenBehavior openBehavior = GameOpenBehavior::KeepActive;
     OverlayShortcut shortcut = OverlayShortcut::ShiftTab;

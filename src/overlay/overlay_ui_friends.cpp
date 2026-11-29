@@ -490,7 +490,7 @@ void App::DrawFriendRow(const steamlink::Friend& fr, float width) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + ui::S(kRowH));
-    dl->AddRectFilled(p0, p1, fr.refix ? ui::Fade(ui::color::Accent, 0.08f) : ui::color::Row, ui::S(10));
+    ui::DrawElement(dl, p0, p1, fr.refix ? ui::Fade(ui::color::Accent, 0.08f) : ui::color::Row, ui::S(10));
     if (fr.refix) dl->AddRect(p0, p1, ui::Fade(ui::color::Accent, 0.35f), ui::S(10));
     const float cy = p0.y + ui::S(kRowH) * 0.5f;
     const ImVec2 ac(p0.x + ui::S(12) + ui::S(kAvatarR), cy);
