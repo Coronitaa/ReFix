@@ -138,6 +138,11 @@ cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Itests /Fobuild\ tests\test_blu.cp
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_blu.exe & exit /b 1 )
 bin\test_blu.exe
 if %ERRORLEVEL% neq 0 ( echo [!] test_blu failed & exit /b 1 )
+echo [*] Building test_quantum_ticks.exe ^(Quantum tick verification^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Itests /Fobuild\ tests\test_quantum_ticks.cpp src\photon\pn_quantum.cpp /Febin\test_quantum_ticks.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_quantum_ticks.exe & exit /b 1 )
+bin\test_quantum_ticks.exe
+if %ERRORLEVEL% neq 0 ( echo [!] test_quantum_ticks failed & exit /b 1 )
 echo [*] Building test_appearance.exe ^(overlay look: colours and styles^)...
 cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tests\test_appearance.cpp src\overlay\overlay_appearance.cpp src\overlay\overlay_appearance_store.cpp src\overlay\blu_license.cpp src\overlay\overlay_theme.cpp src\overlay\overlay_decor.cpp src\overlay\overlay_color_presets.cpp src\overlay\styles\*.cpp src\imgui\imgui.cpp src\imgui\imgui_draw.cpp src\imgui\imgui_widgets.cpp src\imgui\imgui_tables.cpp /Febin\test_appearance.exe /link user32.lib gdi32.lib
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_appearance.exe & exit /b 1 )

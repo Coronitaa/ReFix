@@ -397,6 +397,156 @@ std::string BuildFrameSnapshot(const FrameSnapshotMsg& msg) {
     return w.Finish();
 }
 
+namespace {
+
+int32_t ConfigInt(const SessionConfigData& cfg, int idx, int32_t maxValue, int32_t fallback) {
+    if (!cfg.present) return fallback;
+    const int32_t v = cfg.i6[idx];
+    return (v >= 0 && v <= maxValue) ? v : fallback;
+}
+
+uint64_t SlotBit(int32_t slot) { return 1ULL << slot; }
+
+} // namespace
+
+int32_t InputHardTolerance(const SessionConfigData& cfg) { return ConfigInt(cfg, 3, 120, DEFAULT_INPUT_HARD_TOLERANCE); }
+int32_t InputRepeatMaxDistance(const SessionConfigData& cfg) { return ConfigInt(cfg, 5, 120, DEFAULT_INPUT_REPEAT_MAX_DISTANCE); }
+int32_t FirstSimulatedTick(const SessionConfigData& cfg) { return ConfigInt(cfg, 1, 600, 0); }
+
+bool ActorOwnsSlot(const RoomState& q, int32_t actor, int32_t slot) {
+    if (slot < 0 || slot >= q.playerCount || slot >= 64) return false;
+    auto it = q.actors.find(actor);
+    if (it == q.actors.end()) return false;
+    const auto& slots = it->second.slots;
+    return std::find(slots.begin(), slots.end(), slot) != slots.end();
+}
+
+bool StoreClientInput(RoomState& q, int32_t actor, const ClientInput& in) {
+    if (!ActorOwnsSlot(q, actor, in.player)) return false;
+    int32_t& seen = q.lastSeenTick[in.player];
+    seen = std::max(seen, in.tick);
+    if (in.tick < q.nextTick || in.tick > q.nextTick + 300) return false;
+    auto& entry = q.pendingInputs[in.tick][in.player];
+    if (entry.rpc.present && !in.rpc.present) {
+        // Keep the queued RPC, take the fresh input.
+        entry.data = in.data;
+        entry.flags = (entry.flags & INPUT_FLAG_COMMAND) | (in.flags & ~INPUT_FLAG_COMMAND);
+    } else {
+        entry = in;
+    }
+    return true;
+}
+
+bool QueuePlayerRpc(RoomState& q, int32_t actor, int32_t player, const OptionalBytes& payload, bool isCommand) {
+    if (!payload.present || payload.bytes.empty() || payload.bytes.size() > 0xFFFF - 4) return false;
+    if (!ActorOwnsSlot(q, actor, player)) return false;
+    auto& queue = q.pendingRpcs[static_cast<uint8_t>(player)];
+    if (queue.size() >= 64) return false;
+    std::string bytes = payload.bytes;
+    if (!isCommand) {
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<char>((static_cast<uint32_t>(actor) >> (8 * i)) & 0xFF));
+    }
+    queue.push_back({ isCommand, std::move(bytes) });
+    return true;
+}
+
+std::vector<ServerTickEntry> VerifyTicks(RoomState& q, int32_t clockTick, size_t maxTicks) {
+    std::vector<ServerTickEntry> batch;
+    const int pCount = std::clamp(q.playerCount, 1, 64);
+    const int32_t tolerance = InputHardTolerance(q.sessionConfig);
+    const int32_t repeatMax = InputRepeatMaxDistance(q.sessionConfig);
+    const int32_t firstTick = FirstSimulatedTick(q.sessionConfig);
+
+    uint64_t occupied = 0, started = 0;
+    for (const auto& [nr, st] : q.actors) {
+        for (int32_t s : st.slots) {
+            if (s < 0 || s >= pCount) continue;
+            occupied |= SlotBit(s);
+            if (st.started) started |= SlotBit(s);
+        }
+    }
+
+    while (q.nextTick <= clockTick && batch.size() < maxTicks) {
+        const int32_t tick = q.nextTick;
+        auto pit = q.pendingInputs.find(tick);
+
+        // A slot is waited for only while its owner is actually sending: a host that asked for 3 slots but plays
+        // one must not delay every tick by the full tolerance.
+        uint64_t required = 0, received = 0;
+        for (int s = 0; s < pCount; ++s) {
+            auto seen = q.lastSeenTick.find(static_cast<uint8_t>(s));
+            if ((started & SlotBit(s)) && seen != q.lastSeenTick.end() && tick - seen->second <= repeatMax) required |= SlotBit(s);
+        }
+        if (pit != q.pendingInputs.end()) {
+            for (const auto& kv : pit->second) if (kv.first < pCount) received |= SlotBit(kv.first);
+        }
+        if ((received & required) != required && clockTick < tick + tolerance) break;
+        q.nextTick++;
+
+        ServerTickEntry entry;
+        entry.tick = tick;
+        entry.verified = true;
+        if (pit != q.pendingInputs.end()) {
+            for (const auto& [slot, input] : pit->second) {
+                if (slot >= pCount) continue;
+                entry.playerMask |= SlotBit(slot);
+                entry.inputs[slot] = input;
+                if (input.data.present) q.lastInputs[slot] = input;
+            }
+            q.pendingInputs.erase(pit);
+        }
+        for (auto rit = q.pendingRpcs.begin(); rit != q.pendingRpcs.end();) {
+            const uint8_t slot = rit->first;
+            auto& rq = rit->second;
+            if (slot >= pCount) {
+                rit = q.pendingRpcs.erase(rit);
+                continue;
+            }
+            if (!rq.empty() && tick >= firstTick && !(entry.inputs.count(slot) && entry.inputs[slot].rpc.present)) {
+                auto& inp = entry.inputs[slot];
+                inp.player = slot;
+                inp.tick = tick;
+                inp.rpc.present = true;
+                inp.rpc.bytes = std::move(rq.front().payload);
+                if (rq.front().isCommand) inp.flags |= INPUT_FLAG_COMMAND;
+                else inp.flags &= ~INPUT_FLAG_COMMAND;
+                entry.playerMask |= SlotBit(slot);
+                rq.pop_front();
+            }
+            if (rq.empty()) rit = q.pendingRpcs.erase(rit);
+            else ++rit;
+        }
+        // AdvanceVerifiedTicks (0x1819cdafe) requires VerifiedPlayerMask to cover all playerCount slots.
+        for (int p = 0; p < pCount; ++p) {
+            if (entry.playerMask & SlotBit(p)) continue;
+            entry.playerMask |= SlotBit(p);
+            auto& filler = entry.inputs[static_cast<uint8_t>(p)];
+            filler.player = static_cast<uint8_t>(p);
+            filler.tick = tick;
+            if (!(occupied & SlotBit(p))) {
+                filler.flags = INPUT_FLAG_PLAYER_NOT_PRESENT;
+                continue;
+            }
+            filler.flags = INPUT_FLAG_REPLACED_BY_SERVER;
+            // Like Quantum's server: a late Repeatable input is repeated, anything else becomes empty input.
+            auto last = q.lastInputs.find(static_cast<uint8_t>(p));
+            if (last != q.lastInputs.end() && (last->second.flags & INPUT_FLAG_REPEATABLE) &&
+                tick - last->second.tick <= repeatMax) {
+                filler.data = last->second.data;
+                filler.flags |= INPUT_FLAG_REPEATABLE;
+            }
+        }
+        q.recentTicks.push_back(entry);
+        const size_t fpsTicks = (q.updateFps > 0 ? static_cast<size_t>(q.updateFps) : 60u) * 10u;
+        while (q.recentTicks.size() > std::max<size_t>(fpsTicks, 120u)) q.recentTicks.pop_front();
+        batch.push_back(std::move(entry));
+    }
+    while (!q.pendingInputs.empty() && q.pendingInputs.begin()->first < q.nextTick) {
+        q.pendingInputs.erase(q.pendingInputs.begin());
+    }
+    return batch;
+}
+
 std::string BuildServerTickPacket(int32_t rttMs, int32_t playerCount, double serverTimeSec,
                                   const std::vector<ServerTickEntry>& ticks) {
     int pCount = std::max(1, std::min(64, playerCount));

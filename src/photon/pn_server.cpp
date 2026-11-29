@@ -503,18 +503,6 @@ void Emulator::StartQuantumActor(Room& room, int32_t actor, uint32_t nowMs) {
               actor, room.quantum.playerCount, room.quantum.updateFps);
 }
 
-namespace {
-
-bool ActorOwnsQuantumSlot(const PnQuantum::RoomState& q, int32_t actor, int32_t slot) {
-    if (slot < 0 || slot >= q.playerCount || slot >= 64) return false;
-    auto it = q.actors.find(actor);
-    if (it == q.actors.end()) return false;
-    const auto& slots = it->second.slots;
-    return std::find(slots.begin(), slots.end(), slot) != slots.end();
-}
-
-} // namespace
-
 bool Emulator::HandleQuantumEvent(Peer& peer, Room& room, uint8_t code, const Raw& data) {
     std::string buffer;
     if (!AsBytes(data, buffer) || buffer.empty()) return false;
@@ -523,30 +511,7 @@ bool Emulator::HandleQuantumEvent(Peer& peer, Room& room, uint8_t code, const Ra
         if (!room.quantum.active) return false;
         std::vector<PnQuantum::ClientInput> inputs;
         if (!PnQuantum::ParseClientInputs(buffer, inputs)) return true;
-        for (const auto& in : inputs) {
-            if (in.tick > room.quantum.nextTick + 300) continue;
-            int32_t targetTick = in.tick;
-            if (targetTick < room.quantum.nextTick) {
-                // Rescue inputs arriving slightly behind nextTick due to Steam P2P relay jitter (<= 250ms)
-                // instead of dropping movement and leaving remote characters stationary.
-                if (room.quantum.nextTick - targetTick > 15) continue;
-                targetTick = room.quantum.nextTick;
-            }
-            if (!ActorOwnsQuantumSlot(room.quantum, peer.actor, static_cast<int32_t>(in.player))) continue;
-            auto& slotEntry = room.quantum.pendingInputs[targetTick][in.player];
-            if (targetTick == in.tick) {
-                if (slotEntry.rpc.present && !in.rpc.present) {
-                    slotEntry.data = in.data;
-                    slotEntry.flags = (slotEntry.flags & PnQuantum::INPUT_FLAG_COMMAND) |
-                                      (in.flags & ~PnQuantum::INPUT_FLAG_COMMAND);
-                } else {
-                    slotEntry = in;
-                }
-            } else if (slotEntry.tick == 0 && !slotEntry.rpc.present && slotEntry.data.bytes.empty()) {
-                slotEntry = in;
-                slotEntry.tick = targetTick;
-            }
-        }
+        for (const auto& in : inputs) PnQuantum::StoreClientInput(room.quantum, peer.actor, in);
         return true;
     }
 
@@ -618,8 +583,11 @@ bool Emulator::HandleQuantumEvent(Peer& peer, Room& room, uint8_t code, const Ra
                         room.quantum.updateFps = m.sessionCfg.config.updateFps;
                     }
                     room.quantum.hasSessionConfig = true;
-                    m_env.log("[Photon] Quantum: actor %d provided SessionConfig (playerCount=%d fps=%d)",
-                              peer.actor, room.quantum.playerCount, room.quantum.updateFps);
+                    m_env.log("[Photon] Quantum: actor %d provided SessionConfig (playerCount=%d fps=%d firstTick=%d hardTolerance=%d repeatMax=%d)",
+                              peer.actor, room.quantum.playerCount, room.quantum.updateFps,
+                              PnQuantum::FirstSimulatedTick(room.quantum.sessionConfig),
+                              PnQuantum::InputHardTolerance(room.quantum.sessionConfig),
+                              PnQuantum::InputRepeatMaxDistance(room.quantum.sessionConfig));
                     if (room.quantum.hasRuntimeConfig) {
                         for (const auto& [nr, st] : room.quantum.actors) {
                             if (!st.started) StartQuantumActor(room, nr, m_nowMs);
@@ -659,14 +627,7 @@ bool Emulator::HandleQuantumEvent(Peer& peer, Room& room, uint8_t code, const Ra
             }
             case PnQuantum::MSG_COMMAND:
             case PnQuantum::MSG_SET_PLAYER_DATA: {
-                if (ActorOwnsQuantumSlot(room.quantum, peer.actor, m.player) && m.payload.present && !m.payload.bytes.empty()) {
-                    uint8_t slot = static_cast<uint8_t>(m.player);
-                    bool isCmd = (m.msgId == PnQuantum::MSG_COMMAND);
-                    auto& q = room.quantum.pendingRpcs[slot];
-                    if (q.size() < 64) {
-                        q.push_back({ isCmd, m.payload.bytes });
-                    }
-                }
+                PnQuantum::QueuePlayerRpc(room.quantum, peer.actor, m.player, m.payload, m.msgId == PnQuantum::MSG_COMMAND);
                 break;
             }
             case PnQuantum::MSG_FRAME_SNAPSHOT: {
@@ -736,77 +697,8 @@ void Emulator::PumpQuantum(Room& room, uint32_t nowMs) {
     int32_t targetTick = static_cast<int32_t>((static_cast<uint64_t>(elapsedMs) * static_cast<uint64_t>(room.quantum.updateFps)) / 1000ULL);
     if (room.quantum.nextTick > targetTick) return;
 
-    const int pCount = std::clamp(room.quantum.playerCount, 1, 64);
-    uint64_t occupiedMask = 0;
-    for (const auto& [nr, st] : room.quantum.actors) {
-        for (int32_t s : st.slots) {
-            if (s >= 0 && s < pCount) occupiedMask |= (1ULL << s);
-        }
-    }
-
-    std::vector<PnQuantum::ServerTickEntry> batch;
-    batch.reserve(8);
-    while (room.quantum.nextTick <= targetTick && batch.size() < 8) {
-        int32_t tick = room.quantum.nextTick++;
-        PnQuantum::ServerTickEntry entry;
-        entry.tick = tick;
-        entry.verified = true;
-        auto pit = room.quantum.pendingInputs.find(tick);
-        if (pit != room.quantum.pendingInputs.end()) {
-            for (const auto& [slot, input] : pit->second) {
-                if (slot < pCount) {
-                    entry.playerMask |= (1ULL << slot);
-                    entry.inputs[slot] = input;
-                }
-            }
-            room.quantum.pendingInputs.erase(pit);
-        }
-        for (auto rit = room.quantum.pendingRpcs.begin(); rit != room.quantum.pendingRpcs.end(); ) {
-            uint8_t slot = rit->first;
-            auto& q = rit->second;
-            if (static_cast<int32_t>(slot) >= pCount) {
-                rit = room.quantum.pendingRpcs.erase(rit);
-                continue;
-            }
-            if (!q.empty()) {
-                auto& inp = entry.inputs[slot];
-                if (!inp.rpc.present) {
-                    inp.player = slot;
-                    inp.tick = tick;
-                    inp.rpc.present = true;
-                    inp.rpc.bytes = std::move(q.front().payload);
-                    if (q.front().isCommand) {
-                        inp.flags |= PnQuantum::INPUT_FLAG_COMMAND;
-                    } else {
-                        inp.flags &= ~PnQuantum::INPUT_FLAG_COMMAND;
-                    }
-                    entry.playerMask |= (1ULL << slot);
-                    q.pop_front();
-                }
-            }
-            if (q.empty()) rit = room.quantum.pendingRpcs.erase(rit);
-            else ++rit;
-        }
-        // AdvanceVerifiedTicks (0x1819cdafe) requires VerifiedPlayerMask to cover all playerCount slots.
-        for (int p = 0; p < pCount; ++p) {
-            if (((entry.playerMask >> p) & 1ULL) == 0) {
-                entry.playerMask |= (1ULL << p);
-                auto& filler = entry.inputs[static_cast<uint8_t>(p)];
-                filler.player = static_cast<uint8_t>(p);
-                filler.tick = tick;
-                filler.flags = ((occupiedMask >> p) & 1ULL) ? PnQuantum::INPUT_FLAG_REPLACED_BY_SERVER
-                                                            : PnQuantum::INPUT_FLAG_PLAYER_NOT_PRESENT;
-            }
-        }
-        room.quantum.recentTicks.push_back(entry);
-        const size_t fpsTicks = (room.quantum.updateFps > 0 ? static_cast<size_t>(room.quantum.updateFps) : 60u) * 10u;
-        const size_t maxRecent = fpsTicks > 120u ? fpsTicks : 120u;
-        while (room.quantum.recentTicks.size() > maxRecent) room.quantum.recentTicks.pop_front();
-        batch.push_back(std::move(entry));
-    }
-    while (!room.quantum.pendingInputs.empty() && room.quantum.pendingInputs.begin()->first < room.quantum.nextTick) {
-        room.quantum.pendingInputs.erase(room.quantum.pendingInputs.begin());
-    }
+    std::vector<PnQuantum::ServerTickEntry> batch = PnQuantum::VerifyTicks(room.quantum, targetTick, 8);
+    if (batch.empty()) return;
 
     double serverTimeSec = elapsedMs / 1000.0;
     if (serverTimeSec <= room.quantum.lastPacketTime) serverTimeSec = room.quantum.lastPacketTime + 0.0001;
@@ -1202,6 +1094,8 @@ void Emulator::LeaveRoom(uint64_t key, bool sendResponse) {
             if (slot < 0 || slot >= 64) continue;
             uint8_t uSlot = static_cast<uint8_t>(slot);
             room.quantum.pendingRpcs.erase(uSlot);
+            room.quantum.lastInputs.erase(uSlot);
+            room.quantum.lastSeenTick.erase(uSlot);
             for (auto inputIt = room.quantum.pendingInputs.begin(); inputIt != room.quantum.pendingInputs.end(); ) {
                 inputIt->second.erase(uSlot);
                 if (inputIt->second.empty()) inputIt = room.quantum.pendingInputs.erase(inputIt);
@@ -1251,6 +1145,8 @@ void Emulator::LeaveRoom(uint64_t key, bool sendResponse) {
         room.quantum.nextTick = 0;
         room.quantum.pendingInputs.clear();
         room.quantum.pendingRpcs.clear();
+        room.quantum.lastInputs.clear();
+        room.quantum.lastSeenTick.clear();
         room.quantum.recentTicks.clear();
         room.quantum.activeSnapshotWaiters.clear();
         room.quantum.pendingSnapshotWaiters.clear();

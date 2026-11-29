@@ -55,7 +55,9 @@ struct SessionConfigData {
     uint8_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0; // +19h, +10h, +18h, +25h, +26h
     int32_t i2 = 60, i3 = 60, i4 = 60;              // +5Ch, +60h, +64h
     int32_t updateFps = 60;                         // +28h UpdateFPS
-    int32_t i6[13] = {};                            // +2Ch..+58h
+    // +2Ch..+58h. Sonic Pico Park sends 0,60,2,8,3,10,1,4,1,...: i6[1] is the tick clients start simulating at,
+    // i6[3] InputHardTolerance (8), i6[4] InputRedundancy (3) and i6[5] InputRepeatMaxDistance (10).
+    int32_t i6[13] = {};
     uint8_t b5 = 0, b6 = 0;                         // +24h, +68h
     int32_t i19 = 0;                                // +6Ch
 };
@@ -138,6 +140,8 @@ struct RoomState {
     std::map<int32_t, ActorState> actors;
     std::map<int32_t, std::map<uint8_t, ClientInput>> pendingInputs; // tick -> (slot -> input)
     std::map<uint8_t, std::deque<PendingRpc>> pendingRpcs;           // slot -> FIFO queued commands/playerData
+    std::map<uint8_t, ClientInput> lastInputs;                       // slot -> last real input verified for it
+    std::map<uint8_t, int32_t> lastSeenTick;                         // slot -> highest tick its owner sent, even if late
     std::deque<ServerTickEntry> recentTicks;                         // rolling history for late-join snapshot catch-up
     std::vector<int32_t> activeSnapshotWaiters;
     std::vector<int32_t> pendingSnapshotWaiters;
@@ -189,6 +193,30 @@ std::string BuildSimulationStart(const SimulationStart& msg);
 std::string BuildRttUpdate(int32_t rtt);
 std::string BuildFrameSnapshotRequest(int32_t referenceTick);
 std::string BuildFrameSnapshot(const FrameSnapshotMsg& msg);
+
+constexpr int32_t DEFAULT_INPUT_HARD_TOLERANCE = 8;
+constexpr int32_t DEFAULT_INPUT_REPEAT_MAX_DISTANCE = 10;
+
+// SessionConfig knobs, with Quantum's defaults when the host sent no (or an out-of-range) value.
+int32_t InputHardTolerance(const SessionConfigData& cfg);       // ticks the server waits for a late input
+int32_t InputRepeatMaxDistance(const SessionConfigData& cfg);   // ticks a Repeatable input may be repeated
+int32_t FirstSimulatedTick(const SessionConfigData& cfg);       // 0 when unknown
+
+bool ActorOwnsSlot(const RoomState& q, int32_t actor, int32_t slot);
+
+// Queues one client input under its own tick. Inputs for ticks already verified are dropped: they are the
+// redundant resends Quantum adds to every packet, not new input.
+bool StoreClientInput(RoomState& q, int32_t actor, const ClientInput& in);
+
+// Queues a Command or SetPlayerData as the slot's RPC for a later verified tick. SetPlayerData gets the sender's
+// actor number appended (int32 LE), as the Quantum server does: clients read RuntimePlayerData.ActorId from it.
+bool QueuePlayerRpc(RoomState& q, int32_t actor, int32_t player, const OptionalBytes& payload, bool isCommand);
+
+// Verifies ticks from q.nextTick up to clockTick (at most maxTicks). A tick waits until every active slot of a
+// started actor has input for it, or until the clock reaches tick + InputHardTolerance; slots still missing are
+// then filled, repeating the owner's last Repeatable input within InputRepeatMaxDistance. Queued RPCs wait for
+// FirstSimulatedTick. Tolerance 0 verifies on the clock like before.
+std::vector<ServerTickEntry> VerifyTicks(RoomState& q, int32_t clockTick, size_t maxTicks);
 
 // Builds a server->client Event 102 input/tick packet matching DequeueNetworkRecvQueue.
 std::string BuildServerTickPacket(int32_t rttMs, int32_t playerCount, double serverTimeSec,
