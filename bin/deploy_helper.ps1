@@ -13,7 +13,7 @@ param(
     [string]$MaskAppId = "480",
     [string]$Language = "english",
     [string]$DLCs = "",
-    [string]$DLCMode = "all",
+    [string]$DLCMode = "none",
     [string]$ListenPort = "47584",
     [string]$CustomBroadcasts = "",
     [string]$AppIdRealtime = "",
@@ -542,7 +542,7 @@ MaskAppId = $($P.MaskAppId)
 RealAppId = $($P.RealAppId)
 Language = $($P.Language)
 BypassLicenseCheck = $bypassVal
-DLCs = $($P.DLCs)
+DLCs = $(if ($P.DLCs -eq "none") { "" } else { $P.DLCs })
 
 [User]
 ; IdentityMode = auto  -> SteamID is derived from each PC (MachineGuid + instance slot). The patched game
@@ -1361,7 +1361,7 @@ disable_lan_only=false
         [System.IO.File]::WriteAllText((Join-Path $settingsDir "configs.main.ini"), $configsMain)
 
         # Determine effective DLC configuration
-        $effectiveDlcMode = if ($DLCMode) { $DLCMode.ToLower() } else { "all" }
+        $effectiveDlcMode = if ($DLCMode) { $DLCMode.ToLower() } else { "none" }
         if ($DLCs -eq "none") { $effectiveDlcMode = "none" }
         elseif ($DLCs -eq "all") { $effectiveDlcMode = "all" }
         elseif ($DLCs -and $DLCs -ne "all" -and $DLCs -ne "none") { $effectiveDlcMode = "custom" }

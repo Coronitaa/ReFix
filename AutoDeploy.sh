@@ -435,8 +435,8 @@ Mode = $emu
 MaskAppId = $mask
 RealAppId = $APP_ID
 Language = english
-BypassLicenseCheck = true
-DLCs = all
+BypassLicenseCheck = $BYPASS_LICENSE
+DLCs = $DLCS_VALUE
 
 [User]
 IdentityMode = auto
@@ -470,7 +470,7 @@ WindowHeight = 1080
 
 [EOS]
 Mode = $eos
-UnlockDLCs = true
+UnlockDLCs = $BYPASS_LICENSE
 
 [Paths]
 AutoLoadSteamApi = $AUTO_LOAD_STEAM
@@ -601,6 +601,9 @@ if [ -z "$APP_ID" ]; then
     read -r -p "Steam AppID of the game (Enter = 480): " APP_ID
 fi
 APP_ID="${APP_ID:-480}"
+# No DLC prompt: none declared by default; callers may pass REFIX_DLCS=all.
+DLCS_VALUE=""; BYPASS_LICENSE=false
+[ "${REFIX_DLCS:-}" = "all" ] && { DLCS_VALUE=all; BYPASS_LICENSE=true; }
 case "$APP_ID" in *[!0-9]*) die "AppID must be a number: $APP_ID" ;; esac
 USER_NAME="${REFIX_USERNAME:-${USER:-Player}}"
 

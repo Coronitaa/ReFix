@@ -343,28 +343,12 @@ set "PHOTON_REGION="
 set "CUSTOM_PUBLIC_IP="
 set "FIREWALL_AUTO_APPLY=false"
 
-:: ====================================================================
-:: DLC Selection Prompt (All or None)
-:: ====================================================================
-echo:
-echo ====================================================================
-echo               DLC Unlock Configuration
-echo ====================================================================
-echo:
-echo  [1] Unlock ALL DLCs (Universal auto-unlock mode)
-echo  [2] Unlock NO DLCs (Lock all DLCs)
-echo:
-set "DLC_CHOICE=1"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "DLC_CHOICE=Select Option [1-2] (Default: 1): "
-if "%DLC_CHOICE%"=="" set "DLC_CHOICE=1"
-
-set "DLC_MODE=all"
-set "DLCS=all"
-
-if "%DLC_CHOICE%"=="2" (
-    set "DLC_MODE=none"
-    set "DLCS=none"
-)
+:: DLC: no prompt. ReFix declares no DLC as owned by default. Callers (BlueStar) may still pass
+:: REFIX_DLC_MODE=all|none and/or REFIX_DLCS (all, none or a list of AppIDs). Owned DLC can be listed by hand in ReFix.ini ([Steam] DLCs=).
+set "DLC_MODE=none"
+set "DLCS=none"
+if /i "%REFIX_DLC_MODE%"=="all" ( set "DLC_MODE=all" & set "DLCS=all" )
+if /i "%REFIX_DLCS%"=="all" ( set "DLC_MODE=all" & set "DLCS=all" )
 
 :AFTER_DLC_SELECT
 set "BYPASS_LICENSE=true"
