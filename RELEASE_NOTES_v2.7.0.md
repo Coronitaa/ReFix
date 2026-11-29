@@ -20,5 +20,6 @@ This one is about making the overlay yours, plus a few fixes and some housekeepi
 ## Changed
 
 * ReFix.log now says why Mixed stayed on LAN instead of going online through Steam (#42).
+* AutoDeploy no longer asks about DLC; none are declared by default. If you own DLC, list their AppIDs in ReFix.ini ([Steam] DLCs=).
 * The DLC unlocker is gone from the package (DLC_Unlocker.bat, SmokeAPI and Steamless). The uninstaller still cleans up files left by older installs.
 * ReFix is now licensed under GPL-3.0-or-later, with new README and notices.
