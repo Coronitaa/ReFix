@@ -43,6 +43,8 @@ uint32_t WithAlpha(uint32_t c, uint32_t a) { return (c & ~kAlphaMask) | (std::mi
 
 uint32_t Scaled(uint32_t c, float k) { return WithAlpha(c, (uint32_t)((c >> 24) * k + 0.5f)); }
 
+uint32_t AlphaByte(float a) { return (uint32_t)(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f); }
+
 uint32_t Floored(uint32_t c) { return (c >> 24) >= kMinPopupAlpha ? c : WithAlpha(c, kMinPopupAlpha); }
 
 uint32_t Mix(uint32_t a, uint32_t b, float t) {
@@ -132,19 +134,27 @@ float ResolvedPanelAlpha(const StyleDef& d) {
     return a >= 0 ? a : d.animated ? kAutoPanelAlpha : 1.0f;
 }
 
+float OpacityAlpha(int percent, int defaultPercent, float atDefault) {
+    const float s = std::clamp(percent, 0, 100) / 100.0f, d = std::clamp(defaultPercent, 1, 99) / 100.0f;
+    return s <= d ? atDefault * s / d : atDefault + (1.0f - atDefault) * (s - d) / (1.0f - d);
+}
+
 Palette MakePalette(const Appearance& in) {
     const Appearance a = Sanitize(in);
     const StyleDef& d = StyleAt(a.style);
-    const float backdropOp = a.backdropOpacity / 100.0f, cardOp = a.cardOpacity / 100.0f;
     const float elementAlpha = d.metrics.elementAlpha;
     const uint32_t accent = PrimaryOf(a);
     const bool shipped = accent == d.primary;
     Palette p{};
-    p.backdrop = Scaled(d.backdrop, backdropOp);
+    // At the default percent each style looks as shipped (backdrop dimmed to 60% of its alpha); 100% is opaque.
+    auto baseAlpha = [](uint32_t c) { return (c >> 24) / 255.0f; };
+    const auto atBackdrop = [&](int pct) { return AlphaByte(OpacityAlpha(pct, kDefaultBackdropOpacity, baseAlpha(d.backdrop) * 0.6f)); };
+    p.backdrop = WithAlpha(d.backdrop, atBackdrop(a.backdropOpacity));
     p.backdropSolid = WithAlpha(d.backdrop, 250);
     p.panelAlpha = ResolvedPanelAlpha(d);
-    p.panel = Scaled(d.panel, cardOp * p.panelAlpha);   // containers let the backdrop through; rows, modals and popups stay readable
-    p.raised = Floored(Scaled(d.raised, cardOp));
+    // containers let the backdrop through at the default; rows, modals and popups stay readable
+    p.panel = WithAlpha(d.panel, AlphaByte(OpacityAlpha(a.cardOpacity, kDefaultCardOpacity, baseAlpha(d.panel) * p.panelAlpha)));
+    p.raised = WithAlpha(d.raised, AlphaByte(OpacityAlpha(a.cardOpacity, kDefaultCardOpacity, std::max(baseAlpha(d.raised), kMinPopupAlpha / 255.0f))));
     p.panelModal = Floored(d.panel);
     p.popup = Floored(d.raised);
     p.row = Scaled(d.row, elementAlpha);

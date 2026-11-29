@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "blu_license.h"
+#include "blu_activation.h"
 #include "overlay_host.h"
 #include "overlay_gamepad.h"
 #include "overlay_theme.h"
@@ -847,13 +848,17 @@ bool InitThread() {
     return true;
 }
 
-void MaybeRescale(const GameWindow& gw) {
+// Runs every loop, hidden or not: a membership that ends (or starts) while playing changes the look and the sounds at once.
+void SyncMembership() {
+    blu::Tick();
     static bool member = blu::Active();
-    if (blu::Active() != member) {   // activated or expired while playing
-        member = !member;
-        settings::ApplyEntitlements();
-        ui::ApplyStyle(ui::F().scale);
-    }
+    if (blu::Active() == member) return;
+    member = !member;
+    settings::ApplyEntitlements();
+    ui::ApplyStyle(ui::F().scale);
+}
+
+void MaybeRescale(const GameWindow& gw) {
     const float want = ScaleFor(&gw);
     if (std::fabs(want - ui::F().scale) < 0.01f) return;
     ui::BuildFonts(want);
@@ -909,6 +914,7 @@ DWORD WINAPI HostThread(LPVOID) {
         } else if (m == Mode::Overlay || m == Mode::Dialog) {
             SuspendGameRawInput();
         }
+        SyncMembership();
         if (m != Mode::Hidden) MaybeRescale(gw);
         ApplyMode(m, gw);
         if (g_mode == Mode::Hidden) {

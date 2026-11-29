@@ -302,6 +302,9 @@ bool DrawSoundPacks(settings::Values& v) {
     const int rows = (total + perRow - 1) / perRow;
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + rows * (tileH + gap)));
     ImGui::Dummy(ImVec2(0, 0));
+    if (shown != v.soundPack)   // the saved BLU pack is kept (profiles.ini) and comes back with BLU
+        ui::TextColored(ui::color::Muted, i18n::T("Your saved sound pack is locked without BLU and returns when it is active.",
+                                                  "Tu paquete de sonidos guardado está bloqueado sin BLU y vuelve cuando esté activo."));
     if (!pick.empty()) {
         v.soundPack = pick;
         QueuePreview(snd::Cue::Select);

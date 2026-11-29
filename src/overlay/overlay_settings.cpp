@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "overlay_settings.h"
+#include "blu_activation.h"
 #include "blu_license.h"
 #include "overlay_appearance_store.h"
 #include "overlay_sound.h"
@@ -113,6 +114,7 @@ const Values& Get() {
             if (v >= 0) g_values.*k.field = v == 1;
         }
         blu::Init(profiles::RootDir());
+        blu::AutoRefresh();
         LoadSoundValues(ini);
         LoadAppearanceValues(ini);
         int beh = ReadInt(ini, kSection, L"OpenBehavior", (int)GameOpenBehavior::KeepActive);

@@ -227,7 +227,7 @@ bool DrawStyleBubbles(settings::Values& v) {
     const ImVec2 start = ImGui::GetCursorScreenPos();
     for (int i = 0; i < count; ++i) {
         const ImVec2 p0(start.x + (i % cols) * (width + gap), start.y + (i / cols) * rowH);
-        if (StyleTile(i, p0, width, shown.style == i, v.appearance)) {
+        if (StyleTile(i, p0, width, shown.style == i, shown)) {
             if (blu::StyleAllowed(i, member)) {
                 v.appearance.style = i;
                 changed = true;
@@ -238,6 +238,13 @@ bool DrawStyleBubbles(settings::Values& v) {
     }
     ImGui::SetCursorScreenPos(ImVec2(origin.x, start.y + ((count + cols - 1) / cols) * rowH));
     ImGui::Dummy(ImVec2(avail, 0));
+    if (shown.style != v.appearance.style) {   // the saved BLU choice is kept (profiles.ini) and comes back with BLU
+        const ui::StyleDef& saved = ui::StyleAt(v.appearance.style);
+        const std::string note = std::string(i18n::T("Your saved style, ", "Tu estilo guardado, ")) + i18n::T(saved.nameEn, saved.nameEs) +
+                                 i18n::T(", is locked without BLU and returns when it is active.",
+                                         ", está bloqueado sin BLU y vuelve cuando esté activo.");
+        ui::TextColored(ui::color::Muted, note.c_str());
+    }
     return changed;
 }
 
@@ -245,6 +252,9 @@ bool DrawAppearanceColors(settings::Values& v) {
     if (!blu::Active()) {
         ui::TextColored(ui::color::Muted, i18n::T("Your own colours are part of ReFix BLU.",
                                                   "Elegir tus colores es parte de ReFix BLU."));
+        if (v.appearance.primary || v.appearance.secondary)
+            ui::TextColored(ui::color::Muted, i18n::T("Your saved colours are locked and return when BLU is active.",
+                                                      "Tus colores guardados están bloqueados y vuelven cuando BLU esté activo."));
         if (ui::SecondaryButton(i18n::T("Unlock with BLU", "Desbloquear con BLU"))) RequestBlu();
         return false;
     }

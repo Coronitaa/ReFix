@@ -298,6 +298,12 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
             steamProfile = signedIn;
             enableSteamLink = true;
         }
+        // Issue #42: say why Mixed stayed on LAN, so a log settles it.
+        ReFixLog("[SteamLink] Online services %s (overlay choice=%d, ini OnlineServices=%s, Steam signed in=%s)",
+                 enableSteamLink ? "ON" : "OFF (LAN only)", static_cast<int>(settings::SteamOnlineChoice()),
+                 g_cfg.steamOnline, session ? "yes" : "no");
+    } else {
+        ReFixLog("[SteamLink] Steam is not installed: online services OFF (LAN only)");
     }
 #endif
     const std::vector<Profile> mine = profiles::ForGame(all, game);

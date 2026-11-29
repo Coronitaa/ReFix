@@ -91,11 +91,16 @@ struct Appearance {
     bool animated = true;
     uint32_t primary = 0;
     uint32_t secondary = 0;
-    int backdropOpacity = 60;    // percent, kMinBackdropOpacity..100: the full-screen backdrop
-    int cardOpacity = 100;       // percent, kMinCardOpacity..100: the big cards (elements and modals keep readable floors)
+    int backdropOpacity = 70;    // percent, 0..100: the full-screen backdrop (100 = fully opaque)
+    int cardOpacity = 85;        // percent, 0..100: the big cards (100 = fully opaque; modals and popups keep a readable floor)
 };
 constexpr int kMinBackdropOpacity = 0;
-constexpr int kMinCardOpacity = 40;
+constexpr int kMinCardOpacity = 0;
+constexpr int kDefaultBackdropOpacity = 70, kDefaultCardOpacity = 85;
+constexpr int kOpacityScaleVersion = 2;   // saved as OpacityScale: 1 (absent) = old scale, 60/100 defaults and a 40 floor on cards
+// Slider -> alpha (0..1): 0% is clear, 100% is opaque, the default percent gives `atDefault` (the style's own look),
+// linear on each side of it.
+float OpacityAlpha(int percent, int defaultPercent, float atDefault);
 
 int StyleCount();
 const StyleDef& StyleAt(int index);

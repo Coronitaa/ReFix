@@ -20,6 +20,7 @@
 #include "overlay/overlay_settings.h"
 #include "overlay/overlay_sound.h"
 #include "overlay/overlay_theme.h"
+#include "overlay/blu_license.h"
 
 // overlay_theme.cpp reaches for the saved settings and the click sound: stand-ins, as in the Style Lab.
 namespace refix::overlay::settings { const Values& Get() { static Values v; return v; } }
@@ -337,7 +338,7 @@ static void CheckStore() {
     // No file: defaults.
     std::wstring ini = TempIni(L"refix_test_appearance_a.ini");
     Appearance a = LoadAppearance(ini);
-    assert(a.style == 0 && a.animated && a.backdropOpacity == 60 && a.cardOpacity == 100 && a.primary == 0 && a.secondary == 0);
+    assert(a.style == 0 && a.animated && a.backdropOpacity == 70 && a.cardOpacity == 85 && a.primary == 0 && a.secondary == 0);
 
     // Round trip, and the old single key is gone afterwards.
     Appearance want;
@@ -368,12 +369,16 @@ static void CheckStore() {
     ini = TempIni(L"refix_test_appearance_c.ini");
     WritePrivateProfileStringW(L"Appearance", L"Opacity", L"55", ini.c_str());
     a = LoadAppearance(ini);
-    assert(a.backdropOpacity == 55 && a.cardOpacity == 55);
+    assert(a.backdropOpacity == 64 && a.cardOpacity == 47);   // old scale (60/100 defaults) moved to the new one
     WritePrivateProfileStringW(L"Appearance", L"Opacity", L"10", ini.c_str());
     a = LoadAppearance(ini);
-    assert(a.backdropOpacity == 10 && a.cardOpacity == kMinCardOpacity);
+    assert(a.backdropOpacity == 12 && a.cardOpacity == 9);
     WritePrivateProfileStringW(L"Appearance", L"BackdropOpacity", L"20", ini.c_str());
     WritePrivateProfileStringW(L"Appearance", L"Opacity", L"80", ini.c_str());
+    a = LoadAppearance(ini);
+    assert(a.backdropOpacity == 23 && a.cardOpacity == 68);
+    // A file saved with the current scale is taken as is.
+    WritePrivateProfileStringW(L"Appearance", L"OpacityScale", L"2", ini.c_str());
     a = LoadAppearance(ini);
     assert(a.backdropOpacity == 20 && a.cardOpacity == 80);
     DeleteFileW(ini.c_str());
@@ -409,10 +414,9 @@ int main() {
 
     // Classic is the overlay's original look and the default.
     assert(Appearance().style == 0 && !StyleAt(0).hooks.backdrop && StyleAt(0).metrics.plainBorder && !StyleAt(0).animated);
-    Appearance full;   // the original look: nothing dimmed (the default dims the backdrop to 60%)
-    full.backdropOpacity = 100;
+    Appearance full;   // the defaults: the shipped look (backdrop dimmed to 60% of its alpha)
     const Palette classic = MakePalette(full);
-    assert(classic.accent == Rgba(43, 212, 164) && classic.panel == Rgba(18, 22, 29, 242) && classic.backdrop == Rgba(6, 9, 14, 235));
+    assert(classic.accent == Rgba(43, 212, 164) && classic.panel == Rgba(18, 22, 29, 242) && classic.backdrop == Rgba(6, 9, 14, 141));
     assert(classic.accentHover == Rgba(72, 227, 182) && classic.accentInk == Rgba(6, 37, 28) && classic.switchOff == Rgba(58, 66, 80));
 
     int animated = 0;
@@ -443,11 +447,50 @@ int main() {
     half.cardOpacity = 50;
     const Palette h = MakePalette(half);
     assert(Alpha(h.panel) < Alpha(classic.panel) && Alpha(h.panel) > 100 && h.panelModal == classic.panelModal && h.backdrop == classic.backdrop);
-    assert(Alpha(h.popup) >= 224 && Alpha(h.raised) >= 224 && h.row == classic.row);
+    assert(Alpha(h.popup) >= 224 && Alpha(h.raised) < Alpha(classic.raised) && h.row == classic.row);
     Appearance dim;
     dim.backdropOpacity = 50;
     const Palette hb = MakePalette(dim);
     assert(Alpha(hb.backdrop) < Alpha(classic.backdrop) && hb.panel == classic.panel);
+
+    // Sliders: 100% is opaque, 0% clear, the defaults keep each style's look, linear between.
+    assert(Appearance().backdropOpacity == kDefaultBackdropOpacity && Appearance().cardOpacity == kDefaultCardOpacity);
+    assert(OpacityAlpha(0, 70, 0.5f) == 0.0f && OpacityAlpha(100, 70, 0.5f) == 1.0f && std::fabs(OpacityAlpha(70, 70, 0.5f) - 0.5f) < 1e-6f);
+    assert(std::fabs(OpacityAlpha(35, 70, 0.5f) - 0.25f) < 1e-6f && std::fabs(OpacityAlpha(85, 70, 0.5f) - 0.75f) < 1e-6f);
+    for (int i = 0; i < StyleCount(); ++i) {
+        Appearance o;
+        o.style = i;
+        o.backdropOpacity = o.cardOpacity = 100;
+        const Palette on = MakePalette(o);
+        assert(Alpha(on.backdrop) == 255 && Alpha(on.panel) == 255 && Alpha(on.raised) == 255);
+        o.backdropOpacity = o.cardOpacity = 0;
+        const Palette off = MakePalette(o);
+        assert(Alpha(off.backdrop) == 0 && Alpha(off.panel) == 0 && Alpha(off.raised) == 0);
+        int lastB = 0, lastP = 0;
+        for (int pct = 0; pct <= 100; pct += 5) {
+            o.backdropOpacity = o.cardOpacity = pct;
+            const Palette m = MakePalette(o);
+            assert(Alpha(m.backdrop) >= lastB && Alpha(m.panel) >= lastP);
+            lastB = Alpha(m.backdrop);
+            lastP = Alpha(m.panel);
+        }
+        const StyleDef& d = StyleAt(i);
+        Appearance dflt;
+        dflt.style = i;
+        assert(Alpha(MakePalette(dflt).backdrop) == (int)((Alpha(d.backdrop) / 255.0f * 0.6f) * 255.0f + 0.5f));
+    }
+
+    // Without BLU every style draws as Classic with Classic's colours, same palette as the defaults; BLU on keeps the choice.
+    for (int i = 1; i < StyleCount(); ++i) {
+        Appearance pick;
+        pick.style = i;
+        pick.primary = Rgba(200, 40, 40);
+        pick.secondary = Rgba(40, 40, 200);
+        const Palette lockedLook = MakePalette(refix::overlay::blu::Gate(pick, false));
+        const Palette base = MakePalette(Appearance());
+        assert(lockedLook.accent == base.accent && lockedLook.secondary == base.secondary && lockedLook.panel == base.panel);
+        assert(MakePalette(refix::overlay::blu::Gate(pick, true)).accent == Rgba(200, 40, 40));
+    }
 
     // Animation switches: a static style never animates; an animated one follows the player's choice.
     Appearance st;

@@ -21,8 +21,9 @@ namespace refix::overlay::blu {
 namespace {
 
 constexpr char kCodeAlphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";   // Crockford base32: no I, L, O, U
-constexpr size_t kCodeChars = 20, kMaxToken = 1024, kSignatureBytes = 64;
+constexpr size_t kCodeChars = 16, kMaxToken = 1024, kSignatureBytes = 64;
 constexpr ULONGLONG kRecheckMs = 60 * 1000;
+constexpr long long kDay = 24 * 60 * 60, kRefreshEvery = 60 * 60;
 
 bool Sha256(const std::string& data, uint8_t out[32]) {
     BCRYPT_ALG_HANDLE alg = nullptr;
@@ -111,35 +112,43 @@ std::string MachineSecret() {
 std::mutex g_mu;
 std::wstring g_dir;
 Status g_status = Status::None;
-long long g_expires = 0;
+Info g_info;
+int g_slots = 0;
+bool g_slotLost = false;
 std::string g_code;
 ULONGLONG g_checkedAt = 0;
 bool g_checked = false;
 
 std::wstring File() { return g_dir + L"\\blu.lic"; }
 
-bool Write(const std::string& code, const std::string& token, long long lastSeen) {
+bool Write(const std::string& code, const std::string& token, long long lastSeen, int slots, bool slotLost = false) {
     std::ofstream f(File(), std::ios::binary | std::ios::trunc);
-    return f && (f << code << '\n' << token << '\n' << lastSeen << '\n').good();
+    return f && (f << code << '\n' << token << '\n' << lastSeen << '\n' << slots << '\n' << (slotLost ? 1 : 0) << '\n').good();
 }
 
 void CheckLocked() {
     g_checked = true;
     g_checkedAt = GetTickCount64();
     g_status = Status::None;
-    g_expires = 0;
+    g_info = Info();
+    g_slots = 0;
+    g_slotLost = false;
     g_code.clear();
     if (g_dir.empty()) return;
     std::ifstream f(File(), std::ios::binary);
-    std::string code, token, seen;
+    std::string code, token, seen, slots, lost;
     if (!f || !std::getline(f, code) || !std::getline(f, token)) return;
     std::getline(f, seen);
+    std::getline(f, slots);
+    std::getline(f, lost);
+    g_slotLost = lost == "1";
     f.close();
     const long long now = (long long)time(nullptr), lastSeen = std::atoll(seen.c_str());
     code = NormalizeCode(code);
-    g_status = code.empty() ? Status::Invalid : Verify(token, DeviceTag(code), kPublicKey, now, lastSeen, &g_expires);
+    g_status = code.empty() ? Status::Invalid : Verify(token, DeviceTag(code), kPublicKey, now, lastSeen, &g_info);
+    g_slots = std::atoi(slots.c_str());
     if (g_status != Status::Invalid) g_code = code;
-    if (g_status == Status::Active && now > lastSeen + 3600) Write(code, token, now);   // clock watermark, at most hourly
+    if (g_status == Status::Active && now > lastSeen + 3600) Write(code, token, now, g_slots, g_slotLost);   // clock watermark, at most hourly
 }
 
 void Refresh() {
@@ -163,7 +172,7 @@ std::string NormalizeCode(const std::string& typed) {
         if (c == 'O') c = '0';                       // the usual misreadings
         if (c == 'I' || c == 'L') c = '1';
         if (!strchr(kCodeAlphabet, c)) return "";
-        if (i % 5 == 0) out += '-';
+        if (i % 4 == 0) out += '-';
         out += c;
     }
     return out;
@@ -180,9 +189,9 @@ std::string DeviceTag(const std::string& code) {
 }
 
 Status Verify(const std::string& token, const std::string& deviceTag, const uint8_t* publicKey, long long now,
-              long long lastSeen, long long* expires) {
-    if (expires) *expires = 0;
-    if (token.size() > kMaxToken || token.compare(0, 5, "BLU1.") != 0) return Status::Invalid;
+              long long lastSeen, Info* info) {
+    if (info) *info = Info();
+    if (token.size() > kMaxToken || token.compare(0, 5, "BLU2.") != 0) return Status::Invalid;
     const size_t dot = token.find('.', 5);
     if (dot == std::string::npos) return Status::Invalid;
     std::vector<uint8_t> payload, sig;
@@ -190,16 +199,34 @@ Status Verify(const std::string& token, const std::string& deviceTag, const uint
     // The signature covers everything before the second dot, version prefix included.
     if (!VerifySignature(token.substr(0, dot), sig, publicKey)) return Status::Invalid;
     const std::string text(payload.begin(), payload.end());
-    const size_t a = text.find('|'), b = text.find('|', a + 1), c = text.find('|', b + 1);
-    if (a == std::string::npos || b == std::string::npos || c == std::string::npos || text.substr(0, a) != "1") return Status::Invalid;
-    const std::string device = text.substr(a + 1, b - a - 1);
-    const long long issued = std::atoll(text.c_str() + b + 1), until = std::atoll(text.c_str() + c + 1);
-    if (issued <= 0 || until <= issued) return Status::Invalid;
+    size_t bar[4];
+    bar[0] = text.find('|');
+    for (int i = 1; i < 4; ++i) bar[i] = bar[i - 1] == std::string::npos ? bar[i - 1] : text.find('|', bar[i - 1] + 1);
+    if (bar[3] == std::string::npos || text.substr(0, bar[0]) != "2") return Status::Invalid;
+    const std::string device = text.substr(bar[0] + 1, bar[1] - bar[0] - 1);
+    Info t;
+    t.issued = std::atoll(text.c_str() + bar[1] + 1);
+    t.tokenExp = std::atoll(text.c_str() + bar[2] + 1);
+    t.memberExp = std::atoll(text.c_str() + bar[3] + 1);
+    if (t.issued <= 0 || t.tokenExp <= t.issued || t.memberExp < t.tokenExp) return Status::Invalid;
     if (deviceTag.empty() || device != deviceTag) return Status::WrongDevice;
-    if (expires) *expires = until;
-    // `issued` is the server's time of this very activation (or move), so a clock set before it is wrong.
-    if (now + kClockSlack < std::max(issued, lastSeen)) return Status::ClockWrong;
-    return now < until && lastSeen < until ? Status::Active : Status::Expired;
+    if (info) *info = t;
+    // `issued` is the server's time of this very activation, so a clock set before it is wrong.
+    if (now + kClockSlack < std::max(t.issued, lastSeen)) return Status::ClockWrong;
+    return now < t.tokenExp && lastSeen < t.tokenExp ? Status::Active : Status::Expired;
+}
+
+std::string ActivationBody(const std::string& code, const std::string& deviceTag, bool refresh) {
+    // code and device are [A-Z0-9-] and hex: nothing to escape
+    return "{\"code\":\"" + code + "\",\"device\":\"" + deviceTag + "\"" + (refresh ? ",\"refresh\":true" : "") + "}";
+}
+
+int DaysLeft(long long now, long long memberExp) {
+    return memberExp <= now ? 0 : (int)((memberExp - now + kDay - 1) / kDay);
+}
+
+bool NeedsRefresh(long long now, long long lastTry) {
+    return lastTry <= 0 || now - lastTry >= kRefreshEvery || now < lastTry;
 }
 
 void Init(const std::wstring& dir) {
@@ -209,14 +236,27 @@ void Init(const std::wstring& dir) {
     g_checked = false;
 }
 
-bool Save(const std::string& code, const std::string& token) {
+bool Save(const std::string& code, const std::string& token, int slotsUsed) {
     std::lock_guard<std::mutex> lock(g_mu);
     const long long now = (long long)time(nullptr);
     if (g_dir.empty() || Verify(token, DeviceTag(code), kPublicKey, now, 0) != Status::Active) return false;
     CreateDirectoryW(g_dir.c_str(), nullptr);
-    const bool ok = Write(code, token, now);
+    const bool ok = Write(code, token, now, slotsUsed);
     CheckLocked();
     return ok;
+}
+
+void MarkSlotLost() {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_dir.empty()) return;
+    std::ifstream f(File(), std::ios::binary);
+    std::string code, token, seen, slots;
+    if (!f || !std::getline(f, code) || !std::getline(f, token)) return;
+    std::getline(f, seen);
+    std::getline(f, slots);
+    f.close();
+    Write(code, token, std::atoll(seen.c_str()), std::atoi(slots.c_str()), true);
+    CheckLocked();
 }
 
 void Remove() {
@@ -227,7 +267,10 @@ void Remove() {
 
 Status State() { std::lock_guard<std::mutex> lock(g_mu); Refresh(); return g_status; }
 bool Active() { return State() == Status::Active; }
-long long Expires() { std::lock_guard<std::mutex> lock(g_mu); Refresh(); return g_expires; }
+long long Expires() { return Current().memberExp; }
+Info Current() { std::lock_guard<std::mutex> lock(g_mu); Refresh(); return g_info; }
+bool SlotLost() { std::lock_guard<std::mutex> lock(g_mu); Refresh(); return g_slotLost; }
+int SlotsUsed() { std::lock_guard<std::mutex> lock(g_mu); Refresh(); return g_slots; }
 std::string SavedCode() { std::lock_guard<std::mutex> lock(g_mu); Refresh(); return g_code; }
 
 bool StyleAllowed(int style, bool member) { return member || style == 0; }

@@ -34,15 +34,13 @@ void Paragraph(ImU32 color, const char* text) {
 const char* ErrorText(blu::Error e) {
     switch (e) {
     case blu::Error::None: return i18n::T("BLU is active on this PC. Thank you!", "BLU está activo en este PC. ¡Gracias!");
-    case blu::Error::BadCode: return i18n::T("That is not a BLU code. It looks like BLU-XXXXX-XXXXX-XXXXX-XXXXX.",
-                                             "Eso no es un código BLU. Tiene la forma BLU-XXXXX-XXXXX-XXXXX-XXXXX.");
+    case blu::Error::BadCode: return i18n::T("That is not a BLU code. It looks like BLU-XXXX-XXXX-XXXX-XXXX.",
+                                             "Eso no es un código BLU. Tiene la forma BLU-XXXX-XXXX-XXXX-XXXX.");
     case blu::Error::UnknownCode: return i18n::T("This code does not exist. Check it and try again.", "Este código no existe. Revísalo e inténtalo otra vez.");
-    case blu::Error::TransferLimit: return i18n::T("This code was already moved to another PC twice this year.",
-                                                   "Este código ya se movió a otro PC dos veces este año.");
-    case blu::Error::TransferWait: return i18n::T("This code changed PC recently. It can move again 30 days after the last move.",
-                                                  "Este código cambió de PC hace poco. Puede moverse otra vez 30 días después del último cambio.");
-    case blu::Error::Expired: return i18n::T("This code's year has ended.", "El año de este código ya terminó.");
-    case blu::Error::Revoked: return i18n::T("This code was cancelled (refunded payment).", "Este código fue anulado (pago reembolsado).");
+    case blu::Error::SlotLost: return i18n::T("This code is already used on 2 other PCs. Activate it here to replace the oldest one.",
+                                              "Este código ya se usa en 2 PC. Actívalo aquí para reemplazar el más antiguo.");
+    case blu::Error::Expired: return i18n::T("This code's membership has ended. Renew it on the web.", "La membresía de este código terminó. Renuévala en la web.");
+    case blu::Error::Revoked: return i18n::T("This code was revoked. If you think this is a mistake, contact support.", "Este código fue revocado. Si crees que es un error, contacta con soporte.");
     case blu::Error::Network: return i18n::T("The BLU server cannot be reached. Check your connection.",
                                              "No se puede contactar con el servidor BLU. Revisa tu conexión.");
     default: return i18n::T("Activation failed. Try again later.", "La activación falló. Inténtalo más tarde.");
@@ -85,10 +83,20 @@ bool DrawBluSection() {
     ImGui::PushFont(ui::F().strong);
     switch (status) {
     case blu::Status::Active:
-        ui::TextColored(ui::color::Accent, (std::string(i18n::T("BLU member until ", "Miembro BLU hasta el ")) + Date(blu::Expires())).c_str());
+    {
+        const int days = blu::DaysLeft((long long)time(nullptr), blu::Expires());
+        char line[128];
+        std::snprintf(line, sizeof(line), i18n::T("BLU active — %d days left", "BLU activo — quedan %d días"), days);
+        ui::TextColored(ui::color::Accent, line);
         break;
+    }
     case blu::Status::Expired:
-        ui::TextColored(ui::color::Danger, i18n::T("Your BLU year has ended.", "Tu año BLU ha terminado."));
+        if (blu::SlotLost()) {
+            ui::TextColored(ui::color::Danger, i18n::T("This code was activated on another PC; enter it again to get BLU back here.",
+                                                       "Esta clave se activó en otro PC; vuelve a introducirla para recuperar BLU aquí"));
+            break;
+        }
+        ui::TextColored(ui::color::Danger, i18n::T("Your BLU token ended. Connect to the internet to renew it, or renew your membership.", "Tu licencia BLU terminó. Conéctate a internet para renovarla, o renueva tu membresía."));
         break;
     case blu::Status::WrongDevice:
         ui::TextColored(ui::color::Danger, i18n::T("This licence belongs to another PC. Activate your code here to move it.",
@@ -102,18 +110,29 @@ bool DrawBluSection() {
                                                    "La licencia guardada no es válida. Activa tu código otra vez."));
         break;
     default:
+        if (blu::DropReason() != blu::Error::None) {   // the server just removed the licence
+            ui::TextColored(ui::color::Danger, ErrorText(blu::DropReason()));
+            break;
+        }
         ImGui::TextUnformatted(i18n::T("You are not a BLU member.", "No eres miembro BLU."));
         break;
     }
     ImGui::PopFont();
+    if (member) {
+        char info[160];
+        std::snprintf(info, sizeof(info), i18n::T("Valid until %s - devices %d/2. Renew on the web before it ends; time adds up.",
+                                                  "Válido hasta %s - dispositivos %d/2. Renueva en la web antes de que termine; el tiempo se suma."),
+                      Date(blu::Expires()).c_str(), blu::SlotsUsed());
+        Paragraph(ui::color::Muted, info);
+    }
     ImGui::Dummy(ImVec2(0, ui::S(4)));
-    Paragraph(ui::color::Muted, i18n::T("BLU unlocks every style, your own colours and all the extra sound packs: 5 USD, one year, one PC. "
+    Paragraph(ui::color::Muted, i18n::T("BLU unlocks every style, your own colours and all the extra sound packs: from 5 USD, one year, 2 PCs. "
                                         "The Classic style, opacity, the Soft sounds and your own sound packs are always free.",
-                                        "BLU desbloquea todos los estilos, tus propios colores y todos los paquetes de sonidos extra: 5 USD, un año, un PC. "
+                                        "BLU desbloquea todos los estilos, tus propios colores y todos los paquetes de sonidos extra: desde 5 USD, un año, 2 PC. "
                                         "El estilo Clásico, la opacidad, el sonido Suave y tus paquetes personalizados son siempre gratis."));
     ImGui::Dummy(ImVec2(0, ui::S(8)));
     bool openStore = false;
-    if (ui::PrimaryButton(member ? i18n::T("Renew on the web", "Renovar en la web") : i18n::T("Get BLU (5 USD)", "Conseguir BLU (5 USD)")))
+    if (ui::PrimaryButton(member ? i18n::T("Renew on the web", "Renovar en la web") : i18n::T("Get BLU (from 5 USD)", "Conseguir BLU (desde 5 USD)")))
         openStore = true;
     if (member) {
         ImGui::SameLine(0, ui::S(10));
@@ -125,7 +144,7 @@ bool DrawBluSection() {
     ImGui::TextUnformatted(i18n::T("Activate a code", "Activar un código"));
     ImGui::PopFont();
     ImGui::SetNextItemWidth(ui::S(300));
-    const bool enter = ImGui::InputTextWithHint("##blucode", "BLU-XXXXX-XXXXX-XXXXX-XXXXX", s_code, sizeof(s_code),
+    const bool enter = ImGui::InputTextWithHint("##blucode", "BLU-XXXX-XXXX-XXXX-XXXX", s_code, sizeof(s_code),
                                                 ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase);
     ImGui::SameLine(0, ui::S(10));
     if (ui::SecondaryButton(i18n::T("Paste", "Pegar"))) {
@@ -144,12 +163,21 @@ bool DrawBluSection() {
     ImGui::Dummy(ImVec2(0, ui::S(14)));
     ImGui::PushFont(ui::F().caption);
     Paragraph(ui::color::Faint, i18n::T("Privacy: no account. Activating sends only your code and an anonymous fingerprint of this PC; after that "
-                                        "the licence is checked on your PC, without contacting any server. You can move the code to another PC "
-                                        "twice a year.",
+                                        "the licence is checked on your PC and renewed online by itself. A code works on 2 PCs; "
+                                        "activating a third replaces the oldest.",
                                         "Privacidad: sin cuenta. Al activar solo se envían tu código y una huella anónima de este PC; después la "
-                                        "licencia se comprueba en tu PC, sin contactar ningún servidor. Puedes mover el código a otro PC dos veces "
-                                        "al año."));
+                                        "licencia se comprueba en tu PC y se renueva sola por internet. Un código sirve en 2 PC; "
+                                        "activar un tercero reemplaza el más antiguo."));
     ImGui::PopFont();
+
+    // BLU+: announced, not for sale yet.
+    ImGui::Dummy(ImVec2(0, ui::S(14)));
+    ImGui::BeginDisabled();
+    ImGui::PushFont(ui::F().strong);
+    ImGui::TextUnformatted(i18n::T("BLU+  (coming soon)", "BLU+  (Próximamente)"));
+    ImGui::PopFont();
+    Paragraph(ui::color::Muted, i18n::T("Built-in testing tools.", "Herramientas de testing integradas."));
+    ImGui::EndDisabled();
     return openStore;
 }
 
