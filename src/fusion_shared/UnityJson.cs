@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 
@@ -10,11 +11,13 @@ namespace ReFixFusionShared;
 // Reads JSON written by UnityEngine.JsonUtility (which needs the Unity engine at run time) with Unity's rules:
 // public and [SerializeField] fields, no [NonSerialized] ones, enums as numbers, missing members keep defaults.
 static class UnityJson {
-    public static T FromJson<T>(string json) where T : new() {
+    public static T FromJson<T>(string json) where T : new() => (T)FromJson(json, typeof(T));
+
+    public static object FromJson(string json, Type targetType) {
         using JsonDocument doc = JsonDocument.Parse(json);
-        object target = new T();
+        object target = Activator.CreateInstance(targetType);
         Fill(target, doc.RootElement);
-        return (T)target;
+        return target;
     }
 
     static void Fill(object target, JsonElement obj) {
@@ -32,7 +35,7 @@ static class UnityJson {
 
     static bool IsSerialized(FieldInfo field) {
         if (field.IsStatic || field.IsInitOnly || field.IsNotSerialized) return false;
-        return field.IsPublic || field.GetCustomAttribute<UnityEngine.SerializeField>() != null;
+        return field.IsPublic || field.GetCustomAttributesData().Any(a => a.AttributeType.Name == "SerializeField");
     }
 
     static object Convert(JsonElement value, Type type, object current) {

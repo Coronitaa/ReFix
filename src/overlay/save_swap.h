@@ -64,4 +64,19 @@ void ForgetOwner(const std::wstring& profileId);
 std::vector<Location> OwnedBy(const std::wstring& profileId);
 std::wstring StashOf(const std::wstring& profileId, const std::wstring& label);
 
+// Imports any synced Unity PlayerPrefs registry snapshot into the active profile's isolated HKCU subtree.
+void SyncUnityRegistryAfterPull(const std::wstring& profileId);
+
+// Profile-isolated Unity PlayerPrefs operations (HKCU\Software\ReFix\Profiles\<id>\Unity\<Company>\<Product>).
+bool UnityPrefHasKey(const char* key);
+int32_t UnityPrefGetInt(const char* key, int32_t defaultVal);
+float UnityPrefGetFloat(const char* key, float defaultVal);
+std::string UnityPrefGetString(const char* key, const char* defaultVal);
+bool UnityPrefSetInt(const char* key, int32_t val);
+bool UnityPrefSetFloat(const char* key, float val);
+bool UnityPrefSetString(const char* key, const char* val);
+void UnityPrefDeleteKey(const char* key);
+void UnityPrefDeleteAll();
+void UnityPrefSave();
+
 } // namespace refix::overlay::saves

@@ -368,6 +368,7 @@ bool Apply(const Profile& p, const FileList& files) {
         std::ofstream out(target, std::ios::binary | std::ios::trunc);
         if (!out || !out.write((const char*)data.data(), (std::streamsize)data.size())) return false;
     }
+    saves::SyncUnityRegistryAfterPull(p.id);
     return true;
 }
 

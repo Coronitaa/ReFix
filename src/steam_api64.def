@@ -1,5 +1,6 @@
 LIBRARY steam_api64
 EXPORTS
+    ReFix_EarlyBootHooks
     ReFix_NotifyLobbyID
     ReFix_NotifyLobbyMemberChange
     ReFix_RegisterP2PPeer

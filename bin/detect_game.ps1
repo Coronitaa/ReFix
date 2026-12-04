@@ -244,6 +244,17 @@ if (-not $detectedAppId -or $detectedAppId -eq "480") {
 # 4. Check for presence of Steam and EOS
 $hasSteam = $false
 if ($steamDlls.Count -gt 0) { $hasSteam = $true }
+if (-not $hasSteam -and $chosenExe) {
+    if ((Test-Path -LiteralPath (Join-Path $chosenExe.DirectoryName "steam.dll")) -or
+        (Test-Path -LiteralPath (Join-Path $chosenExe.DirectoryName "steam_original.dll"))) {
+        $hasSteam = $true
+    } elseif ($chosenExe.Length -le 64MB) {
+        try {
+            $exeTxt = [System.Text.Encoding]::GetEncoding("iso-8859-1").GetString([System.IO.File]::ReadAllBytes($chosenExe.FullName))
+            if ($exeTxt -match '(?i)(?:^|[\x00/\\''"\s])steam\.dll\x00') { $hasSteam = $true }
+        } catch {}
+    }
+}
 
 $hasEos = $false
 $eosFiles = Get-ChildItem -LiteralPath $target -Filter "*EOSSDK*" -Recurse -File -ErrorAction SilentlyContinue

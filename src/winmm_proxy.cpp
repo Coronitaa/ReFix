@@ -527,6 +527,9 @@ static bool IsHelperOrToolProcess(const std::string& exeName) {
            lowerName.find("crashpad") != std::string::npos;
 }
 
+static std::string g_resolvedBaseDir;
+static bool g_isValveOnlineMode = false;
+
 static void LoadAndApplyConfig() {
     char exePath[MAX_PATH];
     GetModuleFileNameA(NULL, exePath, MAX_PATH);
@@ -541,6 +544,7 @@ static void LoadAndApplyConfig() {
     if (pos != std::string::npos) {
         baseDir = iniPath.substr(0, pos);
     }
+    g_resolvedBaseDir = baseDir;
     std::string candidates[] = {
         baseDir + "\\ReFix.ini",
         baseDir + "\\..\\ReFix.ini",
@@ -566,6 +570,7 @@ static void LoadAndApplyConfig() {
     }
 
     GetPrivateProfileStringA("Online", "Mode", "valve", mode, sizeof(mode), iniPath.c_str());
+    g_isValveOnlineMode = (_stricmp(mode, "valve") == 0 || _stricmp(mode, "steam") == 0);
 
     // --- Debug & UI Config ---
     GetPrivateProfileStringA("Debug", "EnableConsole", "false", buf, sizeof(buf), iniPath.c_str());
@@ -848,6 +853,168 @@ static void StartConsoleHotkeyMonitor() {
     if (h) CloseHandle(h);
 }
 
+static INIT_ONCE g_earlyBootOnce = INIT_ONCE_STATIC_INIT;
+
+static HMODULE FindAndPreloadSteamApi(const std::string& baseDir) {
+#ifdef _WIN64
+    const char* steamDll = "steam_api64.dll";
+    const char* subArch = "Win64";
+    const char* unityArch = "x86_64";
+#else
+    const char* steamDll = "steam_api.dll";
+    const char* subArch = "Win32";
+    const char* unityArch = "x86";
+#endif
+    if (HMODULE existing = GetModuleHandleA(steamDll)) return existing;
+    if (baseDir.empty()) return nullptr;
+
+    std::string direct = baseDir + "\\" + steamDll;
+    if (GetFileAttributesA(direct.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (HMODULE h = LoadLibraryA(direct.c_str())) return h;
+    }
+
+    // Unreal Engine: <Project>\Binaries\Win64 -> ..\..\..\Engine\Binaries\ThirdParty\Steamworks\Steamv*\Win64
+    std::string swRoot = baseDir + "\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\";
+    WIN32_FIND_DATAA fd{};
+    HANDLE hFind = FindFirstFileA((swRoot + "Steamv*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                std::string cand = swRoot + fd.cFileName + "\\" + subArch + "\\" + steamDll;
+                if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    FindClose(hFind);
+                    if (HMODULE h = LoadLibraryA(cand.c_str())) return h;
+                    break;
+                }
+            }
+        } while (FindNextFileA(hFind, &fd));
+        if (hFind != INVALID_HANDLE_VALUE) FindClose(hFind);
+    }
+
+    // Unity: *_Data\Plugins\<arch>\steam_api*.dll
+    WIN32_FIND_DATAA ufd{};
+    HANDLE hU = FindFirstFileA((baseDir + "\\*_Data").c_str(), &ufd);
+    if (hU != INVALID_HANDLE_VALUE) {
+        do {
+            if (ufd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                std::string cand = baseDir + "\\" + ufd.cFileName + "\\Plugins\\" + unityArch + "\\" + steamDll;
+                if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    FindClose(hU);
+                    if (HMODULE h = LoadLibraryA(cand.c_str())) return h;
+                    break;
+                }
+            }
+        } while (FindNextFileA(hU, &ufd));
+        if (hU != INVALID_HANDLE_VALUE) FindClose(hU);
+    }
+    return nullptr;
+}
+
+static BOOL CALLBACK EarlyBootOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
+#ifdef _WIN64
+    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+#else
+    HMODULE hSteam = GetModuleHandleA("steam_api.dll");
+#endif
+    if (!hSteam && !g_isValveOnlineMode) {
+        hSteam = FindAndPreloadSteamApi(g_resolvedBaseDir);
+    }
+    if (hSteam) {
+        typedef void (*fn_EarlyBoot_t)();
+        if (auto fn = (fn_EarlyBoot_t)GetProcAddress(hSteam, "ReFix_EarlyBootHooks")) {
+            fn();
+        }
+    }
+    return TRUE;
+}
+
+static void TriggerEarlySteamHooks() {
+    InitOnceExecuteOnce(&g_earlyBootOnce, EarlyBootOnceCallback, nullptr, nullptr);
+}
+
+using FnCertOpenSystemStoreW_t = HCERTSTORE (WINAPI*)(HCRYPTPROV_LEGACY, LPCWSTR);
+using FnCertOpenStore_t = HCERTSTORE (WINAPI*)(LPCSTR, DWORD, HCRYPTPROV_LEGACY, DWORD, const void*);
+static FnCertOpenSystemStoreW_t g_origExeCertOpenSystemStoreW = nullptr;
+static FnCertOpenStore_t g_origExeCertOpenStore = nullptr;
+
+static HCERTSTORE WINAPI Early_CertOpenSystemStoreW(HCRYPTPROV_LEGACY hProv, LPCWSTR szSubsystemProtocol) {
+    TriggerEarlySteamHooks();
+    HMODULE hCrypt = GetModuleHandleW(L"crypt32.dll");
+    auto live = hCrypt ? (FnCertOpenSystemStoreW_t)GetProcAddress(hCrypt, "CertOpenSystemStoreW") : nullptr;
+    auto fn = live ? live : g_origExeCertOpenSystemStoreW;
+    return fn ? fn(hProv, szSubsystemProtocol) : nullptr;
+}
+
+static HCERTSTORE WINAPI Early_CertOpenStore(LPCSTR lpszStoreProvider, DWORD dwEncoding, HCRYPTPROV_LEGACY hProv, DWORD dwFlags, const void* pvPara) {
+    TriggerEarlySteamHooks();
+    HMODULE hCrypt = GetModuleHandleW(L"crypt32.dll");
+    auto live = hCrypt ? (FnCertOpenStore_t)GetProcAddress(hCrypt, "CertOpenStore") : nullptr;
+    auto fn = live ? live : g_origExeCertOpenStore;
+    return fn ? fn(lpszStoreProvider, dwEncoding, hProv, dwFlags, pvPara) : nullptr;
+}
+
+static void PatchCrypt32StoreIatInMainExe() {
+    HMODULE hExe = GetModuleHandleW(NULL);
+    if (!hExe) return;
+    __try {
+        auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(hExe);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+        auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>((uintptr_t)hExe + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+        auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (dir.VirtualAddress == 0 || dir.Size == 0) return;
+        auto desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>((uintptr_t)hExe + dir.VirtualAddress);
+        for (; desc->Name != 0; ++desc) {
+            const char* modName = reinterpret_cast<const char*>((uintptr_t)hExe + desc->Name);
+            if (_stricmp(modName, "crypt32.dll") != 0 || desc->FirstThunk == 0 || !desc->OriginalFirstThunk) continue;
+            auto thunk = reinterpret_cast<IMAGE_THUNK_DATA*>((uintptr_t)hExe + desc->FirstThunk);
+            auto orig = reinterpret_cast<IMAGE_THUNK_DATA*>((uintptr_t)hExe + desc->OriginalFirstThunk);
+            for (; thunk->u1.Function != 0 && orig->u1.AddressOfData != 0; ++thunk, ++orig) {
+                if (IMAGE_SNAP_BY_ORDINAL(orig->u1.Ordinal)) continue;
+                auto ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>((uintptr_t)hExe + orig->u1.AddressOfData);
+                const char* fnName = reinterpret_cast<const char*>(ibn->Name);
+                void* hookPtr = nullptr;
+                void** origSlot = nullptr;
+                if (strcmp(fnName, "CertOpenSystemStoreW") == 0) {
+                    hookPtr = (void*)&Early_CertOpenSystemStoreW;
+                    origSlot = (void**)&g_origExeCertOpenSystemStoreW;
+                } else if (strcmp(fnName, "CertOpenStore") == 0) {
+                    hookPtr = (void*)&Early_CertOpenStore;
+                    origSlot = (void**)&g_origExeCertOpenStore;
+                }
+                if (hookPtr && origSlot) {
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt)) {
+                        if (!*origSlot) *origSlot = reinterpret_cast<void*>(thunk->u1.Function);
+                        thunk->u1.Function = reinterpret_cast<uintptr_t>(hookPtr);
+                        VirtualProtect(&thunk->u1.Function, sizeof(void*), oldProt, &oldProt);
+                    }
+                }
+            }
+            break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static DWORD WINAPI EarlyBootThreadProc(LPVOID) {
+    TriggerEarlySteamHooks();
+    return 0;
+}
+
+extern "C" UINT WINAPI ReFix_timeBeginPeriod(UINT uPeriod) {
+    TriggerEarlySteamHooks();
+    if (!g_winmmProcs[134]) InitWinmmProxy();
+    using Fn = UINT (WINAPI*)(UINT);
+    return g_winmmProcs[134] ? ((Fn)g_winmmProcs[134])(uPeriod) : 0;
+}
+
+extern "C" DWORD WINAPI ReFix_timeGetTime() {
+    TriggerEarlySteamHooks();
+    if (!g_winmmProcs[138]) InitWinmmProxy();
+    using Fn = DWORD (WINAPI*)();
+    return g_winmmProcs[138] ? ((Fn)g_winmmProcs[138])() : GetTickCount();
+}
+
 extern "C" __declspec(dllexport) int ReFix() {
     return 1;
 }
@@ -859,6 +1026,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             InitWinmmProxy();
             LoadAndApplyConfig();
             StartConsoleHotkeyMonitor();
+            if (!g_isValveOnlineMode && !g_resolvedBaseDir.empty()) {
+                PatchCrypt32StoreIatInMainExe();
+                HANDLE hEarly = CreateThread(NULL, 0, EarlyBootThreadProc, NULL, 0, NULL);
+                if (hEarly) CloseHandle(hEarly);
+            }
             break;
     }
     return TRUE;

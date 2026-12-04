@@ -261,14 +261,16 @@ function Detect-UNAE-Topology {
     param([string]$TargetDir)
 
     # ReFix's own Fusion Shared server (ReFix\FusionShared) carries Fusion/NanoSockets DLLs: never count it as the game's.
-    $hasPhotonRealtime = (Get-ChildItem -LiteralPath $TargetDir -Filter "PhotonRealtime.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasPhoton3Unity   = (Get-ChildItem -LiteralPath $TargetDir -Filter "Photon3Unity3D.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasPhotonVoice    = (Get-ChildItem -LiteralPath $TargetDir -Filter "PhotonVoice.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasPhotonFusion   = (Get-ChildItem -LiteralPath $TargetDir -Filter "Fusion.Runtime.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasNanosockets    = (Get-ChildItem -LiteralPath $TargetDir -Filter "nanosockets.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasMirror         = (Get-ChildItem -LiteralPath $TargetDir -Filter "Mirror.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasKcp            = (Get-ChildItem -LiteralPath $TargetDir -Filter "kcp2k.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasEOS            = (Get-ChildItem -LiteralPath $TargetDir -Filter "*EOSSDK*.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
+    $photonDlls = @(Get-ChildItem -LiteralPath $TargetDir -Filter "*.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' })
+    $hasPhotonRealtime = ($photonDlls | Where-Object { $_.Name -in @("PhotonRealtime.dll","Photon.Realtime.dll","PhotonClient.dll") } | Measure-Object).Count -gt 0
+    $hasPhoton3Unity   = ($photonDlls | Where-Object { $_.Name -eq "Photon3Unity3D.dll" } | Measure-Object).Count -gt 0
+    $hasPhotonVoice    = ($photonDlls | Where-Object { $_.Name -eq "PhotonVoice.dll" } | Measure-Object).Count -gt 0
+    $hasPhotonFusion   = ($photonDlls | Where-Object { $_.Name -eq "Fusion.Runtime.dll" } | Measure-Object).Count -gt 0
+    $hasNanosockets    = ($photonDlls | Where-Object { $_.Name -eq "nanosockets.dll" } | Measure-Object).Count -gt 0
+    $hasMirror         = ($photonDlls | Where-Object { $_.Name -eq "Mirror.dll" } | Measure-Object).Count -gt 0
+    $hasKcp            = ($photonDlls | Where-Object { $_.Name -eq "kcp2k.dll" } | Measure-Object).Count -gt 0
+    $hasEOS            = ($photonDlls | Where-Object { $_.Name -like "*EOSSDK*.dll" } | Measure-Object).Count -gt 0
+    $hasPlayFab        = ($photonDlls | Where-Object { $_.Name -in @("PlayFabMultiplayerWin.dll","PartyWin.dll") } | Measure-Object).Count -gt 0
 
     $il2cppMeta = Get-ChildItem -LiteralPath $TargetDir -Filter "global-metadata.dat" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
     $il2cppPUN = $false
@@ -301,6 +303,7 @@ function Detect-UNAE-Topology {
             DirectP2PAllowed = $true
             P2PPort = $port
             UsesPhoton = $usesPhoton
+            UsesPlayFab = $hasPlayFab
         }
     } elseif ($hasPhotonRealtime -or $hasPhoton3Unity -or $il2cppPUN -or $hasPhotonVoice) {
         return @{
@@ -311,6 +314,7 @@ function Detect-UNAE-Topology {
             DirectP2PAllowed = $false
             P2PPort = "7777"
             UsesPhoton = $usesPhoton
+            UsesPlayFab = $hasPlayFab
         }
     } else {
         $defaultP2PPort = if ($EngineType -eq "Source") { "27015" } else { "7777" }
@@ -322,6 +326,7 @@ function Detect-UNAE-Topology {
             DirectP2PAllowed = $true
             P2PPort = $defaultP2PPort
             UsesPhoton = $usesPhoton
+            UsesPlayFab = $hasPlayFab
         }
     }
 }
@@ -378,6 +383,10 @@ function Generate-UNAE-ReFixIni {
     # choice: re-decide it. Without this a redeploy keeps the emulator off on one PC while the other uses it,
     # and the joining player hits real Photon Cloud with a Spacewar ticket ("Custom Authentication Failed").
     if ($photonBackend -eq "OfficialPhoton") { $photonBackend = $photonDefault }
+    $playFabDefault = if ($P.UsesPlayFab) { "ReFixPlayFab" } else { "auto" }
+    $playFabBackend = & $Pick "PlayFab" "Backend" $playFabDefault
+    if ($P.UsesPlayFab -and $playFabBackend -eq "auto") { $playFabBackend = "ReFixPlayFab" }
+    if (-not $P.UsesPlayFab -and $playFabBackend -eq "ReFixPlayFab") { $playFabBackend = "auto" }
     # Server list: searched under the game's real AppID when it is known and masked (Spacewar), so the game's public
     # dedicated / community servers show up; as 480 they never did. An existing "false" is what older templates
     # always wrote, not a choice: re-decided like the Photon backend above. "true" set by hand is kept.
@@ -507,6 +516,17 @@ DefaultRegion = $defRegion
 
 ; Keeps the player's region choice in games such as Phasmophobia and R.E.P.O.
 PreserveGameUiRegion = true
+
+
+; =============================================================================
+; PlayFab HTTP / Multiplayer / Party Networking
+; =============================================================================
+[PlayFab]
+; PlayFab backend:
+;   auto            - Auto-detects PlayFabMultiplayerWin.dll / PartyWin.dll.
+;   ReFixPlayFab    - ReFix's local+SteamLink LAN/WAN PlayFab + Party emulator.
+;   OfficialPlayFab - Real Microsoft Azure PlayFab servers (requires valid auth).
+Backend = $playFabBackend
 
 
 ; =============================================================================
@@ -974,6 +994,7 @@ switch ($OnlineMode) {
             PhotonRegion        = $PhotonRegion
             P2PPort             = $p2pPortVal
             UsesPhoton          = $(if ($unaeTopology) { $unaeTopology.UsesPhoton } else { $false })
+            UsesPlayFab         = $(if ($unaeTopology) { $unaeTopology.UsesPlayFab } else { $false })
         }
         Write-Host "  [OK] Configured unified ReFix.ini in $ExeDir" -ForegroundColor Green
     }
@@ -1042,6 +1063,7 @@ switch ($OnlineMode) {
             PhotonRegion        = $PhotonRegion
             P2PPort             = $p2pPortVal
             UsesPhoton          = $(if ($unaeTopology) { $unaeTopology.UsesPhoton } else { $false })
+            UsesPlayFab         = $(if ($unaeTopology) { $unaeTopology.UsesPlayFab } else { $false })
         }
         Write-Host "  [OK] Configured unified ReFix.ini in $ExeDir" -ForegroundColor Green
     }
@@ -1246,6 +1268,44 @@ switch ($OnlineMode) {
                         }
                     }
             }
+        }
+    }
+}
+
+# Deploy legacy Steam2 x86 steam.dll emulator when a 32-bit binary references Steam.dll
+if ($isX86Game) {
+    $steam2Src = Join-Path $ProductBinDir "x86\steam.dll"
+    if (-not (Test-Path -LiteralPath $steam2Src)) {
+        $steam2Src = Join-Path $BinDir "lan\x86\steam.dll"
+    }
+    if (Test-Path -LiteralPath $steam2Src) {
+        $needsSteam2 = (Test-Path -LiteralPath (Join-Path $ExeDir "steam.dll")) -or
+                       (Test-Path -LiteralPath (Join-Path $ExeDir "steam_original.dll"))
+        if (-not $needsSteam2) {
+            $latin1 = [System.Text.Encoding]::GetEncoding("iso-8859-1")
+            foreach ($ge in $candidateExes) {
+                try {
+                    if ($ge.Length -le 64MB) {
+                        $txt = $latin1.GetString([System.IO.File]::ReadAllBytes($ge.FullName))
+                        if ($txt -match '(?i)(?:^|[\x00/\\''"\s])steam\.dll\x00') {
+                            $needsSteam2 = $true
+                            break
+                        }
+                    }
+                } catch {}
+            }
+        }
+        if ($needsSteam2) {
+            $dstSteam2 = Join-Path $ExeDir "steam.dll"
+            $bakSteam2 = Join-Path $ExeDir "steam_original.dll"
+            $srcLen = (Get-Item -LiteralPath $steam2Src).Length
+            if ((Test-Path -LiteralPath $dstSteam2) -and (-not (Test-Path -LiteralPath $bakSteam2))) {
+                if ((Get-Item -LiteralPath $dstSteam2).Length -ne $srcLen) {
+                    Copy-Item -LiteralPath $dstSteam2 -Destination $bakSteam2 -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Copy-Item -LiteralPath $steam2Src -Destination $dstSteam2 -Force -ErrorAction Stop
+            Write-Host "  [OK] Deployed legacy Steam2 x86 steam.dll emulator to $ExeDir" -ForegroundColor Green
         }
     }
 }
@@ -1457,25 +1517,40 @@ unlock_all_dlc=$unlockAllDlcStr
         PhotonRegion        = $PhotonRegion
         P2PPort             = $p2pPortVal
         UsesPhoton          = $(if ($unaeTopology) { $unaeTopology.UsesPhoton } else { $false })
+        UsesPlayFab         = $(if ($unaeTopology) { $unaeTopology.UsesPlayFab } else { $false })
     }
     Write-Host "  [OK] Written unified ReFix.ini in $ExeDir" -ForegroundColor Green
 
-    # Generate portable 1-click LAN Firewall helper for USB / other PCs
-    $fwHelperBat = Join-Path $ExeDir "Configure_LAN_Firewall.bat"
+    # Remove any legacy firewall batch files inside the game directory (can trip anti-tamper directory scans)
+    foreach ($fwDir in @($ExeDir, $TargetDir) | Select-Object -Unique) {
+        if ($fwDir -and (Test-Path $fwDir)) {
+            Get-ChildItem -Path $fwDir -Filter "Configure_LAN_Firewall*.bat" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Generate LAN Firewall helper outside the game folder in %APPDATA%\ReFix
+    $refixFwDir = Join-Path $env:APPDATA "ReFix"
+    if (-not (Test-Path $refixFwDir)) { New-Item -ItemType Directory -Path $refixFwDir -Force | Out-Null }
+    $fwHelperBat = Join-Path $refixFwDir "Configure_LAN_Firewall.bat"
+    $fwGameExe = ""
+    $exeLeafCandidate = Get-ChildItem -Path $ExeDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|F10\.exe|EOSBootstrapper|gamelaunchhelper)" } |
+        Sort-Object Length -Descending | Select-Object -First 1
+    if ($exeLeafCandidate) { $fwGameExe = $exeLeafCandidate.FullName }
     $fwBatLines = @(
         '@echo off',
         'setlocal enabledelayedexpansion',
         'title ReFix - LAN Firewall Configuration Tool',
         '',
-        'set "SCRIPT_DIR=%~dp0"',
-        'if "!SCRIPT_DIR:~-1!"=="\" set "SCRIPT_DIR=!SCRIPT_DIR:~0,-1!"',
+        "set `"GAME_EXE=$fwGameExe`"",
+        "set `"LAN_PORT=$finalListenPort`"",
         '',
         'echo ====================================================================',
         'echo             ReFix - LAN Firewall Configuration Tool',
         'echo ====================================================================',
         'echo:',
         'echo This script authorizes the game and UDP LAN port in Windows Firewall',
-        'echo to enable local multiplayer across LAN / Flash Drives without warnings.',
+        'echo to enable local multiplayer across LAN without warnings.',
         'echo:',
         '',
         'net session >nul 2>&1',
@@ -1483,29 +1558,6 @@ unlock_all_dlc=$unlockAllDlcStr
         '    echo [INFO] Requesting Administrator permissions...',
         '    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process cmd.exe -ArgumentList ''/c \"\"%~f0\"\" --elevated'' -Verb RunAs"',
         '    exit /b',
-        ')',
-        '',
-        'set "GAME_EXE="',
-        'for %%F in ("!SCRIPT_DIR!\*.exe") do (',
-        '    if /i not "%%~nxF"=="UnityCrashHandler64.exe" (',
-        '        if /i not "%%~nxF"=="crashpad_handler.exe" (',
-        '            if /i not "%%~nxF"=="F10.exe" (',
-        '                if /i not "%%~nxF"=="EOSBootstrapper.exe" (',
-        '                    if /i not "%%~nxF"=="gamelaunchhelper.exe" (',
-        '                        if "!GAME_EXE!"=="" set "GAME_EXE=%%~dpnxF"',
-        '                    )',
-        '                )',
-        '            )',
-        '        )',
-        '    )',
-        ')',
-        '',
-        "set `"LAN_PORT=$finalListenPort`"",
-        'if exist "!SCRIPT_DIR!\ReFix.ini" (',
-        '    for /f "tokens=1,* delims== " %%A in (''type "!SCRIPT_DIR!\ReFix.ini"'') do (',
-        '        if /i "%%A"=="DiscoveryPort" set "LAN_PORT=%%B"',
-        '        if /i "%%A"=="ListenPort" set "LAN_PORT=%%B"',
-        '    )',
         ')',
         '',
         'echo Configuring Windows Firewall rules...',
@@ -1538,7 +1590,7 @@ unlock_all_dlc=$unlockAllDlcStr
         'exit /b 0'
     )
     [System.IO.File]::WriteAllText($fwHelperBat, ($fwBatLines -join "`r`n") + "`r`n")
-    Write-Host "  [OK] Generated portable LAN Firewall helper: $fwHelperBat" -ForegroundColor Green
+    Write-Host "  [OK] Generated LAN Firewall helper outside game dir: $fwHelperBat" -ForegroundColor Green
 
     # Audit log
     $auditLogPath = Join-Path $ExeDir "ReFix.log"

@@ -128,7 +128,7 @@ private:
 } // namespace
 
 std::unique_ptr<Link> StartProcess(const std::string& exePath, const std::string& logPath,
-                                   void (*log)(const char* fmt, ...)) {
+                                   void (*log)(const char* fmt, ...), const std::string& managedDir) {
     if (GetFileAttributesA(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         log("[Photon] Fusion Shared mode needs %s (not found)", exePath.c_str());
         return nullptr;
@@ -160,6 +160,7 @@ std::unique_ptr<Link> StartProcess(const std::string& exePath, const std::string
     std::string actualLog = logPath;
     if (!logPath.empty() && GetFullPathNameA(logPath.c_str(), MAX_PATH, fullLog, nullptr)) actualLog = fullLog;
     std::string cmd = "\"" + exePath + "\" " + std::to_string(ntohs(addr.sin_port)) + " \"" + actualLog + "\"";
+    if (!managedDir.empty()) cmd += " \"" + managedDir + "\"";
     size_t slash = exePath.find_last_of("\\/");
     std::string workDir = (slash != std::string::npos) ? exePath.substr(0, slash) : ".";
     STARTUPINFOA si = { sizeof(si) };

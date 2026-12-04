@@ -11,8 +11,12 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <algorithm>
+#include <atomic>
+#include <cwctype>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "../minhook/MinHook.h"
 
@@ -46,6 +50,10 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
         if (GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH) > 0) {
             return std::wstring(buf) + L"\\Documents";
         }
+    } else if (IsEqualGUID(id, FOLDERID_ProgramData)) {
+        wchar_t buf[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH) > 0) return buf;
+        if (GetEnvironmentVariableW(L"ALLUSERSPROFILE", buf, MAX_PATH) > 0) return buf;
     }
 
     PWSTR p = nullptr;
@@ -411,6 +419,301 @@ bool DetectMyGames(Location& out) {
     return true;
 }
 
+bool ReadExeVersionField(const std::wstring& exePath, const wchar_t* fieldName, std::wstring& outValue) {
+    outValue.clear();
+    HMODULE hVer = LoadLibraryW(L"version.dll");
+    if (!hVer) return false;
+    using FnSize = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    using FnInfo = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using FnQuery = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    auto pSize = (FnSize)GetProcAddress(hVer, "GetFileVersionInfoSizeW");
+    auto pInfo = (FnInfo)GetProcAddress(hVer, "GetFileVersionInfoW");
+    auto pQuery = (FnQuery)GetProcAddress(hVer, "VerQueryValueW");
+    if (!pSize || !pInfo || !pQuery) return false;
+    DWORD dummy = 0;
+    DWORD sz = pSize(exePath.c_str(), &dummy);
+    if (!sz) return false;
+    std::vector<uint8_t> buf(sz);
+    if (!pInfo(exePath.c_str(), 0, sz, buf.data())) return false;
+    struct LangCp { WORD lang; WORD cp; };
+    LangCp* trans = nullptr;
+    UINT transLen = 0;
+    if (pQuery(buf.data(), L"\\VarFileInfo\\Translation", (LPVOID*)&trans, &transLen) && trans && transLen >= sizeof(LangCp)) {
+        wchar_t sub[128] = {};
+        swprintf_s(sub, L"\\StringFileInfo\\%04x%04x\\%s", trans[0].lang, trans[0].cp, fieldName);
+        wchar_t* val = nullptr;
+        UINT valLen = 0;
+        if (pQuery(buf.data(), sub, (LPVOID*)&val, &valLen) && val && valLen > 0) {
+            outValue = val;
+            while (!outValue.empty() && (outValue.back() == L' ' || outValue.back() == L'\0')) outValue.pop_back();
+            return !outValue.empty();
+        }
+    }
+    return false;
+}
+
+std::wstring NormalizePath(const wchar_t* in);
+
+bool DetectProgramData(Location& out) {
+    const std::wstring pd = KnownFolder(FOLDERID_ProgramData);
+    if (pd.empty()) return false;
+    const std::wstring exe = ExePath();
+    std::wstring exeDir = NormalizePath(Parent(exe).c_str());
+    std::wstring stem = Leaf(exe);
+    const size_t dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos) stem.resize(dot);
+    if (stem.empty()) return false;
+
+    std::wstring company, product;
+    ReadExeVersionField(exe, L"CompanyName", company);
+    ReadExeVersionField(exe, L"ProductName", product);
+
+    auto tryCandidate = [&](const std::wstring& rel, const std::wstring& labelPart) -> bool {
+        if (rel.empty()) return false;
+        std::wstring full = pd + L"\\" + rel;
+        if (!IsDir(full)) return false;
+        // Stub-unpacked executables (e.g. ProgramData\<Vendor>\<Game>\unpacked.exe) live alongside data/userdata:
+        // never relocate the executable's own directory; isolate a save subfolder inside it instead.
+        if (!exeDir.empty() && NormalizePath(full.c_str()) == exeDir) {
+            for (const wchar_t* sub : { L"userdata", L"saves", L"save" }) {
+                std::wstring subFull = full + L"\\" + sub;
+                if (IsDir(subFull)) {
+                    out.label = L"ProgramData_" + Sanitize(labelPart) + L"_" + sub;
+                    out.live = subFull;
+                    out.keepLive = { L"*.lock", L"*.log", L"*.tmp" };
+                    return true;
+                }
+            }
+            return false;
+        }
+        out.label = L"ProgramData_" + Sanitize(labelPart);
+        out.live = full;
+        out.keepLive = { L"*.lock", L"*.log", L"*.tmp" };
+        return true;
+    };
+
+    if (!company.empty()) {
+        if (tryCandidate(company + L"\\" + stem, company + L"_" + stem)) return true;
+        if (!product.empty() && tryCandidate(company + L"\\" + product, company + L"_" + product)) return true;
+    }
+    if (!product.empty() && tryCandidate(product, product)) return true;
+    if (tryCandidate(stem, stem)) return true;
+    return false;
+}
+
+std::wstring RegLower(std::wstring s) {
+    for (wchar_t& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+std::wstring NormalizeRegSubkey(const wchar_t* s) {
+    if (!s || !*s) return L"";
+    std::wstring raw(s);
+    for (wchar_t& c : raw) {
+        if (c == L'/') c = L'\\';
+        else c = (wchar_t)towlower(c);
+    }
+    std::wstring out;
+    out.reserve(raw.size());
+    bool prevSlash = false;
+    for (wchar_t c : raw) {
+        if (c == L'\\') {
+            if (!out.empty() && !prevSlash) { out.push_back(L'\\'); prevSlash = true; }
+        } else {
+            out.push_back(c);
+            prevSlash = false;
+        }
+    }
+    while (!out.empty() && out.back() == L'\\') out.pop_back();
+    return out;
+}
+
+struct UnityRegTarget {
+    bool valid = false;
+    std::wstring company;
+    std::wstring product;
+    std::wstring liveSubkey;       // Software\<Company>\<Product>
+    std::wstring liveLower;        // software\<company>\<product>
+    std::wstring companyLower;     // software\<company>
+    std::wstring regLabel;         // Unity_Registry_<Company>_<Product>
+};
+
+UnityRegTarget GetUnityRegistryTarget() {
+    UnityRegTarget t;
+    std::string comp, prod;
+    if (!FindUnityAppInfo(comp, prod)) return t;
+    const std::wstring wc = FromUtf8(comp), wp = FromUtf8(prod);
+    if (wc.empty() || wp.empty()) return t;
+    const std::wstring cl = RegLower(wc), pl = RegLower(wp);
+    if (cl == L"unity" || cl == L"microsoft" || cl == L"valve" || pl == L"unity") return t;
+    t.valid = true;
+    t.company = wc;
+    t.product = wp;
+    t.liveSubkey = L"Software\\" + wc + L"\\" + wp;
+    t.liveLower = L"software\\" + cl + L"\\" + pl;
+    t.companyLower = L"software\\" + cl;
+    t.regLabel = L"Unity_Registry_" + Sanitize(wc) + L"_" + Sanitize(wp);
+    return t;
+}
+
+bool RegKeyHasDataBypass(const std::wstring& subkey) {
+    if (subkey.empty()) return false;
+    ScopedBypass bypass;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS || !hk) return false;
+    DWORD numSub = 0, numVals = 0;
+    LSTATUS st = RegQueryInfoKeyW(hk, nullptr, nullptr, nullptr, &numSub, nullptr, nullptr, &numVals, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(hk);
+    return st == ERROR_SUCCESS && (numSub > 0 || numVals > 0);
+}
+
+void AppendPod(std::vector<uint8_t>& buf, uint32_t v) {
+    const uint8_t* p = (const uint8_t*)&v;
+    buf.insert(buf.end(), p, p + sizeof(v));
+}
+
+bool ReadPod(const uint8_t*& cur, const uint8_t* end, uint32_t& v) {
+    if ((size_t)(end - cur) < sizeof(v)) return false;
+    memcpy(&v, cur, sizeof(v));
+    cur += sizeof(v);
+    return true;
+}
+
+bool SerializeRegNode(HKEY hKey, std::vector<uint8_t>& out, int depth = 0) {
+    if (depth > 8) return true;
+    DWORD numSub = 0, maxSubLen = 0, numVals = 0, maxValNameLen = 0, maxValDataLen = 0;
+    if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &numSub, &maxSubLen, nullptr, &numVals, &maxValNameLen, &maxValDataLen, nullptr, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    const size_t countPos = out.size();
+    AppendPod(out, 0);
+    uint32_t writtenVals = 0;
+    std::vector<wchar_t> vname(maxValNameLen + 2, 0);
+    std::vector<uint8_t> vdata(maxValDataLen + 4, 0);
+    for (DWORD i = 0; i < numVals; ++i) {
+        DWORD nameLen = (DWORD)vname.size();
+        DWORD type = 0;
+        DWORD dataLen = (DWORD)vdata.size();
+        if (RegEnumValueW(hKey, i, vname.data(), &nameLen, nullptr, &type, vdata.data(), &dataLen) == ERROR_SUCCESS) {
+            AppendPod(out, nameLen);
+            const uint8_t* np = (const uint8_t*)vname.data();
+            out.insert(out.end(), np, np + nameLen * sizeof(wchar_t));
+            AppendPod(out, type);
+            AppendPod(out, dataLen);
+            out.insert(out.end(), vdata.data(), vdata.data() + dataLen);
+            ++writtenVals;
+        }
+    }
+    memcpy(out.data() + countPos, &writtenVals, sizeof(writtenVals));
+
+    const size_t subPos = out.size();
+    AppendPod(out, 0);
+    uint32_t writtenSubs = 0;
+    std::vector<wchar_t> sname(maxSubLen + 2, 0);
+    for (DWORD i = 0; i < numSub; ++i) {
+        DWORD sLen = (DWORD)sname.size();
+        if (RegEnumKeyExW(hKey, i, sname.data(), &sLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            HKEY child = nullptr;
+            if (RegOpenKeyExW(hKey, sname.data(), 0, KEY_READ, &child) == ERROR_SUCCESS && child) {
+                AppendPod(out, sLen);
+                const uint8_t* sp = (const uint8_t*)sname.data();
+                out.insert(out.end(), sp, sp + sLen * sizeof(wchar_t));
+                SerializeRegNode(child, out, depth + 1);
+                RegCloseKey(child);
+                ++writtenSubs;
+            }
+        }
+    }
+    memcpy(out.data() + subPos, &writtenSubs, sizeof(writtenSubs));
+    return true;
+}
+
+bool DeserializeRegNode(HKEY hKey, const uint8_t*& cur, const uint8_t* end, int depth = 0) {
+    if (depth > 8) return false;
+    uint32_t valCount = 0;
+    if (!ReadPod(cur, end, valCount)) return false;
+    for (uint32_t i = 0; i < valCount; ++i) {
+        uint32_t nLen = 0, type = 0, dLen = 0;
+        if (!ReadPod(cur, end, nLen)) return false;
+        if ((size_t)(end - cur) < (size_t)nLen * sizeof(wchar_t)) return false;
+        std::wstring name((const wchar_t*)cur, nLen);
+        cur += (size_t)nLen * sizeof(wchar_t);
+        if (!ReadPod(cur, end, type) || !ReadPod(cur, end, dLen)) return false;
+        if ((size_t)(end - cur) < dLen) return false;
+        RegSetValueExW(hKey, name.c_str(), 0, type, cur, dLen);
+        cur += dLen;
+    }
+    uint32_t subCount = 0;
+    if (!ReadPod(cur, end, subCount)) return false;
+    for (uint32_t i = 0; i < subCount; ++i) {
+        uint32_t sLen = 0;
+        if (!ReadPod(cur, end, sLen)) return false;
+        if ((size_t)(end - cur) < (size_t)sLen * sizeof(wchar_t)) return false;
+        std::wstring subName((const wchar_t*)cur, sLen);
+        cur += (size_t)sLen * sizeof(wchar_t);
+        HKEY child = nullptr;
+        if (RegCreateKeyExW(hKey, subName.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &child, nullptr) == ERROR_SUCCESS && child) {
+            DeserializeRegNode(child, cur, end, depth + 1);
+            RegCloseKey(child);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr char kRegMagic[8] = { 'R', 'F', 'X', 'R', 'E', 'G', '1', '\0' };
+
+bool ExportRegSubkeyToFile(const std::wstring& hkcuSubkey, const std::wstring& filePath) {
+    ScopedBypass bypass;
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, hkcuSubkey.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS || !hk) return false;
+    std::vector<uint8_t> buf(kRegMagic, kRegMagic + 8);
+    const bool ok = SerializeRegNode(hk, buf);
+    RegCloseKey(hk);
+    if (!ok) return false;
+    EnsureDir(Parent(filePath));
+    std::ofstream out(filePath, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write((const char*)buf.data(), (std::streamsize)buf.size());
+    return (bool)out;
+}
+
+bool ImportFileToRegSubkey(const std::wstring& filePath, const std::wstring& hkcuSubkey, bool clearExisting) {
+    ScopedBypass bypass;
+    std::ifstream in(filePath, std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (buf.size() < 8 || memcmp(buf.data(), kRegMagic, 8) != 0) return false;
+    if (clearExisting) RegDeleteTreeW(HKEY_CURRENT_USER, hkcuSubkey.c_str());
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, hkcuSubkey.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &hk, nullptr) != ERROR_SUCCESS || !hk) {
+        return false;
+    }
+    const uint8_t* cur = buf.data() + 8;
+    const uint8_t* end = buf.data() + buf.size();
+    const bool ok = DeserializeRegNode(hk, cur, end);
+    RegCloseKey(hk);
+    return ok;
+}
+
+bool CopyRegSubkey(const std::wstring& srcSubkey, const std::wstring& dstSubkey) {
+    ScopedBypass bypass;
+    HKEY src = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, srcSubkey.c_str(), 0, KEY_READ, &src) != ERROR_SUCCESS || !src) return false;
+    std::vector<uint8_t> buf;
+    const bool serOk = SerializeRegNode(src, buf);
+    RegCloseKey(src);
+    if (!serOk) return false;
+    HKEY dst = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, dstSubkey.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &dst, nullptr) != ERROR_SUCCESS || !dst) return false;
+    const uint8_t* cur = buf.data();
+    const uint8_t* end = buf.data() + buf.size();
+    const bool ok = DeserializeRegNode(dst, cur, end);
+    RegCloseKey(dst);
+    return ok;
+}
+
 } // namespace
 
 bool OtherInstanceRunning() {
@@ -533,12 +836,13 @@ std::vector<Location> DetectLocations() {
     if (DetectSavedGames(loc)) out.push_back(loc);
     loc = Location{};
     if (DetectMyGames(loc)) out.push_back(loc);
+    loc = Location{};
+    if (DetectProgramData(loc)) out.push_back(loc);
     return out;
 }
 
 bool HasOriginalSaves() {
     const std::vector<Location> locations = DetectLocations();
-    if (locations.empty()) return false;
     for (const Location& loc : locations) {
         const std::wstring pcStash = StashDir(kPcOwner, loc.label);
         if (HasEntries(pcStash, {})) return true;
@@ -557,12 +861,18 @@ bool HasOriginalSaves() {
             }
         }
     }
+    const UnityRegTarget reg = GetUnityRegistryTarget();
+    if (reg.valid) {
+        const std::wstring pcSnap = StashDir(kPcOwner, reg.regLabel) + L"\\playerprefs.rfxreg";
+        if (GetFileAttributesW(pcSnap.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+        if (RegKeyHasDataBypass(reg.liveSubkey)) return true;
+    }
     return false;
 }
 
 bool InheritOriginalSaves(const std::wstring& profileId) {
     const std::vector<Location> locations = DetectLocations();
-    if (locations.empty() || profileId.empty()) return false;
+    if (profileId.empty()) return false;
     bool anyInherited = false;
     for (const Location& loc : locations) {
         const std::wstring pcStash = StashDir(kPcOwner, loc.label);
@@ -586,6 +896,23 @@ bool InheritOriginalSaves(const std::wstring& profileId) {
                 anyInherited = true;
                 ReFixLog("[Saves] Profile %s inherited original saves for %s",
                          ToUtf8(profileId).c_str(), ToUtf8(loc.label).c_str());
+            }
+        }
+    }
+    const UnityRegTarget reg = GetUnityRegistryTarget();
+    if (reg.valid) {
+        const std::wstring pcSnap = StashDir(kPcOwner, reg.regLabel) + L"\\playerprefs.rfxreg";
+        if (GetFileAttributesW(pcSnap.c_str()) == INVALID_FILE_ATTRIBUTES && RegKeyHasDataBypass(reg.liveSubkey)) {
+            ExportRegSubkeyToFile(reg.liveSubkey, pcSnap);
+        }
+        if (GetFileAttributesW(pcSnap.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const std::wstring dstSnap = StashDir(profileId, reg.regLabel) + L"\\playerprefs.rfxreg";
+            EnsureDir(Parent(dstSnap));
+            ScopedBypass bypass;
+            if (CopyFileW(pcSnap.c_str(), dstSnap.c_str(), FALSE)) {
+                anyInherited = true;
+                ReFixLog("[Saves] Profile %s inherited original Unity PlayerPrefs for %s",
+                         ToUtf8(profileId).c_str(), ToUtf8(reg.regLabel).c_str());
             }
         }
     }
@@ -736,112 +1063,237 @@ static void PatchPlayerConfigXml(const std::wstring& filePath, const std::string
     }
 }
 
+struct CachedBaseFolder {
+    std::wstring base;
+    const wchar_t* label = nullptr;
+};
+
+const std::vector<CachedBaseFolder>& GetCachedBaseFolders() {
+    static const std::vector<CachedBaseFolder> s_bases = []() {
+        std::vector<CachedBaseFolder> list;
+        auto add = [&](std::wstring p, const wchar_t* label) {
+            if (!p.empty()) list.push_back({ std::move(p), label });
+        };
+        add(GetRoamingBase(), L"Roaming");
+        add(GetLocalLowBase(), L"LocalLow");
+        add(GetSavedGamesBase(), L"SavedGames");
+        add(GetLocalBase(), L"Local");
+        add(GetDocumentsBase(), L"Documents");
+        return list;
+    }();
+    return s_bases;
+}
+
+bool IsHex32(const wchar_t* s) {
+    for (int i = 0; i < 32; ++i) {
+        const wchar_t c = s[i];
+        const bool ok = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool ContainsStreamingAssets(const wchar_t* sPtr, size_t sLen) {
+    constexpr const wchar_t kMarker[] = L"\\StreamingAssets\\";
+    constexpr size_t kLen = 17;
+    if (sLen <= kLen) return false;
+    for (size_t i = 0; i + kLen <= sLen; ++i) {
+        if ((sPtr[i] == L'\\') && _wcsnicmp(sPtr + i, kMarker, kLen) == 0) return true;
+    }
+    return false;
+}
+
+bool ResolveStreamingAssetsHashedBundle(const wchar_t* sPtr, size_t sLen, bool hasLong, std::wstring& out) {
+    if (sLen < 40 || !ContainsStreamingAssets(sPtr, sLen)) return false;
+
+    const wchar_t* lastSlash = wcsrchr(sPtr, L'\\');
+    if (!lastSlash || lastSlash == sPtr) return false;
+    const wchar_t* leaf = lastSlash + 1;
+    const size_t leafLen = sLen - (size_t)(leaf - sPtr);
+    if (leafLen <= 34 || leaf[leafLen - 33] != L'_' || !IsHex32(leaf + leafLen - 32)) return false;
+
+    static std::mutex s_saMu;
+    static std::unordered_map<std::wstring, std::wstring> s_saCache;
+
+    std::wstring key(sPtr, sLen);
+    for (wchar_t& c : key) c = (wchar_t)towlower(c);
+    {
+        std::lock_guard<std::mutex> lock(s_saMu);
+        auto it = s_saCache.find(key);
+        if (it != s_saCache.end()) {
+            if (it->second.empty()) return false;
+            out = (hasLong ? L"\\\\?\\" : L"") + it->second;
+            return true;
+        }
+    }
+
+    auto pfnAttr = TrueGetFileAttributesW ? TrueGetFileAttributesW : GetFileAttributesW;
+    if (pfnAttr(sPtr) != INVALID_FILE_ATTRIBUTES) {
+        std::lock_guard<std::mutex> lock(s_saMu);
+        s_saCache.emplace(std::move(key), std::wstring());
+        return false;
+    }
+
+    const size_t dirLen = (size_t)(leaf - sPtr); // includes trailing backslash
+    const size_t prefixWithUnderscore = leafLen - 32; // "<prefix>_"
+    std::wstring pattern;
+    pattern.reserve(dirLen + prefixWithUnderscore + 1);
+    pattern.append(sPtr, dirLen);
+    pattern.append(leaf, prefixWithUnderscore);
+    pattern.push_back(L'*');
+
+    std::wstring resolved;
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const size_t fnLen = wcslen(fd.cFileName);
+            if (fnLen == leafLen &&
+                _wcsnicmp(fd.cFileName, leaf, prefixWithUnderscore) == 0 &&
+                IsHex32(fd.cFileName + prefixWithUnderscore)) {
+                resolved.assign(sPtr, dirLen);
+                resolved.append(fd.cFileName, fnLen);
+                break;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_saMu);
+        s_saCache.emplace(std::move(key), resolved);
+    }
+    if (resolved.empty()) return false;
+    ReFixLog("[Saves] StreamingAssets hashed bundle fallback: '%ls' -> '%ls'", sPtr, resolved.c_str());
+    out = (hasLong ? L"\\\\?\\" : L"") + resolved;
+    return true;
+}
+
 bool CheckAndRedirect(const wchar_t* originalPath, std::wstring& out) {
     if (t_bypassCount > 0) return false;
     if (!originalPath || !*originalPath) return false;
-    std::wstring s = originalPath;
+
+    const wchar_t* rawPtr = originalPath;
     bool hasLong = false;
-    if (s.rfind(L"\\\\?\\", 0) == 0) {
-        s = s.substr(4);
+    if (rawPtr[0] == L'\\' && rawPtr[1] == L'\\' && rawPtr[2] == L'?' && rawPtr[3] == L'\\') {
+        rawPtr += 4;
         hasLong = true;
     }
-    for (auto& c : s) {
-        if (c == L'/') c = L'\\';
-    }
 
-    wchar_t fullPath[MAX_PATH * 2] = {};
-    DWORD fullLen = GetFullPathNameW(s.c_str(), _countof(fullPath), fullPath, nullptr);
-    if (fullLen > 0 && fullLen < _countof(fullPath)) {
-        s = fullPath;
+    // Normalize on stack when short to avoid per-call heap allocations on non-matching paths.
+    wchar_t stackNorm[MAX_PATH * 2];
+    std::wstring heapNorm;
+    const wchar_t* sPtr = rawPtr;
+    size_t sLen = wcslen(rawPtr);
+    const bool hasDrivePrefix = (sLen >= 3 && iswalpha(rawPtr[0]) && rawPtr[1] == L':' && (rawPtr[2] == L'\\' || rawPtr[2] == L'/'));
+    const bool needsClean = !hasDrivePrefix || wcschr(rawPtr, L'/') != nullptr || wcsstr(rawPtr, L"..") != nullptr;
+    if (needsClean) {
+        if (sLen < _countof(stackNorm)) {
+            for (size_t i = 0; i <= sLen; ++i) stackNorm[i] = (rawPtr[i] == L'/') ? L'\\' : rawPtr[i];
+            wchar_t fullStack[MAX_PATH * 2] = {};
+            DWORD fullLen = GetFullPathNameW(stackNorm, _countof(fullStack), fullStack, nullptr);
+            if (fullLen > 0 && fullLen < _countof(fullStack)) {
+                memcpy(stackNorm, fullStack, (fullLen + 1) * sizeof(wchar_t));
+                sPtr = stackNorm;
+                sLen = fullLen;
+            } else {
+                sPtr = stackNorm;
+            }
+        } else {
+            heapNorm.assign(rawPtr, sLen);
+            for (auto& c : heapNorm) if (c == L'/') c = L'\\';
+            DWORD need = GetFullPathNameW(heapNorm.c_str(), 0, nullptr, nullptr);
+            if (need > 0) {
+                std::wstring full((size_t)need, L'\0');
+                DWORD got = GetFullPathNameW(heapNorm.c_str(), need, full.data(), nullptr);
+                if (got > 0 && got < need) {
+                    full.resize(got);
+                    heapNorm = std::move(full);
+                }
+            }
+            sPtr = heapNorm.c_str();
+            sLen = heapNorm.size();
+        }
     }
 
     // 1. Fast path: check already registered rules
     {
         std::lock_guard<std::recursive_mutex> lock(g_redirectMutex);
         for (const auto& rule : g_redirectRules) {
-            if (s.size() >= rule.livePrefix.size()) {
-                if (_wcsnicmp(s.c_str(), rule.livePrefix.c_str(), rule.livePrefix.size()) == 0) {
-                    if (s.size() == rule.livePrefix.size() || s[rule.livePrefix.size()] == L'\\') {
-                        std::wstring rest = s.substr(rule.livePrefix.size());
-                        out = (hasLong ? L"\\\\?\\" : L"") + rule.stashPrefix + rest;
-                        return true;
-                    }
+            const size_t rLen = rule.livePrefix.size();
+            if (sLen >= rLen && _wcsnicmp(sPtr, rule.livePrefix.c_str(), rLen) == 0) {
+                if (sLen == rLen || sPtr[rLen] == L'\\') {
+                    out.reserve((hasLong ? 4 : 0) + rule.stashPrefix.size() + (sLen - rLen));
+                    if (hasLong) out = L"\\\\?\\";
+                    else out.clear();
+                    out.append(rule.stashPrefix);
+                    out.append(sPtr + rLen, sLen - rLen);
+                    return true;
                 }
             }
         }
     }
 
     // 2. Generic application root check under known base folders
-    struct BaseFolderInfo {
-        std::wstring base;
-        const wchar_t* label;
-    };
-    const BaseFolderInfo bases[] = {
-        { GetRoamingBase(), L"Roaming" },
-        { GetLocalLowBase(), L"LocalLow" },
-        { GetSavedGamesBase(), L"SavedGames" },
-        { GetLocalBase(), L"Local" },
-        { GetDocumentsBase(), L"Documents" },
-    };
+    for (const auto& bf : GetCachedBaseFolders()) {
+        const size_t bLen = bf.base.size();
+        if (sLen > bLen + 1 && sPtr[bLen] == L'\\' && _wcsnicmp(sPtr, bf.base.c_str(), bLen) == 0) {
+            const wchar_t* sub = sPtr + bLen + 1;
+            const wchar_t* slash = wcschr(sub, L'\\');
+            if (!slash) continue; // Ignore root files like desktop.ini / IconCache.db
+            std::wstring firstPart(sub, (size_t)(slash - sub));
+            if (firstPart.empty() || (IsExcludedRoot(firstPart) && !refix::mods::IsOwnSaveRoot(firstPart))) continue;
 
-    for (const auto& bf : bases) {
-        if (bf.base.empty()) continue;
-        if (s.size() > bf.base.size() && _wcsnicmp(s.c_str(), bf.base.c_str(), bf.base.size()) == 0) {
-            if (s[bf.base.size()] == L'\\') {
-                std::wstring sub = s.substr(bf.base.size() + 1);
-                size_t slash = sub.find(L'\\');
-                if (slash == std::wstring::npos) continue; // Ignore root files like desktop.ini / IconCache.db
-                std::wstring firstPart = sub.substr(0, slash);
-                if (firstPart.empty() || (IsExcludedRoot(firstPart) && !refix::mods::IsOwnSaveRoot(firstPart))) continue;
-
-                // Candidate save path: wait for profile gate if active
-                if (g_gateActive.load()) {
-                    refix::overlay::saves::WaitForProfileGate();
-                }
-
-                // Query active profile
-                std::wstring profileId = g_activeProfileId;
-                if (profileId.empty()) {
-                    profileId = ReFixOverlay::ActiveProfileId();
-                }
-                if (profileId.empty()) {
-                    wchar_t envId[64] = {};
-                    if (GetEnvironmentVariableW(L"REFIX_PROFILE_ID", envId, 64) > 0) profileId = envId;
-                }
-                if (profileId.empty()) {
-                    wchar_t slotBuf[16] = {};
-                    int slot = 0;
-                    if (GetEnvironmentVariableW(L"REFIX_INSTANCE_SLOT", slotBuf, 16) > 0) {
-                        slot = wcstol(slotBuf, nullptr, 10);
-                    }
-                    profileId = L"Guest_Slot" + std::to_wstring(slot);
-                }
-
-                std::wstring livePrefix = bf.base + L"\\" + firstPart;
-                std::wstring stashPrefix = profiles::ProfileDir(profileId) + L"\\Saves\\" + bf.label + L"_" + Sanitize(firstPart);
-                EnsureDir(stashPrefix);
-
-                SaveRedirectRule rule;
-                rule.livePrefix = livePrefix;
-                rule.stashPrefix = stashPrefix;
-
-                {
-                    std::lock_guard<std::recursive_mutex> lock(g_redirectMutex);
-                    g_redirectRules.push_back(rule);
-                }
-
-                ReFixLog("[Saves] Generic root redirection activated: '%s' -> '%s' (profile: %s)",
-                         ToUtf8(livePrefix).c_str(), ToUtf8(stashPrefix).c_str(), ToUtf8(profileId).c_str());
-
-                std::wstring rest = s.substr(livePrefix.size());
-                out = (hasLong ? L"\\\\?\\" : L"") + stashPrefix + rest;
-                return true;
+            if (g_gateActive.load()) {
+                refix::overlay::saves::WaitForProfileGate();
             }
+
+            std::wstring profileId = g_activeProfileId;
+            if (profileId.empty()) profileId = ReFixOverlay::ActiveProfileId();
+            if (profileId.empty()) {
+                wchar_t envId[64] = {};
+                if (GetEnvironmentVariableW(L"REFIX_PROFILE_ID", envId, 64) > 0) profileId = envId;
+            }
+            wchar_t slotBuf[16] = {};
+            int slot = 0;
+            if (GetEnvironmentVariableW(L"REFIX_INSTANCE_SLOT", slotBuf, 16) > 0) {
+                slot = wcstol(slotBuf, nullptr, 10);
+            }
+            if (profileId.empty() && slot == 0 && !g_gateActive.load()) {
+                const std::wstring lastId = profiles::LastProfileId();
+                if (!lastId.empty() && !profiles::IsLockedByOther(lastId, L"")) {
+                    profileId = lastId;
+                }
+            }
+            if (profileId.empty()) {
+                profileId = L"Guest_Slot" + std::to_wstring(slot);
+            }
+
+            std::wstring livePrefix = bf.base + L"\\" + firstPart;
+            std::wstring stashPrefix = profiles::ProfileDir(profileId) + L"\\Saves\\" + bf.label + L"_" + Sanitize(firstPart);
+            EnsureDir(stashPrefix);
+
+            SaveRedirectRule rule;
+            rule.livePrefix = livePrefix;
+            rule.stashPrefix = stashPrefix;
+
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_redirectMutex);
+                g_redirectRules.push_back(rule);
+            }
+
+            ReFixLog("[Saves] Generic root redirection activated: '%s' -> '%s' (profile: %s)",
+                     ToUtf8(livePrefix).c_str(), ToUtf8(stashPrefix).c_str(), ToUtf8(profileId).c_str());
+
+            out = (hasLong ? L"\\\\?\\" : L"") + stashPrefix;
+            out.append(sPtr + livePrefix.size(), sLen - livePrefix.size());
+            return true;
         }
     }
 
     // 3. Game root directory check for secondary instances / guest profiles (Barotrauma, etc.)
-    static std::wstring s_gameDir = []() {
+    static const std::wstring s_gameDir = []() {
         wchar_t buf[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, buf, MAX_PATH);
         wchar_t* lastSlash = wcsrchr(buf, L'\\');
@@ -849,17 +1301,18 @@ bool CheckAndRedirect(const wchar_t* originalPath, std::wstring& out) {
         return NormalizePath(buf);
     }();
 
-    if (!s_gameDir.empty() && s.size() > s_gameDir.size() &&
-        _wcsnicmp(s.c_str(), s_gameDir.c_str(), s_gameDir.size()) == 0 && s[s_gameDir.size()] == L'\\') {
-        std::wstring rel = s.substr(s_gameDir.size() + 1);
+    if (!s_gameDir.empty() && sLen > s_gameDir.size() + 1 &&
+        sPtr[s_gameDir.size()] == L'\\' &&
+        _wcsnicmp(sPtr, s_gameDir.c_str(), s_gameDir.size()) == 0) {
+        const wchar_t* rel = sPtr + s_gameDir.size() + 1;
         bool isCandidate = false;
-        if (_wcsicmp(rel.c_str(), L"config_player.xml") == 0 ||
-            _wcsicmp(rel.c_str(), L"creature_metrics.xml") == 0 ||
-            _wcsicmp(rel.c_str(), L"local_save.txt") == 0 ||
-            _wcsicmp(rel.c_str(), L"userdata.sav") == 0 ||
-            _wcsnicmp(rel.c_str(), L"save\\", 5) == 0 ||
-            _wcsnicmp(rel.c_str(), L"saves\\", 6) == 0 ||
-            _wcsnicmp(rel.c_str(), L"userdata\\", 9) == 0) {
+        if (_wcsicmp(rel, L"config_player.xml") == 0 ||
+            _wcsicmp(rel, L"creature_metrics.xml") == 0 ||
+            _wcsicmp(rel, L"local_save.txt") == 0 ||
+            _wcsicmp(rel, L"userdata.sav") == 0 ||
+            _wcsnicmp(rel, L"save\\", 5) == 0 ||
+            _wcsnicmp(rel, L"saves\\", 6) == 0 ||
+            _wcsnicmp(rel, L"userdata\\", 9) == 0) {
             isCandidate = true;
         }
 
@@ -889,7 +1342,7 @@ bool CheckAndRedirect(const wchar_t* originalPath, std::wstring& out) {
             }
 
             if (shouldRedirect && !profileId.empty()) {
-                std::wstring stashFile = profiles::ProfileDir(profileId) + L"\\Saves\\Game\\" + rel;
+                std::wstring stashFile = profiles::ProfileDir(profileId) + L"\\Saves\\Game\\" + std::wstring(rel);
                 size_t slash = stashFile.rfind(L'\\');
                 if (slash != std::wstring::npos) {
                     EnsureDir(stashFile.substr(0, slash));
@@ -899,10 +1352,10 @@ bool CheckAndRedirect(const wchar_t* originalPath, std::wstring& out) {
                     std::lock_guard<std::recursive_mutex> lock(g_redirectMutex);
                     DWORD attr = GetFileAttributesW(stashFile.c_str());
                     if (attr == INVALID_FILE_ATTRIBUTES) {
-                        if (GetFileAttributesW(s.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                            CopyFileW(s.c_str(), stashFile.c_str(), FALSE);
+                        if (GetFileAttributesW(sPtr) != INVALID_FILE_ATTRIBUTES) {
+                            CopyFileW(sPtr, stashFile.c_str(), FALSE);
                         }
-                        if (_wcsicmp(rel.c_str(), L"config_player.xml") == 0) {
+                        if (_wcsicmp(rel, L"config_player.xml") == 0) {
                             std::string persona = "Invitado";
                             auto prof = profiles::Load(profileId);
                             if (prof && !prof->name.empty()) {
@@ -917,6 +1370,10 @@ bool CheckAndRedirect(const wchar_t* originalPath, std::wstring& out) {
                 return true;
             }
         }
+    }
+
+    if (ResolveStreamingAssetsHashedBundle(sPtr, sLen, hasLong, out)) {
+        return true;
     }
 
     return false;
@@ -1323,11 +1780,636 @@ static void HookExport(const char* name, void* hookFn, void** trueFn) {
     }
 }
 
+static void HookRegDualExport(const char* name, void* hookKb, void** trueKb, void* hookAdv, void** trueAdv) {
+    HMODULE hKBase = GetModuleHandleW(L"kernelbase.dll");
+    HMODULE hAdv = LoadLibraryW(L"advapi32.dll");
+    void* pKb = hKBase ? (void*)GetProcAddress(hKBase, name) : nullptr;
+    void* pAdv = hAdv ? (void*)GetProcAddress(hAdv, name) : nullptr;
+    if (pKb && hookKb && trueKb) {
+        MH_STATUS st = MH_CreateHook(pKb, hookKb, trueKb);
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
+            MH_EnableHook(pKb);
+        } else {
+            ReFixLog("[Saves] HookRegDualExport kb %s failed (st=%d)", name, (int)st);
+        }
+    }
+    if (pAdv && pAdv != pKb && hookAdv && trueAdv) {
+        MH_STATUS st = MH_CreateHook(pAdv, hookAdv, trueAdv);
+        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
+            MH_EnableHook(pAdv);
+        } else {
+            ReFixLog("[Saves] HookRegDualExport adv %s failed (st=%d)", name, (int)st);
+        }
+    }
+}
+
+static std::recursive_mutex g_regMutex;
+static UnityRegTarget g_regTarget;
+static std::wstring g_regDstPrefix;
+static std::wstring g_regDstCompanyPrefix;
+static std::wstring g_regSnapshotFile;
+static std::atomic<bool> g_regReady{ false };
+static std::atomic<bool> g_regDirty{ false };
+static std::unordered_map<HKEY, std::wstring> g_trackedRegParents;
+static std::unordered_set<HKEY> g_redirectedRegHandles;
+static thread_local bool t_inRegHook = false;
+
+struct RegHookGuard {
+    bool active = false;
+    RegHookGuard() {
+        if (!t_inRegHook) {
+            t_inRegHook = true;
+            active = true;
+        }
+    }
+    ~RegHookGuard() {
+        if (active) t_inRegHook = false;
+    }
+};
+
+std::wstring AnsiToWideReg(const char* s) {
+    if (!s || !*s) return L"";
+    int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    if (n <= 1) return L"";
+    std::wstring out((size_t)n - 1, L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, -1, out.data(), n);
+    return out;
+}
+
+void InitUnityRegistryTarget() {
+    std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+    if (!g_regTarget.valid) {
+        g_regTarget = GetUnityRegistryTarget();
+    }
+}
+
+void FlushUnityRegistrySnapshotIfDirty() {
+    if (!g_regDirty.exchange(false)) return;
+    std::wstring dst, snap;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+        dst = g_regDstPrefix;
+        snap = g_regSnapshotFile;
+    }
+    if (!dst.empty() && !snap.empty()) {
+        ExportRegSubkeyToFile(dst, snap);
+    }
+}
+
+void EnsureUnityRegistryIsolation(const Profile& active) {
+    InitUnityRegistryTarget();
+    if (!g_regTarget.valid) {
+        g_regReady.store(true);
+        return;
+    }
+    const std::wstring dstCompany = L"Software\\ReFix\\Profiles\\" + Sanitize(active.id) + L"\\Unity\\" + Sanitize(g_regTarget.company);
+    const std::wstring dstPrefix = dstCompany + L"\\" + Sanitize(g_regTarget.product);
+    const std::wstring snapFile = StashDir(active.id, g_regTarget.regLabel) + L"\\playerprefs.rfxreg";
+    const std::wstring pcSnap = StashDir(kPcOwner, g_regTarget.regLabel) + L"\\playerprefs.rfxreg";
+
+    if (RegKeyHasDataBypass(g_regTarget.liveSubkey) && GetFileAttributesW(pcSnap.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (ExportRegSubkeyToFile(g_regTarget.liveSubkey, pcSnap)) {
+            ReFixLog("[Saves] Backed up original Unity PlayerPrefs to _pc (%s)", ToUtf8(g_regTarget.regLabel).c_str());
+        }
+    }
+
+    // For non-nativeSaves profiles, strip any pre-existing Unity Authentication / identity keys from the live HKCU
+    // key once _pc is safely backed up, so late-loaded Unity titles (without a root proxy DLL) cannot read another
+    // account's session_token / player_id during early Awake() before HookUnityPlayerPrefs() attaches.
+    if (!active.nativeSaves && GetFileAttributesW(pcSnap.c_str()) != INVALID_FILE_ATTRIBUTES &&
+        RegKeyHasDataBypass(g_regTarget.liveSubkey)) {
+        ScopedBypass bypass;
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, g_regTarget.liveSubkey.c_str(), 0, KEY_READ | KEY_SET_VALUE, &hk) == ERROR_SUCCESS && hk) {
+            DWORD numVals = 0, maxValLen = 0;
+            if (RegQueryInfoKeyW(hk, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &numVals, &maxValLen, nullptr, nullptr, nullptr) == ERROR_SUCCESS && numVals > 0) {
+                std::vector<std::wstring> toDelete;
+                std::vector<wchar_t> vname(maxValLen + 2, 0);
+                for (DWORD i = 0; i < numVals; ++i) {
+                    DWORD nLen = (DWORD)vname.size();
+                    if (RegEnumValueW(hk, i, vname.data(), &nLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                        std::wstring low = RegLower(std::wstring(vname.data(), nLen));
+                        if (low.find(L"unity.services.authentication") != std::wstring::npos ||
+                            low.find(L"unityinstallationid") != std::wstring::npos ||
+                            low.find(L"unity.cloud_userid") != std::wstring::npos ||
+                            low.rfind(L"userid_h", 0) == 0) {
+                            toDelete.emplace_back(vname.data(), nLen);
+                        }
+                    }
+                }
+                for (const auto& k : toDelete) {
+                    RegDeleteValueW(hk, k.c_str());
+                }
+                if (!toDelete.empty()) {
+                    ReFixLog("[Saves] Sanitized %zu live Unity auth key(s) from HKCU\\%s (backup preserved in _pc)",
+                             toDelete.size(), ToUtf8(g_regTarget.liveSubkey).c_str());
+                }
+            }
+            RegCloseKey(hk);
+        }
+    }
+
+    if (!RegKeyHasDataBypass(dstPrefix)) {
+        if (GetFileAttributesW(snapFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (ImportFileToRegSubkey(snapFile, dstPrefix, false)) {
+                ReFixLog("[Saves] Imported synced Unity PlayerPrefs for profile %s", ToUtf8(active.id).c_str());
+            }
+        } else if (active.nativeSaves && RegKeyHasDataBypass(g_regTarget.liveSubkey)) {
+            if (CopyRegSubkey(g_regTarget.liveSubkey, dstPrefix)) {
+                ExportRegSubkeyToFile(dstPrefix, snapFile);
+                ReFixLog("[Saves] Seeded nativeSaves profile %s with original Unity PlayerPrefs", ToUtf8(active.id).c_str());
+            }
+        }
+    } else if (GetFileAttributesW(snapFile.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        ExportRegSubkeyToFile(dstPrefix, snapFile);
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+        g_regDstCompanyPrefix = dstCompany;
+        g_regDstPrefix = dstPrefix;
+        g_regSnapshotFile = snapFile;
+    }
+    g_regReady.store(true);
+    ReFixLog("[Saves] Unity PlayerPrefs registry isolation active: HKCU\\%s -> HKCU\\%s",
+             ToUtf8(g_regTarget.liveSubkey).c_str(), ToUtf8(dstPrefix).c_str());
+}
+
+enum class RegMatchKind { None, TrackParent, RedirectTarget };
+
+RegMatchKind ResolveUnityRegTarget(HKEY hKey, const wchar_t* lpSubKey, HKEY& outHKey, std::wstring& outSubkey, std::wstring& outFullLower) {
+    if (!g_regTarget.valid) return RegMatchKind::None;
+
+    std::wstring baseLower;
+    if (hKey == HKEY_CURRENT_USER) {
+        baseLower.clear();
+    } else {
+        std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+        auto it = g_trackedRegParents.find(hKey);
+        if (it == g_trackedRegParents.end()) return RegMatchKind::None;
+        baseLower = it->second;
+    }
+
+    std::wstring subNorm = NormalizeRegSubkey(lpSubKey);
+    std::wstring fullLower = baseLower;
+    if (!subNorm.empty()) {
+        if (!fullLower.empty()) fullLower.push_back(L'\\');
+        fullLower += subNorm;
+    }
+    if (fullLower.empty()) return RegMatchKind::None;
+    outFullLower = fullLower;
+
+    // Preserve original casing from lpSubKey for child subkeys if any
+    if (fullLower == g_regTarget.liveLower ||
+        (fullLower.size() > g_regTarget.liveLower.size() &&
+         fullLower.compare(0, g_regTarget.liveLower.size(), g_regTarget.liveLower) == 0 &&
+         fullLower[g_regTarget.liveLower.size()] == L'\\')) {
+        if (g_gateActive && !g_regReady.load(std::memory_order_acquire)) {
+            WaitForProfileGate();
+        }
+        std::wstring dst;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+            dst = g_regDstPrefix;
+        }
+        if (dst.empty()) return RegMatchKind::None;
+        std::wstring suffix;
+        if (fullLower.size() > g_regTarget.liveLower.size()) {
+            suffix = fullLower.substr(g_regTarget.liveLower.size());
+        }
+        outHKey = HKEY_CURRENT_USER;
+        outSubkey = dst + suffix;
+        static std::atomic<bool> s_loggedRedir{ false };
+        if (!s_loggedRedir.exchange(true)) {
+            ReFixLog("[Saves] Redirected Unity PlayerPrefs call -> HKCU\\%s", ToUtf8(outSubkey).c_str());
+        }
+        return RegMatchKind::RedirectTarget;
+    }
+
+    if (fullLower == L"software" || fullLower == g_regTarget.companyLower) {
+        return RegMatchKind::TrackParent;
+    }
+    return RegMatchKind::None;
+}
+
+void RecordOpenedUnityRegHandle(RegMatchKind kind, HKEY openedKey, const std::wstring& fullLower) {
+    if (!openedKey) return;
+    std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+    if (kind == RegMatchKind::RedirectTarget) {
+        g_redirectedRegHandles.insert(openedKey);
+    } else if (kind == RegMatchKind::TrackParent) {
+        g_trackedRegParents[openedKey] = fullLower;
+    }
+}
+
+bool IsRedirectedRegHandle(HKEY hKey) {
+    if (!hKey || hKey == HKEY_CURRENT_USER || hKey == HKEY_LOCAL_MACHINE) return false;
+    std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+    return g_redirectedRegHandles.count(hKey) != 0;
+}
+
+template <typename T>
+inline T PickTrue(T (&arr)[2]) { return arr[0] ? arr[0] : arr[1]; }
+
+using FnRegOpenKeyExW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
+static FnRegOpenKeyExW TrueRegOpenKeyExW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD ulOptions, REGSAM samDesired, PHKEY phkResult) {
+    auto trueFn = TrueRegOpenKeyExW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+    RegHookGuard guard;
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, lpSubKey, redirKey, redirSub, fullLower);
+    LSTATUS st = trueFn(
+        kind == RegMatchKind::RedirectTarget ? redirKey : hKey,
+        kind == RegMatchKind::RedirectTarget ? redirSub.c_str() : lpSubKey,
+        ulOptions, samDesired, phkResult);
+    if (st != ERROR_SUCCESS && kind == RegMatchKind::TrackParent && fullLower == g_regTarget.companyLower) {
+        std::wstring dstComp;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+            dstComp = g_regDstCompanyPrefix;
+        }
+        if (!dstComp.empty()) {
+            LSTATUS st2 = trueFn(HKEY_CURRENT_USER, dstComp.c_str(), ulOptions, samDesired, phkResult);
+            if (st2 == ERROR_SUCCESS) st = st2;
+        }
+    }
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegOpenKeyExA = LSTATUS (WINAPI*)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+static FnRegOpenKeyExA TrueRegOpenKeyExA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegOpenKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions, REGSAM samDesired, PHKEY phkResult) {
+    auto trueFn = TrueRegOpenKeyExA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, wSub.c_str(), redirKey, redirSub, fullLower);
+    auto openW = PickTrue(TrueRegOpenKeyExW);
+    if (kind == RegMatchKind::RedirectTarget && openW) {
+        LSTATUS st = openW(redirKey, redirSub.c_str(), ulOptions, samDesired, phkResult);
+        if (st == ERROR_SUCCESS && phkResult) RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+        return st;
+    }
+    LSTATUS st = trueFn(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+    if (st != ERROR_SUCCESS && kind == RegMatchKind::TrackParent && fullLower == g_regTarget.companyLower && openW) {
+        std::wstring dstComp;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+            dstComp = g_regDstCompanyPrefix;
+        }
+        if (!dstComp.empty()) {
+            LSTATUS st2 = openW(HKEY_CURRENT_USER, dstComp.c_str(), ulOptions, samDesired, phkResult);
+            if (st2 == ERROR_SUCCESS) st = st2;
+        }
+    }
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegCreateKeyExW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, REGSAM, const LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+static FnRegCreateKeyExW TrueRegCreateKeyExW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegCreateKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD Reserved, LPWSTR lpClass, DWORD dwOptions, REGSAM samDesired, const LPSECURITY_ATTRIBUTES lpSecurityAttributes, PHKEY phkResult, LPDWORD lpdwDisposition) {
+    auto trueFn = TrueRegCreateKeyExW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSecurityAttributes, phkResult, lpdwDisposition);
+    RegHookGuard guard;
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, lpSubKey, redirKey, redirSub, fullLower);
+    LSTATUS st = trueFn(
+        kind == RegMatchKind::RedirectTarget ? redirKey : hKey,
+        kind == RegMatchKind::RedirectTarget ? redirSub.c_str() : lpSubKey,
+        Reserved, lpClass, dwOptions, samDesired, lpSecurityAttributes, phkResult, lpdwDisposition);
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegCreateKeyExA = LSTATUS (WINAPI*)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM, const LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+static FnRegCreateKeyExA TrueRegCreateKeyExA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD Reserved, LPSTR lpClass, DWORD dwOptions, REGSAM samDesired, const LPSECURITY_ATTRIBUTES lpSecurityAttributes, PHKEY phkResult, LPDWORD lpdwDisposition) {
+    auto trueFn = TrueRegCreateKeyExA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSecurityAttributes, phkResult, lpdwDisposition);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, wSub.c_str(), redirKey, redirSub, fullLower);
+    auto createW = PickTrue(TrueRegCreateKeyExW);
+    if (kind == RegMatchKind::RedirectTarget && createW) {
+        std::wstring wClass = AnsiToWideReg(lpClass);
+        LSTATUS st = createW(redirKey, redirSub.c_str(), Reserved, lpClass ? wClass.data() : nullptr, dwOptions, samDesired, lpSecurityAttributes, phkResult, lpdwDisposition);
+        if (st == ERROR_SUCCESS && phkResult) RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+        return st;
+    }
+    LSTATUS st = trueFn(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSecurityAttributes, phkResult, lpdwDisposition);
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegOpenKeyW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, PHKEY);
+static FnRegOpenKeyW TrueRegOpenKeyW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegOpenKeyW(HKEY hKey, LPCWSTR lpSubKey, PHKEY phkResult) {
+    auto trueFn = TrueRegOpenKeyW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, phkResult);
+    RegHookGuard guard;
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, lpSubKey, redirKey, redirSub, fullLower);
+    LSTATUS st = trueFn(
+        kind == RegMatchKind::RedirectTarget ? redirKey : hKey,
+        kind == RegMatchKind::RedirectTarget ? redirSub.c_str() : lpSubKey,
+        phkResult);
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegOpenKeyA = LSTATUS (WINAPI*)(HKEY, LPCSTR, PHKEY);
+static FnRegOpenKeyA TrueRegOpenKeyA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegOpenKeyA(HKEY hKey, LPCSTR lpSubKey, PHKEY phkResult) {
+    auto trueFn = TrueRegOpenKeyA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, phkResult);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, wSub.c_str(), redirKey, redirSub, fullLower);
+    auto openExW = PickTrue(TrueRegOpenKeyExW);
+    if (kind == RegMatchKind::RedirectTarget && openExW) {
+        LSTATUS st = openExW(redirKey, redirSub.c_str(), 0, KEY_ALL_ACCESS, phkResult);
+        if (st == ERROR_SUCCESS && phkResult) RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+        return st;
+    }
+    LSTATUS st = trueFn(hKey, lpSubKey, phkResult);
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegCreateKeyW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, PHKEY);
+static FnRegCreateKeyW TrueRegCreateKeyW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegCreateKeyW(HKEY hKey, LPCWSTR lpSubKey, PHKEY phkResult) {
+    auto trueFn = TrueRegCreateKeyW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, phkResult);
+    RegHookGuard guard;
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, lpSubKey, redirKey, redirSub, fullLower);
+    LSTATUS st = trueFn(
+        kind == RegMatchKind::RedirectTarget ? redirKey : hKey,
+        kind == RegMatchKind::RedirectTarget ? redirSub.c_str() : lpSubKey,
+        phkResult);
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegCreateKeyA = LSTATUS (WINAPI*)(HKEY, LPCSTR, PHKEY);
+static FnRegCreateKeyA TrueRegCreateKeyA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegCreateKeyA(HKEY hKey, LPCSTR lpSubKey, PHKEY phkResult) {
+    auto trueFn = TrueRegCreateKeyA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, phkResult);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    RegMatchKind kind = ResolveUnityRegTarget(hKey, wSub.c_str(), redirKey, redirSub, fullLower);
+    auto createExW = PickTrue(TrueRegCreateKeyExW);
+    if (kind == RegMatchKind::RedirectTarget && createExW) {
+        LSTATUS st = createExW(redirKey, redirSub.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, phkResult, nullptr);
+        if (st == ERROR_SUCCESS && phkResult) RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+        return st;
+    }
+    LSTATUS st = trueFn(hKey, lpSubKey, phkResult);
+    if (st == ERROR_SUCCESS && phkResult && kind != RegMatchKind::None) {
+        RecordOpenedUnityRegHandle(kind, *phkResult, fullLower);
+    }
+    return st;
+}
+
+using FnRegDeleteKeyW = LSTATUS (WINAPI*)(HKEY, LPCWSTR);
+static FnRegDeleteKeyW TrueRegDeleteKeyW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegDeleteKeyW(HKEY hKey, LPCWSTR lpSubKey) {
+    auto trueFn = TrueRegDeleteKeyW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey);
+    RegHookGuard guard;
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    if (ResolveUnityRegTarget(hKey, lpSubKey, redirKey, redirSub, fullLower) == RegMatchKind::RedirectTarget) {
+        LSTATUS st = trueFn(redirKey, redirSub.c_str());
+        if (st == ERROR_SUCCESS) { g_regDirty.store(true); FlushUnityRegistrySnapshotIfDirty(); }
+        return st;
+    }
+    return trueFn(hKey, lpSubKey);
+}
+
+using FnRegDeleteKeyA = LSTATUS (WINAPI*)(HKEY, LPCSTR);
+static FnRegDeleteKeyA TrueRegDeleteKeyA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegDeleteKeyA(HKEY hKey, LPCSTR lpSubKey) {
+    auto trueFn = TrueRegDeleteKeyA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    auto delW = PickTrue(TrueRegDeleteKeyW);
+    if (ResolveUnityRegTarget(hKey, wSub.c_str(), redirKey, redirSub, fullLower) == RegMatchKind::RedirectTarget && delW) {
+        LSTATUS st = delW(redirKey, redirSub.c_str());
+        if (st == ERROR_SUCCESS) { g_regDirty.store(true); FlushUnityRegistrySnapshotIfDirty(); }
+        return st;
+    }
+    return trueFn(hKey, lpSubKey);
+}
+
+using FnRegDeleteKeyExW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, REGSAM, DWORD);
+static FnRegDeleteKeyExW TrueRegDeleteKeyExW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegDeleteKeyExW(HKEY hKey, LPCWSTR lpSubKey, REGSAM samDesired, DWORD Reserved) {
+    auto trueFn = TrueRegDeleteKeyExW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, samDesired, Reserved);
+    RegHookGuard guard;
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    if (ResolveUnityRegTarget(hKey, lpSubKey, redirKey, redirSub, fullLower) == RegMatchKind::RedirectTarget) {
+        LSTATUS st = trueFn(redirKey, redirSub.c_str(), samDesired, Reserved);
+        if (st == ERROR_SUCCESS) { g_regDirty.store(true); FlushUnityRegistrySnapshotIfDirty(); }
+        return st;
+    }
+    return trueFn(hKey, lpSubKey, samDesired, Reserved);
+}
+
+using FnRegDeleteKeyExA = LSTATUS (WINAPI*)(HKEY, LPCSTR, REGSAM, DWORD);
+static FnRegDeleteKeyExA TrueRegDeleteKeyExA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegDeleteKeyExA(HKEY hKey, LPCSTR lpSubKey, REGSAM samDesired, DWORD Reserved) {
+    auto trueFn = TrueRegDeleteKeyExA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpSubKey, samDesired, Reserved);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hKey;
+    std::wstring redirSub, fullLower;
+    auto delExW = PickTrue(TrueRegDeleteKeyExW);
+    if (ResolveUnityRegTarget(hKey, wSub.c_str(), redirKey, redirSub, fullLower) == RegMatchKind::RedirectTarget && delExW) {
+        LSTATUS st = delExW(redirKey, redirSub.c_str(), samDesired, Reserved);
+        if (st == ERROR_SUCCESS) { g_regDirty.store(true); FlushUnityRegistrySnapshotIfDirty(); }
+        return st;
+    }
+    return trueFn(hKey, lpSubKey, samDesired, Reserved);
+}
+
+using FnRegGetValueW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+static FnRegGetValueW TrueRegGetValueW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegGetValueW(HKEY hkey, LPCWSTR lpSubKey, LPCWSTR lpValue, DWORD dwFlags, LPDWORD pdwType, PVOID pvData, LPDWORD pcbData) {
+    auto trueFn = TrueRegGetValueW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hkey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData);
+    RegHookGuard guard;
+    HKEY redirKey = hkey;
+    std::wstring redirSub, fullLower;
+    if (ResolveUnityRegTarget(hkey, lpSubKey, redirKey, redirSub, fullLower) == RegMatchKind::RedirectTarget) {
+        return trueFn(redirKey, redirSub.c_str(), lpValue, dwFlags, pdwType, pvData, pcbData);
+    }
+    return trueFn(hkey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData);
+}
+
+using FnRegGetValueA = LSTATUS (WINAPI*)(HKEY, LPCSTR, LPCSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+static FnRegGetValueA TrueRegGetValueA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegGetValueA(HKEY hkey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType, PVOID pvData, LPDWORD pcbData) {
+    auto trueFn = TrueRegGetValueA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hkey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData);
+    RegHookGuard guard;
+    std::wstring wSub = AnsiToWideReg(lpSubKey);
+    HKEY redirKey = hkey;
+    std::wstring redirSub, fullLower;
+    if (ResolveUnityRegTarget(hkey, wSub.c_str(), redirKey, redirSub, fullLower) == RegMatchKind::RedirectTarget) {
+        std::string aSub = ToUtf8(redirSub);
+        return trueFn(redirKey, aSub.c_str(), lpValue, dwFlags, pdwType, pvData, pcbData);
+    }
+    return trueFn(hkey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData);
+}
+
+using FnRegSetValueExW = LSTATUS (WINAPI*)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE*, DWORD);
+static FnRegSetValueExW TrueRegSetValueExW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegSetValueExW(HKEY hKey, LPCWSTR lpValueName, DWORD Reserved, DWORD dwType, const BYTE* lpData, DWORD cbData) {
+    auto trueFn = TrueRegSetValueExW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    RegHookGuard guard;
+    LSTATUS st = trueFn(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    if (st == ERROR_SUCCESS && IsRedirectedRegHandle(hKey)) {
+        g_regDirty.store(true);
+    }
+    return st;
+}
+
+using FnRegSetValueExA = LSTATUS (WINAPI*)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
+static FnRegSetValueExA TrueRegSetValueExA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwType, const BYTE* lpData, DWORD cbData) {
+    auto trueFn = TrueRegSetValueExA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    RegHookGuard guard;
+    LSTATUS st = trueFn(hKey, lpValueName, Reserved, dwType, lpData, cbData);
+    if (st == ERROR_SUCCESS && IsRedirectedRegHandle(hKey)) {
+        g_regDirty.store(true);
+    }
+    return st;
+}
+
+using FnRegDeleteValueW = LSTATUS (WINAPI*)(HKEY, LPCWSTR);
+static FnRegDeleteValueW TrueRegDeleteValueW[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegDeleteValueW(HKEY hKey, LPCWSTR lpValueName) {
+    auto trueFn = TrueRegDeleteValueW[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpValueName);
+    RegHookGuard guard;
+    LSTATUS st = trueFn(hKey, lpValueName);
+    if (st == ERROR_SUCCESS && IsRedirectedRegHandle(hKey)) {
+        g_regDirty.store(true);
+    }
+    return st;
+}
+
+using FnRegDeleteValueA = LSTATUS (WINAPI*)(HKEY, LPCSTR);
+static FnRegDeleteValueA TrueRegDeleteValueA[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegDeleteValueA(HKEY hKey, LPCSTR lpValueName) {
+    auto trueFn = TrueRegDeleteValueA[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey, lpValueName);
+    RegHookGuard guard;
+    LSTATUS st = trueFn(hKey, lpValueName);
+    if (st == ERROR_SUCCESS && IsRedirectedRegHandle(hKey)) {
+        g_regDirty.store(true);
+    }
+    return st;
+}
+
+using FnRegFlushKey = LSTATUS (WINAPI*)(HKEY);
+static FnRegFlushKey TrueRegFlushKey[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegFlushKey(HKEY hKey) {
+    auto trueFn = TrueRegFlushKey[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey);
+    RegHookGuard guard;
+    LSTATUS st = trueFn(hKey);
+    if (IsRedirectedRegHandle(hKey)) {
+        FlushUnityRegistrySnapshotIfDirty();
+    }
+    return st;
+}
+
+using FnRegCloseKey = LSTATUS (WINAPI*)(HKEY);
+static FnRegCloseKey TrueRegCloseKey[2] = {};
+template <int S>
+static LSTATUS WINAPI HookRegCloseKey(HKEY hKey) {
+    auto trueFn = TrueRegCloseKey[S];
+    if (t_inRegHook || t_bypassCount > 0) return trueFn(hKey);
+    RegHookGuard guard;
+    bool wasRedirected = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+        g_trackedRegParents.erase(hKey);
+        wasRedirected = g_redirectedRegHandles.erase(hKey) > 0;
+    }
+    LSTATUS st = trueFn(hKey);
+    if (wasRedirected) {
+        FlushUnityRegistrySnapshotIfDirty();
+    }
+    return st;
+}
+
 } // namespace
 
 void InstallFileSystemHooks() {
     if (g_hooksInstalled) return;
     MH_Initialize();
+    InitUnityRegistryTarget();
 
 #define HOOK_API(fn) HookExport(#fn, (void*)Hook##fn, (void**)&True##fn)
     HOOK_API(CreateFileW);
@@ -1362,6 +2444,29 @@ void InstallFileSystemHooks() {
     HOOK_API(SetFileAttributesA);
 #undef HOOK_API
 
+#define HOOK_REG(fn) HookRegDualExport(#fn, (void*)Hook##fn<0>, (void**)&True##fn[0], (void*)Hook##fn<1>, (void**)&True##fn[1])
+    HOOK_REG(RegOpenKeyExW);
+    HOOK_REG(RegOpenKeyExA);
+    HOOK_REG(RegCreateKeyExW);
+    HOOK_REG(RegCreateKeyExA);
+    HOOK_REG(RegOpenKeyW);
+    HOOK_REG(RegOpenKeyA);
+    HOOK_REG(RegCreateKeyW);
+    HOOK_REG(RegCreateKeyA);
+    HOOK_REG(RegDeleteKeyW);
+    HOOK_REG(RegDeleteKeyA);
+    HOOK_REG(RegDeleteKeyExW);
+    HOOK_REG(RegDeleteKeyExA);
+    HOOK_REG(RegGetValueW);
+    HOOK_REG(RegGetValueA);
+    HOOK_REG(RegSetValueExW);
+    HOOK_REG(RegSetValueExA);
+    HOOK_REG(RegDeleteValueW);
+    HOOK_REG(RegDeleteValueA);
+    HOOK_REG(RegFlushKey);
+    HOOK_REG(RegCloseKey);
+#undef HOOK_REG
+
     g_hooksInstalled = true;
     ReFixLog("[Saves] Multi-instance filesystem redirection hooks installed successfully");
 }
@@ -1395,7 +2500,20 @@ void EnableMultiInstanceRedirection(const std::vector<Location>& locations, cons
                      ToUtf8(rule.livePrefix).c_str(), ToUtf8(rule.stashPrefix).c_str(), ToUtf8(active.id).c_str());
         }
     }
+    EnsureUnityRegistryIsolation(active);
     InstallFileSystemHooks();
+}
+
+void SyncUnityRegistryAfterPull(const std::wstring& profileId) {
+    InitUnityRegistryTarget();
+    if (!g_regTarget.valid || profileId.empty()) return;
+    const std::wstring dstPrefix = L"Software\\ReFix\\Profiles\\" + Sanitize(profileId) + L"\\Unity\\" + Sanitize(g_regTarget.company) + L"\\" + Sanitize(g_regTarget.product);
+    const std::wstring snapFile = StashDir(profileId, g_regTarget.regLabel) + L"\\playerprefs.rfxreg";
+    if (GetFileAttributesW(snapFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (ImportFileToRegSubkey(snapFile, dstPrefix, true)) {
+            ReFixLog("[Saves] Applied pulled Unity PlayerPrefs snapshot for %s", ToUtf8(profileId).c_str());
+        }
+    }
 }
 
 void SwitchTo(const Profile& active, const std::vector<Profile>& all) {
@@ -1483,6 +2601,221 @@ std::wstring GetActiveSaveDir(const std::wstring& label) {
     std::wstring stash = StashDir(activeId, targetLabel);
     EnsureDir(stash);
     return stash;
+}
+
+namespace {
+
+static std::wstring Utf8ToWideReg(const char* s) {
+    if (!s || !*s) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return AnsiToWideReg(s);
+    std::wstring out((size_t)n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), n);
+    return out;
+}
+
+static std::wstring UnityPrefRegValueName(const char* utf8Key) {
+    if (!utf8Key || !*utf8Key) return L"";
+    uint32_t h = 5381u;
+    for (const unsigned char* p = (const unsigned char*)utf8Key; *p; ++p) {
+        h = ((h << 5) + h) ^ (uint32_t)(*p);
+    }
+    return Utf8ToWideReg(utf8Key) + L"_h" + std::to_wstring(h);
+}
+
+static std::wstring ActiveUnityRegPrefix() {
+    InitUnityRegistryTarget();
+    if (!g_regTarget.valid) return L"";
+    if (g_gateActive && !g_regReady.load(std::memory_order_acquire)) {
+        WaitForProfileGate();
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(g_regMutex);
+        if (!g_regDstPrefix.empty()) return g_regDstPrefix;
+    }
+    std::wstring pid = ReFixOverlay::ActiveProfileId();
+    if (pid.empty()) {
+        wchar_t envId[64] = {};
+        if (GetEnvironmentVariableW(L"REFIX_PROFILE_ID", envId, 64) > 0) pid = envId;
+    }
+    if (pid.empty()) pid = profiles::LastProfileId();
+    if (pid.empty()) pid = kPcOwner;
+    return L"Software\\ReFix\\Profiles\\" + Sanitize(pid) + L"\\Unity\\" + Sanitize(g_regTarget.company) + L"\\" + Sanitize(g_regTarget.product);
+}
+
+static HKEY OpenUnityPrefKey(REGSAM access, bool create) {
+    const std::wstring sub = ActiveUnityRegPrefix();
+    if (sub.empty()) return nullptr;
+    ScopedBypass bypass;
+    HKEY hk = nullptr;
+    LSTATUS st = create
+        ? RegCreateKeyExW(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0, access, nullptr, &hk, nullptr)
+        : RegOpenKeyExW(HKEY_CURRENT_USER, sub.c_str(), 0, access, &hk);
+    if (st != ERROR_SUCCESS) return nullptr;
+    static std::atomic<bool> s_loggedPrefAccess{ false };
+    if (create && !s_loggedPrefAccess.exchange(true)) {
+        ReFixLog("[Saves] IL2CPP PlayerPrefs isolated -> HKCU\\%s", ToUtf8(sub).c_str());
+    }
+    return hk;
+}
+
+} // namespace
+
+bool UnityPrefHasKey(const char* key) {
+    if (!key || !*key) return false;
+    HKEY hk = OpenUnityPrefKey(KEY_READ, false);
+    if (!hk) return false;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    DWORD type = 0, cb = 0;
+    const LSTATUS st = RegQueryValueExW(hk, vname.c_str(), nullptr, &type, nullptr, &cb);
+    RegCloseKey(hk);
+    return st == ERROR_SUCCESS;
+}
+
+int32_t UnityPrefGetInt(const char* key, int32_t defaultVal) {
+    if (!key || !*key) return defaultVal;
+    HKEY hk = OpenUnityPrefKey(KEY_READ, false);
+    if (!hk) return defaultVal;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    uint8_t buf[16]{};
+    DWORD type = 0, cb = sizeof(buf);
+    const LSTATUS st = RegQueryValueExW(hk, vname.c_str(), nullptr, &type, buf, &cb);
+    RegCloseKey(hk);
+    if (st == ERROR_SUCCESS && (type == REG_DWORD || type == REG_QWORD || type == REG_BINARY) && cb >= sizeof(int32_t)) {
+        int32_t out = 0;
+        memcpy(&out, buf, sizeof(int32_t));
+        return out;
+    }
+    return defaultVal;
+}
+
+float UnityPrefGetFloat(const char* key, float defaultVal) {
+    if (!key || !*key) return defaultVal;
+    HKEY hk = OpenUnityPrefKey(KEY_READ, false);
+    if (!hk) return defaultVal;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    uint8_t buf[16]{};
+    DWORD type = 0, cb = sizeof(buf);
+    const LSTATUS st = RegQueryValueExW(hk, vname.c_str(), nullptr, &type, buf, &cb);
+    RegCloseKey(hk);
+    if (st == ERROR_SUCCESS) {
+        if (cb == sizeof(double)) {
+            double d = 0.0;
+            memcpy(&d, buf, sizeof(double));
+            return (float)d;
+        }
+        if (cb == sizeof(float)) {
+            float f = 0.0f;
+            memcpy(&f, buf, sizeof(float));
+            return f;
+        }
+    }
+    return defaultVal;
+}
+
+std::string UnityPrefGetString(const char* key, const char* defaultVal) {
+    const std::string fallback = defaultVal ? defaultVal : "";
+    if (!key || !*key) return fallback;
+    HKEY hk = OpenUnityPrefKey(KEY_READ, false);
+    if (!hk) return fallback;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    DWORD type = 0, cb = 0;
+    if (RegQueryValueExW(hk, vname.c_str(), nullptr, &type, nullptr, &cb) != ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        return fallback;
+    }
+    if (cb == 0) {
+        RegCloseKey(hk);
+        return "";
+    }
+    std::vector<uint8_t> buf(cb + 2, 0);
+    if (RegQueryValueExW(hk, vname.c_str(), nullptr, &type, buf.data(), &cb) != ERROR_SUCCESS) {
+        RegCloseKey(hk);
+        return fallback;
+    }
+    RegCloseKey(hk);
+    if (type == REG_SZ || type == REG_EXPAND_SZ) {
+        return ToUtf8(std::wstring((const wchar_t*)buf.data()));
+    }
+    size_t len = (size_t)cb;
+    while (len > 0 && buf[len - 1] == 0) --len;
+    return std::string((const char*)buf.data(), len);
+}
+
+bool UnityPrefSetInt(const char* key, int32_t val) {
+    if (!key || !*key) return false;
+    HKEY hk = OpenUnityPrefKey(KEY_ALL_ACCESS, true);
+    if (!hk) return false;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    const LSTATUS st = RegSetValueExW(hk, vname.c_str(), 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+    RegCloseKey(hk);
+    if (st == ERROR_SUCCESS) {
+        g_regDirty.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+bool UnityPrefSetFloat(const char* key, float val) {
+    if (!key || !*key) return false;
+    HKEY hk = OpenUnityPrefKey(KEY_ALL_ACCESS, true);
+    if (!hk) return false;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    const double d = (double)val;
+    const LSTATUS st = RegSetValueExW(hk, vname.c_str(), 0, REG_DWORD, (const BYTE*)&d, sizeof(d));
+    RegCloseKey(hk);
+    if (st == ERROR_SUCCESS) {
+        g_regDirty.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+bool UnityPrefSetString(const char* key, const char* val) {
+    if (!key || !*key) return false;
+    HKEY hk = OpenUnityPrefKey(KEY_ALL_ACCESS, true);
+    if (!hk) return false;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    const char* s = val ? val : "";
+    const DWORD cb = (DWORD)(strlen(s) + 1);
+    const LSTATUS st = RegSetValueExW(hk, vname.c_str(), 0, REG_BINARY, (const BYTE*)s, cb);
+    RegCloseKey(hk);
+    if (st == ERROR_SUCCESS) {
+        g_regDirty.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void UnityPrefDeleteKey(const char* key) {
+    if (!key || !*key) return;
+    HKEY hk = OpenUnityPrefKey(KEY_ALL_ACCESS, false);
+    if (!hk) return;
+    ScopedBypass bypass;
+    const std::wstring vname = UnityPrefRegValueName(key);
+    if (RegDeleteValueW(hk, vname.c_str()) == ERROR_SUCCESS) {
+        g_regDirty.store(true, std::memory_order_release);
+    }
+    RegCloseKey(hk);
+}
+
+void UnityPrefDeleteAll() {
+    const std::wstring sub = ActiveUnityRegPrefix();
+    if (sub.empty()) return;
+    ScopedBypass bypass;
+    RegDeleteTreeW(HKEY_CURRENT_USER, sub.c_str());
+    g_regDirty.store(true, std::memory_order_release);
+}
+
+void UnityPrefSave() {
+    FlushUnityRegistrySnapshotIfDirty();
 }
 
 } // namespace refix::overlay::saves

@@ -180,7 +180,7 @@ void AddClipped(ImDrawList* dst, const ImDrawList& src, const ImVector<ImVec2>& 
                                                       ca.z + (cb.z - ca.z) * t, ca.w + (cb.w - ca.w) * t));
         return v;
     };
-    ImVector<ImDrawVert> poly, next;
+    static ImVector<ImDrawVert> poly, next;
     for (const ImDrawCmd& cmd : src.CmdBuffer) {
         if (!cmd.ElemCount) continue;
         dst->PushClipRect(ImVec2(cmd.ClipRect.x, cmd.ClipRect.y), ImVec2(cmd.ClipRect.z, cmd.ClipRect.w), true);
@@ -224,7 +224,15 @@ void DrawStylePreview(ImDrawList* dl, ImVec2 mn, ImVec2 mx, int index, ImU32 pri
     LookCtx look = MakeLook(d, pal, primary, secondary, 1.0f, animated && d.animated);
     look.solid = true;
     // The whole miniature is drawn aside, then cut to the tile's rounded corners (backdrops and shadows reach them).
-    ImDrawList square(ImGui::GetDrawListSharedData());
+    // Reuse scratch draw lists per thread so the Appearance grid does not heap-allocate every frame.
+    struct PreviewScratch {
+        ImDrawList square;
+        ImDrawList outline;
+        explicit PreviewScratch(ImDrawListSharedData* data) : square(data), outline(data) {}
+    };
+    static thread_local PreviewScratch scratch(ImGui::GetDrawListSharedData());
+    ImDrawList& square = scratch.square;
+    square._Data = ImGui::GetDrawListSharedData();
     square._ResetForNewFrame();
     square.PushTextureID(ImGui::GetIO().Fonts->TexID);
     square.PushClipRect(mn, mx);
@@ -241,7 +249,8 @@ void DrawStylePreview(ImDrawList* dl, ImVec2 mn, ImVec2 mx, int index, ImU32 pri
     square.AddRectFilled(ImVec2(x, by), ImVec2(x + w * 0.34f, by + S(11)), primary, S(6));
     square.AddCircleFilled(ImVec2(p1.x - S(14), by + S(5.5f)), S(4), secondary, 12);
     const float corner = S(kPreviewRounding);
-    ImDrawList outline(ImGui::GetDrawListSharedData());
+    ImDrawList& outline = scratch.outline;
+    outline._Data = ImGui::GetDrawListSharedData();
     outline._ResetForNewFrame();
     outline.PathRect(mn, mx, corner);
     AddClipped(dl, square, outline._Path);

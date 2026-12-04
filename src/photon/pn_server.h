@@ -45,6 +45,7 @@ struct Environment {
     std::function<std::vector<std::string>()> joinableRooms;          // candidates for JoinRandomGame
     std::function<void(const std::string& room, bool open)> roomHosted; // host-side room created / closed
     std::function<std::map<std::string, PnProto18::Table>()> publicLobbies; // remote public rooms announced by peers; optional
+    std::function<std::map<std::string, std::string>()> friendRooms;      // peer userId -> room name (empty = online, not in room); optional
     std::function<std::unique_ptr<PnShared::Link>()> startFusionShared; // Fusion Shared-mode server; optional
     std::function<int32_t(uint64_t peerKey)> peerRttMs;                 // measured transport RTT (ms) for a peerKey; optional
     void (*log)(const char* fmt, ...) = nullptr; // printf-style; required

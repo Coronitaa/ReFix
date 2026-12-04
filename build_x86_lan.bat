@@ -45,14 +45,19 @@ ml /c /nologo /Fobuild_x86_lan\steam_fwd_x86.obj src\steam_fwd_x86.asm
 if %ERRORLEVEL% neq 0 ( echo [!] Error assembling steam_fwd_x86.asm & exit /b 1 )
 
 echo [*] Building x86 steam_api.dll (LAN edition with full forwarding)...
-cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /Zc:preprocessor /DREFIX_LAN_EDITION=1 /DREFIX_STEAM_LINK=1 /LD /Fobuild_x86_lan\ /Ithird_party /Isrc /Isrc\lan_core /Isrc\include /Isrc\include\steam /Isrc\mods /Isrc\mods\crypto /Isrc\mods\miniz /Isrc\mods\wasm3 src\steam_proxy.cpp src\steam_link\steam_link.cpp src\refix_module_dedupe.cpp src\refix_multi_instance.cpp src\refix_crash_log.cpp src\refix_portable_com.cpp src\steam_sockets_flat.cpp !UNREAL_SRC! !OVERLAY_SRC! !MODS_SRC! src\photon\pn_proto18.cpp src\photon\pn_enet.cpp src\photon\pn_server.cpp src\photon\pn_fusion.cpp src\photon\pn_quantum.cpp src\photon\pn_shared.cpp src\photon\pn_crypto.cpp src\photon\pn_dns.cpp src\photon\pn_p2p.cpp src\photon\pn_lan_backend.cpp src\steam_p2p_hook.cpp src\upnp_firewall.cpp src\network\network_mode.cpp src\providers\provider_factory.cpp src\steam_network_compat.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde32.c build_x86_lan\steam_fwd_x86.obj /Febuild_x86_lan\steam_api.dll /Fdbuild_x86_lan\steam_api.pdb user32.lib kernel32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib advapi32.lib !OVERLAY_LIBS! /link /MACHINE:X86 /DEF:src\steam_api_x86.def /DEBUG /MAP:build_x86_lan\steam_api.map !OVERLAY_DELAYLOAD!
+cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /Zc:preprocessor /DREFIX_LAN_EDITION=1 /DREFIX_STEAM_LINK=1 /LD /Fobuild_x86_lan\ /Ithird_party /Isrc /Isrc\lan_core /Isrc\include /Isrc\include\steam /Isrc\mods /Isrc\mods\crypto /Isrc\mods\miniz /Isrc\mods\wasm3 src\steam_proxy.cpp src\steam_link\steam_link.cpp src\refix_module_dedupe.cpp src\refix_multi_instance.cpp src\refix_crash_log.cpp src\refix_portable_com.cpp src\steam_sockets_flat.cpp !UNREAL_SRC! !OVERLAY_SRC! !MODS_SRC! src\playfab\pf_transport.cpp src\playfab\pf_http.cpp src\playfab\pf_emu.cpp src\photon\pn_proto18.cpp src\photon\pn_enet.cpp src\photon\pn_server.cpp src\photon\pn_fusion.cpp src\photon\pn_quantum.cpp src\photon\pn_shared.cpp src\photon\pn_crypto.cpp src\photon\pn_dns.cpp src\photon\pn_p2p.cpp src\photon\pn_lan_backend.cpp src\steam_p2p_hook.cpp src\upnp_firewall.cpp src\network\network_mode.cpp src\providers\provider_factory.cpp src\steam_network_compat.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde32.c build_x86_lan\steam_fwd_x86.obj /Febuild_x86_lan\steam_api.dll /Fdbuild_x86_lan\steam_api.pdb user32.lib kernel32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib advapi32.lib !OVERLAY_LIBS! /link /MACHINE:X86 /DEF:src\steam_api_x86.def /DEBUG /MAP:build_x86_lan\steam_api.map !OVERLAY_DELAYLOAD!
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling x86 steam_api.dll & exit /b 1 )
 
 if not exist bin\lan\x86 mkdir bin\lan\x86
 copy /Y build_x86_lan\steam_api.dll bin\lan\x86\steam_api.dll >nul
+
+cl /nologo /O2 /EHsc /std:c++17 /utf-8 /LD /Fobuild_x86_lan\ src\steam2_proxy.cpp /Febuild_x86_lan\steam.dll user32.lib kernel32.lib advapi32.lib /link /MACHINE:X86 /DEF:src\steam2.def
+if %ERRORLEVEL% neq 0 ( echo [!] Error compiling x86 steam.dll & exit /b 1 )
+copy /Y build_x86_lan\steam.dll bin\lan\x86\steam.dll >nul
+
 cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fobuild_x86_lan\ src\steam_link\steam_host.cpp /Febin\lan\x86\refix_steamhost.exe /link /SUBSYSTEM:WINDOWS
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling x86 refix_steamhost.exe & exit /b 1 )
 if %ERRORLEVEL% neq 0 ( echo [!] Error copying to bin\lan\x86 & exit /b 1 )
 
-echo [OK] x86 LAN build complete: bin\lan\x86\steam_api.dll
+echo [OK] x86 LAN build complete: bin\lan\x86\steam_api.dll and bin\lan\x86\steam.dll
 exit /b 0

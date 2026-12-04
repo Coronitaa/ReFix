@@ -204,6 +204,16 @@ Raw StrArray(const std::vector<std::string>& v) {
     return r;
 }
 
+Raw BoolArray(const std::vector<bool>& v) {
+    Raw r(1, (char)kBooleanArray);
+    PutVarU32(r, (uint32_t)v.size());
+    Bytes bits((v.size() + 7) / 8, '\0');
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i]) bits[i / 8] |= (char)(1u << (i & 7));
+    }
+    return r + bits;
+}
+
 // --- Interpreting raws -------------------------------------------------------------------------------------
 
 bool AsInt(const Raw& raw, int64_t& out) {
@@ -278,6 +288,40 @@ bool AsIntArray(const Raw& raw, std::vector<int32_t>& out) {
             int64_t v;
             if (!AsInt(item, v)) return false;
             out.push_back((int32_t)v);
+        }
+        return r.ok;
+    }
+    return false;
+}
+
+bool AsStringArray(const Raw& raw, std::vector<std::string>& out) {
+    Reader r(raw);
+    uint8_t t = r.U8();
+    out.clear();
+    if (t == kStringArray) {
+        uint32_t n = r.VarU32();
+        for (uint32_t i = 0; r.ok && i < n; i++) {
+            uint32_t len = r.VarU32();
+            if (!r.Has(len)) { r.ok = false; break; }
+            out.emplace_back((const char*)r.data + r.pos, len);
+            r.pos += len;
+        }
+        return r.ok;
+    }
+    if (t == kObjectArray || t == kArray) {
+        uint32_t n = r.VarU32();
+        uint8_t elem = t == kArray ? r.U8() : kUnknown;
+        for (uint32_t i = 0; r.ok && i < n; i++) {
+            Raw item;
+            if (elem == kUnknown) item = r.ReadRaw();
+            else {
+                size_t start = r.pos;
+                r.SkipBody(elem);
+                item = Raw(1, (char)elem) + Raw((const char*)r.data + start, r.pos - start);
+            }
+            std::string s;
+            if (!AsString(item, s)) return false;
+            out.push_back(std::move(s));
         }
         return r.ok;
     }

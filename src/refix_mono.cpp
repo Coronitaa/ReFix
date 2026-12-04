@@ -1,6 +1,7 @@
 #include "refix_mono.h"
 #include "overlay/refix_overlay.h"
 #include "unreal_steam_emu.h"
+#include "photon/pn_p2p.h"
 #include "minhook/MinHook.h"
 #include <windows.h>
 #include <string>
@@ -151,13 +152,129 @@ static const CatalogDef kCatalogDefs[] = {
     { "ca.sadpanda.crushcrush.steam.bonchovyspectrum", 200, 1, 0 }
 };
 
+struct MonoAssemblySet {
+    void* assemblyCSharp = nullptr;
+    void* photonRealtime = nullptr;
+    void* photonRealtimeLegacy = nullptr;
+};
+
 static void FindAssemblyCallback(void* assembly, void* userData) {
-    if (!assembly || !g_pfn_assembly_get_image || !g_pfn_image_get_name) return;
+    if (!assembly || !g_pfn_assembly_get_image || !g_pfn_image_get_name || !userData) return;
+    auto* out = (MonoAssemblySet*)userData;
     void* img = g_pfn_assembly_get_image(assembly);
-    if (img) {
-        const char* name = g_pfn_image_get_name(img);
-        if (name && strstr(name, "Assembly-CSharp")) {
-            *(void**)userData = img;
+    if (!img) return;
+    const char* name = g_pfn_image_get_name(img);
+    if (!name) return;
+    if (strcmp(name, "Assembly-CSharp") == 0 || strstr(name, "Assembly-CSharp.dll")) {
+        out->assemblyCSharp = img;
+    } else if (strcmp(name, "Photon.Realtime") == 0 || strstr(name, "Photon.Realtime.dll")) {
+        out->photonRealtime = img;
+    } else if (strcmp(name, "PhotonRealtime") == 0 || strstr(name, "PhotonRealtime.dll")) {
+        out->photonRealtimeLegacy = img;
+    }
+}
+
+using fn_ConnectUsingSettings_t = bool(__cdecl*)(void* this_ptr, void* appSettings);
+using fn_CallConnect_t = bool(__cdecl*)(void* this_ptr, int serverType);
+
+static fn_ConnectUsingSettings_t g_orig_RealtimeConnectUsingSettings = nullptr;
+static fn_CallConnect_t g_orig_RealtimeCallConnect = nullptr;
+static fn_ConnectUsingSettings_t g_orig_LbcConnectUsingSettings = nullptr;
+
+static void ForcePhotonAppSettingsUdp(void* appSettings, const char* sourceTag) {
+    if (!appSettings || !ReFixPhotonP2P::IsActive()) return;
+    if (!g_pfn_object_get_class || !g_pfn_class_get_field_from_name || !g_pfn_field_get_value || !g_pfn_field_set_value) return;
+    void* klass = g_pfn_object_get_class(appSettings);
+    if (!klass) return;
+
+    bool changed = false;
+    if (void* fProto = g_pfn_class_get_field_from_name(klass, "Protocol")) {
+        uint32_t proto = 0;
+        g_pfn_field_get_value(appSettings, fProto, &proto);
+        uint32_t low = proto & 0xFFu;
+        if (low == 4u || low == 5u) { // WebSocket (4) or WebSocketSecure (5) -> Udp (0)
+            uint32_t udp = 0;
+            g_pfn_field_set_value(appSettings, fProto, &udp);
+            changed = true;
+        }
+    }
+    if (void* fAuth = g_pfn_class_get_field_from_name(klass, "AuthMode")) {
+        int32_t auth = 0;
+        g_pfn_field_get_value(appSettings, fAuth, &auth);
+        if (auth == 2) { // AuthOnceWss (2) -> AuthOnce (1)
+            int32_t authOnce = 1;
+            g_pfn_field_set_value(appSettings, fAuth, &authOnce);
+            changed = true;
+        }
+    }
+    if (void* fPort = g_pfn_class_get_field_from_name(klass, "Port")) {
+        uint32_t port = 0;
+        g_pfn_field_get_value(appSettings, fPort, &port);
+        uint16_t p16 = (uint16_t)(port & 0xFFFFu);
+        if (p16 == 19093 || p16 == 9093 || p16 == 443 || p16 == 80) {
+            uint32_t zeroPort = 0;
+            g_pfn_field_set_value(appSettings, fPort, &zeroPort);
+            changed = true;
+        }
+    }
+    if (void* fFallback = g_pfn_class_get_field_from_name(klass, "EnableProtocolFallback")) {
+        uint8_t fb = 1;
+        g_pfn_field_set_value(appSettings, fFallback, &fb);
+    }
+    if (void* fProxy = g_pfn_class_get_field_from_name(klass, "ProxyServer")) {
+        g_pfn_field_set_value(appSettings, fProxy, nullptr);
+    }
+    if (changed) {
+        ReFixLog("[ReFixMono] %s: forced Photon AppSettings from WSS/WS to UDP/AuthOnce for LAN emulator", sourceTag);
+    }
+}
+
+static bool __cdecl Hook_RealtimeConnectUsingSettings(void* this_ptr, void* appSettings) {
+    ForcePhotonAppSettingsUdp(appSettings, "RealtimeClient.ConnectUsingSettings");
+    return g_orig_RealtimeConnectUsingSettings ? g_orig_RealtimeConnectUsingSettings(this_ptr, appSettings) : false;
+}
+
+static bool __cdecl Hook_RealtimeCallConnect(void* this_ptr, int serverType) {
+    if (this_ptr && g_pfn_object_get_class && g_pfn_class_get_field_from_name && g_pfn_field_get_value) {
+        void* klass = g_pfn_object_get_class(this_ptr);
+        if (klass) {
+            if (void* fSettings = g_pfn_class_get_field_from_name(klass, "<AppSettings>k__BackingField")) {
+                void* appSettings = nullptr;
+                g_pfn_field_get_value(this_ptr, fSettings, &appSettings);
+                ForcePhotonAppSettingsUdp(appSettings, "RealtimeClient.CallConnect");
+            }
+        }
+    }
+    return g_orig_RealtimeCallConnect ? g_orig_RealtimeCallConnect(this_ptr, serverType) : false;
+}
+
+static bool __cdecl Hook_LbcConnectUsingSettings(void* this_ptr, void* appSettings) {
+    ForcePhotonAppSettingsUdp(appSettings, "LoadBalancingClient.ConnectUsingSettings");
+    return g_orig_LbcConnectUsingSettings ? g_orig_LbcConnectUsingSettings(this_ptr, appSettings) : false;
+}
+
+static void PatchPhotonRealtimeImage(void* image, const char* clientClassName, fn_ConnectUsingSettings_t* outConnOrig, void* hookConn, fn_CallConnect_t* outCallOrig, void* hookCall) {
+    if (!image || !g_pfn_class_from_name || !g_pfn_class_get_method_from_name || !g_pfn_compile_method) return;
+    void* klass = g_pfn_class_from_name(image, "Photon.Realtime", clientClassName);
+    if (!klass) return;
+    if (void* mConn = g_pfn_class_get_method_from_name(klass, "ConnectUsingSettings", 1)) {
+        if (void* pNative = g_pfn_compile_method(mConn)) {
+            MH_STATUS st = MH_CreateHook(pNative, hookConn, (void**)outConnOrig);
+            if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
+                MH_EnableHook(pNative);
+                ReFixLog("[ReFixMono] Hooked Photon.Realtime.%s.ConnectUsingSettings at %p", clientClassName, pNative);
+            }
+        }
+    }
+    if (outCallOrig && hookCall) {
+        if (void* mCall = g_pfn_class_get_method_from_name(klass, "CallConnect", 1)) {
+            if (void* pNative = g_pfn_compile_method(mCall)) {
+                MH_STATUS st = MH_CreateHook(pNative, hookCall, (void**)outCallOrig);
+                if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
+                    MH_EnableHook(pNative);
+                    ReFixLog("[ReFixMono] Hooked Photon.Realtime.%s.CallConnect at %p", clientClassName, pNative);
+                }
+            }
         }
     }
 }
@@ -645,12 +762,28 @@ void ReFixMono_Init() {
         }
     } monoDetach{ attachedThread };
 
-    void* img = nullptr;
-    g_pfn_assembly_foreach(FindAssemblyCallback, &img);
+    MonoAssemblySet assemblies;
+    g_pfn_assembly_foreach(FindAssemblyCallback, &assemblies);
+
+    if (assemblies.photonRealtime) {
+        PatchPhotonRealtimeImage(assemblies.photonRealtime, "RealtimeClient",
+            &g_orig_RealtimeConnectUsingSettings, (void*)&Hook_RealtimeConnectUsingSettings,
+            &g_orig_RealtimeCallConnect, (void*)&Hook_RealtimeCallConnect);
+    }
+    if (assemblies.photonRealtimeLegacy) {
+        PatchPhotonRealtimeImage(assemblies.photonRealtimeLegacy, "LoadBalancingClient",
+            &g_orig_LbcConnectUsingSettings, (void*)&Hook_LbcConnectUsingSettings,
+            nullptr, nullptr);
+    }
+
+    void* img = assemblies.assemblyCSharp;
     if (!img) {
         ReFixLog("[ReFixMono] Assembly-CSharp not found in loaded assemblies");
         return;
     }
+    PatchPhotonRealtimeImage(img, "LoadBalancingClient",
+        &g_orig_LbcConnectUsingSettings, (void*)&Hook_LbcConnectUsingSettings,
+        nullptr, nullptr);
     g_assemblyCSharpImage = img;
     ReFixLog("[ReFixMono] Located Assembly-CSharp image: %p", img);
 

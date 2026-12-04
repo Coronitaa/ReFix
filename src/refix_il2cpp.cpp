@@ -9,6 +9,7 @@
 #include "overlay/overlay_text.h"
 #include "overlay/save_swap.h"
 #include "overlay/refix_overlay.h"
+#include "photon/pn_p2p.h"
 #include "unreal_steam_emu.h"
 #include <cstdio>
 #include <atomic>
@@ -1527,6 +1528,346 @@ static bool RunTransitionWatchdog() {
     return true;
 }
 
+typedef bool (*fn_IL2CPP_ConnectUsingSettings_t)(void* self, void* appSettings, void* method);
+typedef bool (*fn_IL2CPP_CallConnect_t)(void* self, int serverType, void* method);
+typedef bool (*fn_IL2CPP_ConnectNoArg_t)(void* self, void* method);
+typedef bool (*fn_IL2CPP_ConnectStrArg_t)(void* self, void* strArg, void* method);
+
+static fn_IL2CPP_ConnectUsingSettings_t g_orig_Il2cppLbcConnectUsingSettings = nullptr;
+static fn_IL2CPP_ConnectUsingSettings_t g_orig_Il2cppRtConnectUsingSettings = nullptr;
+static fn_IL2CPP_CallConnect_t g_orig_Il2cppLbcCallConnect = nullptr;
+static fn_IL2CPP_CallConnect_t g_orig_Il2cppRtCallConnect = nullptr;
+static fn_IL2CPP_ConnectNoArg_t g_orig_Il2cppLbcConnectToNameServer = nullptr;
+static fn_IL2CPP_ConnectNoArg_t g_orig_Il2cppLbcConnectToMasterServer = nullptr;
+static fn_IL2CPP_ConnectStrArg_t g_orig_Il2cppLbcConnectToRegionMaster = nullptr;
+static fn_IL2CPP_ConnectNoArg_t g_orig_Il2cppLbcCallConnect0 = nullptr;
+
+static void ForceIl2cppPhotonAppSettingsUdp(void* appSettings, const char* sourceTag) {
+    if (!appSettings || !ReFixPhotonP2P::IsActive()) return;
+    if (!g_pfn_object_get_class || !g_pfn_class_get_field_from_name || !g_pfn_field_get_value || !g_pfn_field_set_value) return;
+    void* klass = g_pfn_object_get_class(appSettings);
+    if (!klass) return;
+
+    bool changed = false;
+    uint32_t origProto = 999, origPort = 0;
+    int32_t origAuth = -1;
+    if (void* fProto = g_pfn_class_get_field_from_name(klass, "Protocol")) {
+        uint32_t proto = 0;
+        g_pfn_field_get_value(appSettings, fProto, &proto);
+        origProto = proto & 0xFFu;
+        if (origProto == 4u || origProto == 5u) { // WebSocket (4) or WebSocketSecure (5) -> Udp (0)
+            uint32_t udp = 0;
+            g_pfn_field_set_value(appSettings, fProto, &udp);
+            changed = true;
+        }
+    }
+    if (void* fAuth = g_pfn_class_get_field_from_name(klass, "AuthMode")) {
+        int32_t auth = 0;
+        g_pfn_field_get_value(appSettings, fAuth, &auth);
+        origAuth = auth;
+        if (auth == 2) { // AuthOnceWss (2) -> AuthOnce (1)
+            int32_t authOnce = 1;
+            g_pfn_field_set_value(appSettings, fAuth, &authOnce);
+            changed = true;
+        }
+    }
+    if (void* fPort = g_pfn_class_get_field_from_name(klass, "Port")) {
+        uint32_t port = 0;
+        g_pfn_field_get_value(appSettings, fPort, &port);
+        origPort = port & 0xFFFFu;
+        if (origPort == 19093 || origPort == 9093 || origPort == 443 || origPort == 80) {
+            uint32_t zeroPort = 0;
+            g_pfn_field_set_value(appSettings, fPort, &zeroPort);
+            changed = true;
+        }
+    }
+    if (void* fFallback = g_pfn_class_get_field_from_name(klass, "EnableProtocolFallback")) {
+        uint8_t fb = 1;
+        g_pfn_field_set_value(appSettings, fFallback, &fb);
+    }
+    if (void* fProxy = g_pfn_class_get_field_from_name(klass, "ProxyServer")) {
+        void* nullPtr = nullptr;
+        g_pfn_field_set_value(appSettings, fProxy, &nullPtr);
+    }
+    ReFixLog("[IL2CPP-Photon] %s: AppSettings(proto=%u, auth=%d, port=%u) changed=%d",
+             sourceTag, origProto, origAuth, origPort, changed ? 1 : 0);
+}
+
+static void ForceIl2cppClientUdp(void* clientObj, const char* sourceTag) {
+    if (!clientObj || !ReFixPhotonP2P::IsActive() || !g_pfn_object_get_class ||
+        !g_pfn_class_get_field_from_name || !g_pfn_field_get_value || !g_pfn_field_set_value) return;
+    void* klass = g_pfn_object_get_class(clientObj);
+    if (!klass) return;
+    for (const char* fname : { "<AppSettings>k__BackingField", "AppSettings", "appSettings" }) {
+        if (void* fSettings = g_pfn_class_get_field_from_name(klass, fname)) {
+            void* appSettings = nullptr;
+            g_pfn_field_get_value(clientObj, fSettings, &appSettings);
+            if (appSettings) ForceIl2cppPhotonAppSettingsUdp(appSettings, sourceTag);
+        }
+    }
+    for (const char* peerField : { "<LoadBalancingPeer>k__BackingField", "LoadBalancingPeer", "loadBalancingPeer" }) {
+        if (void* fPeer = g_pfn_class_get_field_from_name(klass, peerField)) {
+            void* peerObj = nullptr;
+            g_pfn_field_get_value(clientObj, fPeer, &peerObj);
+            void* peerKlass = peerObj ? g_pfn_object_get_class(peerObj) : nullptr;
+            if (peerKlass) {
+                for (const char* tpField : { "<TransportProtocol>k__BackingField", "TransportProtocol", "transportProtocol" }) {
+                    if (void* fTp = g_pfn_class_get_field_from_name(peerKlass, tpField)) {
+                        uint32_t tp = 0;
+                        g_pfn_field_get_value(peerObj, fTp, &tp);
+                        uint32_t low = tp & 0xFFu;
+                        if (low == 4u || low == 5u) {
+                            uint32_t udp = 0;
+                            g_pfn_field_set_value(peerObj, fTp, &udp);
+                            ReFixLog("[IL2CPP-Photon] %s: forced LoadBalancingPeer TransportProtocol %u -> UDP", sourceTag, low);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool Hooked_Il2cppLbcConnectUsingSettings(void* self, void* appSettings, void* method) {
+    ForceIl2cppPhotonAppSettingsUdp(appSettings, "LoadBalancingClient.ConnectUsingSettings");
+    return g_orig_Il2cppLbcConnectUsingSettings ? g_orig_Il2cppLbcConnectUsingSettings(self, appSettings, method) : false;
+}
+
+static bool Hooked_Il2cppRtConnectUsingSettings(void* self, void* appSettings, void* method) {
+    ForceIl2cppPhotonAppSettingsUdp(appSettings, "RealtimeClient.ConnectUsingSettings");
+    return g_orig_Il2cppRtConnectUsingSettings ? g_orig_Il2cppRtConnectUsingSettings(self, appSettings, method) : false;
+}
+
+static bool Hooked_Il2cppLbcCallConnect(void* self, int serverType, void* method) {
+    ForceIl2cppClientUdp(self, "LoadBalancingClient.CallConnect");
+    return g_orig_Il2cppLbcCallConnect ? g_orig_Il2cppLbcCallConnect(self, serverType, method) : false;
+}
+
+static bool Hooked_Il2cppRtCallConnect(void* self, int serverType, void* method) {
+    ForceIl2cppClientUdp(self, "RealtimeClient.CallConnect");
+    return g_orig_Il2cppRtCallConnect ? g_orig_Il2cppRtCallConnect(self, serverType, method) : false;
+}
+
+static bool Hooked_Il2cppLbcConnectToNameServer(void* self, void* method) {
+    ForceIl2cppClientUdp(self, "LoadBalancingClient.ConnectToNameServer");
+    return g_orig_Il2cppLbcConnectToNameServer ? g_orig_Il2cppLbcConnectToNameServer(self, method) : false;
+}
+
+static bool Hooked_Il2cppLbcConnectToMasterServer(void* self, void* method) {
+    ForceIl2cppClientUdp(self, "LoadBalancingClient.ConnectToMasterServer");
+    return g_orig_Il2cppLbcConnectToMasterServer ? g_orig_Il2cppLbcConnectToMasterServer(self, method) : false;
+}
+
+static bool Hooked_Il2cppLbcConnectToRegionMaster(void* self, void* region, void* method) {
+    ForceIl2cppClientUdp(self, "LoadBalancingClient.ConnectToRegionMaster");
+    return g_orig_Il2cppLbcConnectToRegionMaster ? g_orig_Il2cppLbcConnectToRegionMaster(self, region, method) : false;
+}
+
+static bool Hooked_Il2cppLbcCallConnect0(void* self, void* method) {
+    ForceIl2cppClientUdp(self, "LoadBalancingClient.CallConnect()");
+    return g_orig_Il2cppLbcCallConnect0 ? g_orig_Il2cppLbcCallConnect0(self, method) : false;
+}
+
+static void PatchPhotonClientClass(const char* className,
+                                   fn_IL2CPP_ConnectUsingSettings_t* outConnOrig, void* hookConn,
+                                   fn_IL2CPP_CallConnect_t* outCallOrig, void* hookCall,
+                                   fn_IL2CPP_ConnectNoArg_t* outNsOrig, void* hookNs) {
+    void* klass = FindClassAcrossImages("Photon.Realtime", className);
+    if (!klass) return;
+    if (outConnOrig && hookConn) {
+        if (void* mConn = g_pfn_class_get_method_from_name(klass, "ConnectUsingSettings", 1)) {
+            void* pCode = ResolveRealCodePointer(*(void**)mConn);
+            if (pCode && MH_CreateHook(pCode, hookConn, (void**)outConnOrig) == MH_OK) {
+                MH_EnableHook(pCode);
+                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectUsingSettings at %p", className, pCode);
+            }
+        }
+    }
+    if (outCallOrig && hookCall) {
+        if (void* mCall = g_pfn_class_get_method_from_name(klass, "CallConnect", 1)) {
+            void* pCode = ResolveRealCodePointer(*(void**)mCall);
+            if (pCode && MH_CreateHook(pCode, hookCall, (void**)outCallOrig) == MH_OK) {
+                MH_EnableHook(pCode);
+                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect at %p", className, pCode);
+            }
+        }
+    }
+    if (strcmp(className, "LoadBalancingClient") == 0) {
+        if (void* mCall0 = g_pfn_class_get_method_from_name(klass, "CallConnect", 0)) {
+            void* pCode = ResolveRealCodePointer(*(void**)mCall0);
+            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Il2cppLbcCallConnect0, (void**)&g_orig_Il2cppLbcCallConnect0) == MH_OK) {
+                MH_EnableHook(pCode);
+                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect() at %p", className, pCode);
+            }
+        }
+        if (void* mMs = g_pfn_class_get_method_from_name(klass, "ConnectToMasterServer", 0)) {
+            void* pCode = ResolveRealCodePointer(*(void**)mMs);
+            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Il2cppLbcConnectToMasterServer, (void**)&g_orig_Il2cppLbcConnectToMasterServer) == MH_OK) {
+                MH_EnableHook(pCode);
+                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToMasterServer at %p", className, pCode);
+            }
+        }
+        if (void* mRm = g_pfn_class_get_method_from_name(klass, "ConnectToRegionMaster", 1)) {
+            void* pCode = ResolveRealCodePointer(*(void**)mRm);
+            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Il2cppLbcConnectToRegionMaster, (void**)&g_orig_Il2cppLbcConnectToRegionMaster) == MH_OK) {
+                MH_EnableHook(pCode);
+                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToRegionMaster at %p", className, pCode);
+            }
+        }
+    }
+    if (outNsOrig && hookNs) {
+        if (void* mNs = g_pfn_class_get_method_from_name(klass, "ConnectToNameServer", 0)) {
+            void* pCode = ResolveRealCodePointer(*(void**)mNs);
+            if (pCode && MH_CreateHook(pCode, hookNs, (void**)outNsOrig) == MH_OK) {
+                MH_EnableHook(pCode);
+                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToNameServer at %p", className, pCode);
+            }
+        }
+    }
+}
+
+// UnityEngine.PlayerPrefs per-profile registry isolation hooks.
+typedef int32_t (*fn_PlayerPrefs_GetInt2_t)(void* key, int32_t defaultValue, void* method);
+typedef int32_t (*fn_PlayerPrefs_GetInt1_t)(void* key, void* method);
+typedef float (*fn_PlayerPrefs_GetFloat2_t)(void* key, float defaultValue, void* method);
+typedef float (*fn_PlayerPrefs_GetFloat1_t)(void* key, void* method);
+typedef void* (*fn_PlayerPrefs_GetString2_t)(void* key, void* defaultValue, void* method);
+typedef void* (*fn_PlayerPrefs_GetString1_t)(void* key, void* method);
+typedef uint8_t (*fn_PlayerPrefs_SetInt_t)(void* key, int32_t value, void* method);
+typedef void (*fn_PlayerPrefs_SetIntVoid_t)(void* key, int32_t value, void* method);
+typedef uint8_t (*fn_PlayerPrefs_SetFloat_t)(void* key, float value, void* method);
+typedef void (*fn_PlayerPrefs_SetFloatVoid_t)(void* key, float value, void* method);
+typedef uint8_t (*fn_PlayerPrefs_SetString_t)(void* key, void* value, void* method);
+typedef void (*fn_PlayerPrefs_SetStringVoid_t)(void* key, void* value, void* method);
+typedef uint8_t (*fn_PlayerPrefs_HasKey_t)(void* key, void* method);
+typedef void (*fn_PlayerPrefs_DeleteKey_t)(void* key, void* method);
+typedef void (*fn_PlayerPrefs_NoArgVoid_t)(void* method);
+
+static fn_PlayerPrefs_GetInt2_t g_orig_PP_GetInt2 = nullptr;
+static fn_PlayerPrefs_GetInt1_t g_orig_PP_GetInt1 = nullptr;
+static fn_PlayerPrefs_GetFloat2_t g_orig_PP_GetFloat2 = nullptr;
+static fn_PlayerPrefs_GetFloat1_t g_orig_PP_GetFloat1 = nullptr;
+static fn_PlayerPrefs_GetString2_t g_orig_PP_GetString2 = nullptr;
+static fn_PlayerPrefs_GetString1_t g_orig_PP_GetString1 = nullptr;
+static fn_PlayerPrefs_SetInt_t g_orig_PP_TrySetInt = nullptr;
+static fn_PlayerPrefs_SetIntVoid_t g_orig_PP_SetInt = nullptr;
+static fn_PlayerPrefs_SetFloat_t g_orig_PP_TrySetFloat = nullptr;
+static fn_PlayerPrefs_SetFloatVoid_t g_orig_PP_SetFloat = nullptr;
+static fn_PlayerPrefs_SetString_t g_orig_PP_TrySetString = nullptr;
+static fn_PlayerPrefs_SetStringVoid_t g_orig_PP_SetString = nullptr;
+static fn_PlayerPrefs_HasKey_t g_orig_PP_HasKey = nullptr;
+static fn_PlayerPrefs_DeleteKey_t g_orig_PP_DeleteKey = nullptr;
+static fn_PlayerPrefs_NoArgVoid_t g_orig_PP_DeleteAll = nullptr;
+static fn_PlayerPrefs_NoArgVoid_t g_orig_PP_Save = nullptr;
+
+static int32_t Hooked_PP_GetInt2(void* key, int32_t defaultValue, void* method) {
+    if (!key) return g_orig_PP_GetInt2 ? g_orig_PP_GetInt2(key, defaultValue, method) : defaultValue;
+    return refix::overlay::saves::UnityPrefGetInt(ReFixIL2CPPScene::StringToUtf8(key).c_str(), defaultValue);
+}
+static int32_t Hooked_PP_GetInt1(void* key, void* method) {
+    if (!key) return g_orig_PP_GetInt1 ? g_orig_PP_GetInt1(key, method) : 0;
+    return refix::overlay::saves::UnityPrefGetInt(ReFixIL2CPPScene::StringToUtf8(key).c_str(), 0);
+}
+static float Hooked_PP_GetFloat2(void* key, float defaultValue, void* method) {
+    if (!key) return g_orig_PP_GetFloat2 ? g_orig_PP_GetFloat2(key, defaultValue, method) : defaultValue;
+    return refix::overlay::saves::UnityPrefGetFloat(ReFixIL2CPPScene::StringToUtf8(key).c_str(), defaultValue);
+}
+static float Hooked_PP_GetFloat1(void* key, void* method) {
+    if (!key) return g_orig_PP_GetFloat1 ? g_orig_PP_GetFloat1(key, method) : 0.0f;
+    return refix::overlay::saves::UnityPrefGetFloat(ReFixIL2CPPScene::StringToUtf8(key).c_str(), 0.0f);
+}
+static void* Hooked_PP_GetString2(void* key, void* defaultValue, void* method) {
+    if (!key || !g_pfn_string_new) return g_orig_PP_GetString2 ? g_orig_PP_GetString2(key, defaultValue, method) : defaultValue;
+    std::string def = defaultValue ? ReFixIL2CPPScene::StringToUtf8(defaultValue) : "";
+    std::string val = refix::overlay::saves::UnityPrefGetString(ReFixIL2CPPScene::StringToUtf8(key).c_str(), def.c_str());
+    return g_pfn_string_new(val.c_str());
+}
+static void* Hooked_PP_GetString1(void* key, void* method) {
+    if (!key || !g_pfn_string_new) return g_orig_PP_GetString1 ? g_orig_PP_GetString1(key, method) : nullptr;
+    std::string val = refix::overlay::saves::UnityPrefGetString(ReFixIL2CPPScene::StringToUtf8(key).c_str(), "");
+    return g_pfn_string_new(val.c_str());
+}
+static uint8_t Hooked_PP_TrySetInt(void* key, int32_t value, void* method) {
+    if (!key) return g_orig_PP_TrySetInt ? g_orig_PP_TrySetInt(key, value, method) : 0;
+    return refix::overlay::saves::UnityPrefSetInt(ReFixIL2CPPScene::StringToUtf8(key).c_str(), value) ? 1 : 0;
+}
+static void Hooked_PP_SetInt(void* key, int32_t value, void* method) {
+    if (!key) { if (g_orig_PP_SetInt) g_orig_PP_SetInt(key, value, method); return; }
+    refix::overlay::saves::UnityPrefSetInt(ReFixIL2CPPScene::StringToUtf8(key).c_str(), value);
+}
+static uint8_t Hooked_PP_TrySetFloat(void* key, float value, void* method) {
+    if (!key) return g_orig_PP_TrySetFloat ? g_orig_PP_TrySetFloat(key, value, method) : 0;
+    return refix::overlay::saves::UnityPrefSetFloat(ReFixIL2CPPScene::StringToUtf8(key).c_str(), value) ? 1 : 0;
+}
+static void Hooked_PP_SetFloat(void* key, float value, void* method) {
+    if (!key) { if (g_orig_PP_SetFloat) g_orig_PP_SetFloat(key, value, method); return; }
+    refix::overlay::saves::UnityPrefSetFloat(ReFixIL2CPPScene::StringToUtf8(key).c_str(), value);
+}
+static uint8_t Hooked_PP_TrySetString(void* key, void* value, void* method) {
+    if (!key) return g_orig_PP_TrySetString ? g_orig_PP_TrySetString(key, value, method) : 0;
+    std::string v = value ? ReFixIL2CPPScene::StringToUtf8(value) : "";
+    return refix::overlay::saves::UnityPrefSetString(ReFixIL2CPPScene::StringToUtf8(key).c_str(), v.c_str()) ? 1 : 0;
+}
+static void Hooked_PP_SetString(void* key, void* value, void* method) {
+    if (!key) { if (g_orig_PP_SetString) g_orig_PP_SetString(key, value, method); return; }
+    std::string v = value ? ReFixIL2CPPScene::StringToUtf8(value) : "";
+    refix::overlay::saves::UnityPrefSetString(ReFixIL2CPPScene::StringToUtf8(key).c_str(), v.c_str());
+}
+static uint8_t Hooked_PP_HasKey(void* key, void* method) {
+    if (!key) return g_orig_PP_HasKey ? g_orig_PP_HasKey(key, method) : 0;
+    return refix::overlay::saves::UnityPrefHasKey(ReFixIL2CPPScene::StringToUtf8(key).c_str()) ? 1 : 0;
+}
+static void Hooked_PP_DeleteKey(void* key, void* method) {
+    if (!key) { if (g_orig_PP_DeleteKey) g_orig_PP_DeleteKey(key, method); return; }
+    refix::overlay::saves::UnityPrefDeleteKey(ReFixIL2CPPScene::StringToUtf8(key).c_str());
+}
+static void Hooked_PP_DeleteAll(void* method) {
+    (void)method;
+    refix::overlay::saves::UnityPrefDeleteAll();
+}
+static void Hooked_PP_Save(void* method) {
+    (void)method;
+    refix::overlay::saves::UnityPrefSave();
+}
+
+static void HookUnityPlayerPrefs() {
+    void* klassPP = FindClassAcrossImages("UnityEngine", "PlayerPrefs");
+    if (!klassPP) return;
+    int hooked = 0;
+    auto tryHook = [&](const char* name, int args, void* detour, void** orig) -> bool {
+        void* m = g_pfn_class_get_method_from_name(klassPP, name, args);
+        if (!m) return false;
+        void* pCode = ResolveRealCodePointer(*(void**)m);
+        if (pCode && MH_CreateHook(pCode, detour, orig) == MH_OK) {
+            MH_EnableHook(pCode);
+            ++hooked;
+            return true;
+        }
+        return false;
+    };
+    const bool gi2 = tryHook("GetInt", 2, (void*)Hooked_PP_GetInt2, (void**)&g_orig_PP_GetInt2);
+    const bool gi1 = tryHook("GetInt", 1, (void*)Hooked_PP_GetInt1, (void**)&g_orig_PP_GetInt1);
+    const bool gf2 = tryHook("GetFloat", 2, (void*)Hooked_PP_GetFloat2, (void**)&g_orig_PP_GetFloat2);
+    const bool gf1 = tryHook("GetFloat", 1, (void*)Hooked_PP_GetFloat1, (void**)&g_orig_PP_GetFloat1);
+    const bool gs2 = tryHook("GetString", 2, (void*)Hooked_PP_GetString2, (void**)&g_orig_PP_GetString2);
+    const bool gs1 = tryHook("GetString", 1, (void*)Hooked_PP_GetString1, (void**)&g_orig_PP_GetString1);
+    const bool si = tryHook("TrySetInt", 2, (void*)Hooked_PP_TrySetInt, (void**)&g_orig_PP_TrySetInt) ||
+                    tryHook("SetInt", 2, (void*)Hooked_PP_SetInt, (void**)&g_orig_PP_SetInt);
+    const bool sf = tryHook("TrySetFloat", 2, (void*)Hooked_PP_TrySetFloat, (void**)&g_orig_PP_TrySetFloat) ||
+                    tryHook("SetFloat", 2, (void*)Hooked_PP_SetFloat, (void**)&g_orig_PP_SetFloat);
+    const bool ss = tryHook("TrySetSetString", 2, (void*)Hooked_PP_TrySetString, (void**)&g_orig_PP_TrySetString) ||
+                    tryHook("TrySetString", 2, (void*)Hooked_PP_TrySetString, (void**)&g_orig_PP_TrySetString) ||
+                    tryHook("SetString", 2, (void*)Hooked_PP_SetString, (void**)&g_orig_PP_SetString);
+    const bool hk = tryHook("HasKey", 1, (void*)Hooked_PP_HasKey, (void**)&g_orig_PP_HasKey);
+    tryHook("DeleteKey", 1, (void*)Hooked_PP_DeleteKey, (void**)&g_orig_PP_DeleteKey);
+    tryHook("DeleteAll", 0, (void*)Hooked_PP_DeleteAll, (void**)&g_orig_PP_DeleteAll);
+    tryHook("Save", 0, (void*)Hooked_PP_Save, (void**)&g_orig_PP_Save);
+    if (hooked > 0) {
+        ReFixLog("[IL2CPP-PlayerPrefs] Hooked %d PlayerPrefs methods (gi=%d/%d gf=%d/%d gs=%d/%d set=%d/%d/%d has=%d)",
+                 hooked, gi2, gi1, gf2, gf1, gs2, gs1, si, sf, ss, hk);
+    }
+}
+
 static DWORD WINAPI WatcherThreadProc(LPVOID) {
     ReFixLog("[IL2CPP] Watcher thread started, scanning for GameAssembly.dll and IL2CPP runtime...");
 
@@ -1652,6 +1993,9 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
             }
         }
     }
+
+    // Hook UnityEngine.PlayerPrefs for per-profile HKCU isolation even when steam_api64 loads after UnityMain
+    HookUnityPlayerPrefs();
 
     // Hook GenericLocalStorageSystem for Dumb Ways to Build save isolation
     void* klassGenSave = FindClassAcrossImages("Unity.PlatformToolkit", "GenericLocalStorageSystem");
@@ -2049,6 +2393,18 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
 
     // 10. ServerlessP2P relay stand-in bridging custom-game rooms over Steam Datagram Relay
     ReFixPARelay::Initialize();
+
+    // Generic Photon Realtime / PUN2 WSS->UDP patch for IL2CPP titles when emulator is active
+    if (ReFixPhotonP2P::IsActive()) {
+        PatchPhotonClientClass("LoadBalancingClient",
+                               &g_orig_Il2cppLbcConnectUsingSettings, (void*)Hooked_Il2cppLbcConnectUsingSettings,
+                               &g_orig_Il2cppLbcCallConnect, (void*)Hooked_Il2cppLbcCallConnect,
+                               &g_orig_Il2cppLbcConnectToNameServer, (void*)Hooked_Il2cppLbcConnectToNameServer);
+        PatchPhotonClientClass("RealtimeClient",
+                               &g_orig_Il2cppRtConnectUsingSettings, (void*)Hooked_Il2cppRtConnectUsingSettings,
+                               &g_orig_Il2cppRtCallConnect, (void*)Hooked_Il2cppRtCallConnect,
+                               nullptr, nullptr);
+    }
 
     g_initialized.store(true);
     ReFixLog("[IL2CPP] Initialization and hook installation completed successfully.");

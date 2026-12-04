@@ -18,15 +18,25 @@ namespace ReFixFusionShared;
 static class UnityRuntime {
     const string CoreModule = "UnityEngine.CoreModule";
 
-    public static void Install() {
+    public static void Install(string managedDir = null) {
         AssemblyLoadContext.Default.Resolving += (context, name) => {
-            if (name.Name != CoreModule) return null;
-            string path = Path.Combine(AppContext.BaseDirectory, "unity", CoreModule + ".dll");
-            byte[] image = Rewrite(path);
-            if (Environment.GetEnvironmentVariable("REFIX_DUMP_UNITY") is string dump) File.WriteAllBytes(dump, image);
-            return context.LoadFromStream(new MemoryStream(image));
+            if (name.Name == CoreModule) {
+                string path = (!string.IsNullOrEmpty(managedDir) && File.Exists(Path.Combine(managedDir, CoreModule + ".dll")))
+                    ? Path.Combine(managedDir, CoreModule + ".dll")
+                    : Path.Combine(AppContext.BaseDirectory, "unity", CoreModule + ".dll");
+                byte[] image = Rewrite(path);
+                if (Environment.GetEnvironmentVariable("REFIX_DUMP_UNITY") is string dump) File.WriteAllBytes(dump, image);
+                return context.LoadFromStream(new MemoryStream(image));
+            }
+            if (!string.IsNullOrEmpty(managedDir) && name.Name != null && name.Name.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase)) {
+                string modPath = Path.Combine(managedDir, name.Name + ".dll");
+                if (File.Exists(modPath)) return context.LoadFromAssemblyPath(modPath);
+            }
+            return null;
         };
     }
+
+    public static byte[] RewriteCoreModuleBytes(string path) => Rewrite(path);
 
     static byte[] Rewrite(string path) {
         using var resolver = new DefaultAssemblyResolver();
@@ -101,7 +111,12 @@ public static unsafe class UnityNative {
         new ReadOnlySpan<byte>(ptr1, checked((int)size)).SequenceCompareTo(new ReadOnlySpan<byte>(ptr2, checked((int)size)));
     public static void* Malloc(long size, int alignment, int allocator) =>
         NativeMemory.AlignedAlloc((nuint)size, (nuint)Math.Max(alignment, sizeof(void*)));
+    public static void* Malloc(long size, int alignment, int allocator, nint label) =>
+        NativeMemory.AlignedAlloc((nuint)size, (nuint)Math.Max(alignment, sizeof(void*)));
+    public static void* MallocTracked(long size, int alignment, int allocator, int callstacksToSkip, nint label) =>
+        NativeMemory.AlignedAlloc((nuint)size, (nuint)Math.Max(alignment, sizeof(void*)));
     public static void Free(void* memory, int allocator) => NativeMemory.AlignedFree(memory);
+    public static void FreeTracked(void* memory, int allocator) => NativeMemory.AlignedFree(memory);
     public static int SizeOf(Type type) =>
         (int)typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf)).MakeGenericMethod(type).Invoke(null, null);
     public static int GetFieldOffset(FieldInfo field) => (int)Marshal.OffsetOf(field.DeclaringType, field.Name);

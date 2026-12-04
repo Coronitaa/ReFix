@@ -58,6 +58,7 @@ Raw ByteArray(const std::string& bytes);  // byte[]
 Raw Null();
 Raw IntArray(const std::vector<int32_t>& v);
 Raw StrArray(const std::vector<std::string>& v);
+Raw BoolArray(const std::vector<bool>& v);
 
 // --- Interpreting raws -------------------------------------------------------------------------------------
 bool AsInt(const Raw& raw, int64_t& out);         // any integer/byte/short encoding
@@ -65,6 +66,7 @@ bool AsString(const Raw& raw, std::string& out);
 bool AsBytes(const Raw& raw, std::string& out);       // byte[]
 bool AsBool(const Raw& raw, bool& out);
 bool AsIntArray(const Raw& raw, std::vector<int32_t>& out); // CompressedIntArray / Array of ints / ObjectArray
+bool AsStringArray(const Raw& raw, std::vector<std::string>& out);
 bool IsNull(const Raw& raw);
 
 // Ordered property table (Photon Hashtable). Keys and values are raws; equal keys have equal encodings.

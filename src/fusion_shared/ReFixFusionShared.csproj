@@ -9,7 +9,10 @@
     <PlatformTarget>x64</PlatformTarget>
     <RollForward>Major</RollForward>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <FusionLibDir Condition="'$(FusionLibDir)' == ''">$(MSBuildThisFileDirectory)lib\fusion-2.0.12\</FusionLibDir>
+    <FusionLibDir Condition="'$(FusionLibDir)' == '' and Exists('$(MSBuildThisFileDirectory)lib\fusion-2.0.12\Fusion.Runtime.dll')">$(MSBuildThisFileDirectory)lib\fusion-2.0.12\</FusionLibDir>
+    <FusionLibDir Condition="'$(FusionLibDir)' == ''">$(MSBuildThisFileDirectory)..\..\bin\online\ReFix\FusionShared\</FusionLibDir>
+    <UnityCoreModulePath Condition="Exists('$(FusionLibDir)UnityEngine.CoreModule.dll')">$(FusionLibDir)UnityEngine.CoreModule.dll</UnityCoreModulePath>
+    <UnityCoreModulePath Condition="'$(UnityCoreModulePath)' == ''">$(FusionLibDir)unity\UnityEngine.CoreModule.dll</UnityCoreModulePath>
     <NoWarn>$(NoWarn);CS0618;CS8500</NoWarn>
   </PropertyGroup>
   <ItemGroup>
@@ -26,8 +29,8 @@
     <Reference Include="$(FusionLibDir)Photon3Unity3D.dll" />
     <Reference Include="$(FusionLibDir)NanoSockets.dll" />
     <Reference Include="$(FusionLibDir)UnityEngine.dll" />
-    <Reference Include="$(FusionLibDir)UnityEngine.CoreModule.dll" Private="false" />
-    <None Include="$(FusionLibDir)UnityEngine.CoreModule.dll" Link="unity/UnityEngine.CoreModule.dll" CopyToOutputDirectory="PreserveNewest" />
+    <Reference Include="$(UnityCoreModulePath)" Private="false" />
+    <None Include="$(UnityCoreModulePath)" Link="unity/UnityEngine.CoreModule.dll" CopyToOutputDirectory="PreserveNewest" />
     <Reference Include="$(FusionLibDir)UnityEngine.PhysicsModule.dll" />
     <Reference Include="$(FusionLibDir)UnityEngine.Physics2DModule.dll" />
     <Reference Include="$(FusionLibDir)UnityEngine.AnimationModule.dll" />

@@ -100,6 +100,20 @@ std::string FindReFixIni() {
         const std::string cand = dir + up + "ReFix.ini";
         if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
     }
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&FindReFixIni, &hm) && hm) {
+        char dllBuf[MAX_PATH] = {};
+        if (GetModuleFileNameA(hm, dllBuf, MAX_PATH) > 0) {
+            std::string dllDir = dllBuf;
+            size_t dpos = dllDir.find_last_of("\\/");
+            if (dpos != std::string::npos) {
+                const std::string cand = dllDir.substr(0, dpos + 1) + "ReFix.ini";
+                if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+            }
+        }
+    }
+    if (GetFileAttributesA(".\\ReFix.ini") != INVALID_FILE_ATTRIBUTES) return ".\\ReFix.ini";
     return dir + "ReFix.ini";
 }
 
@@ -127,11 +141,14 @@ const Values& Get() {
         if (g_values.windowWidth <= 0) g_values.windowWidth = 1920;
         g_values.windowHeight = ReadInt(ini, kSection, L"WindowHeight", 1080);
         if (g_values.windowHeight <= 0) g_values.windowHeight = 1080;
+        if (g_values.displayMode != DisplayMode::Windowed && g_values.windowWidth <= 800 && g_values.windowHeight <= 600) {
+            g_values.windowWidth = 1920;
+            g_values.windowHeight = 1080;
+        }
         const int customDisp = ReadBool(ini, kSection, L"DisplayCustomized");
-        g_displayCustomized = (customDisp >= 0)
-            ? (customDisp == 1)
-            : (g_values.displayMode != DisplayMode::FullscreenWindowed ||
-               g_values.windowWidth != 1920 || g_values.windowHeight != 1080);
+        g_displayCustomized = (g_values.displayMode != DisplayMode::FullscreenWindowed)
+            ? (customDisp != 0)
+            : false;
 
         const std::wstring gameSec = DisplaySectionForGame();
         if (gameSec != kSection && ReadBool(ini, gameSec.c_str(), L"PerGame") == 1) {
@@ -142,6 +159,10 @@ const Values& Get() {
             if (gw > 0) g_values.windowWidth = gw;
             const int gh = ReadInt(ini, gameSec.c_str(), L"WindowHeight", g_values.windowHeight);
             if (gh > 0) g_values.windowHeight = gh;
+            if (g_values.displayMode != DisplayMode::Windowed && g_values.windowWidth <= 800 && g_values.windowHeight <= 600) {
+                g_values.windowWidth = 1920;
+                g_values.windowHeight = 1080;
+            }
             const int gCustom = ReadBool(ini, gameSec.c_str(), L"DisplayCustomized");
             g_displayCustomized = (gCustom >= 0) ? (gCustom == 1) : true;
         }
@@ -178,9 +199,17 @@ void Set(const Values& v) {
         WritePrivateProfileStringW(gameSec.c_str(), L"PerGame", v.perGameDisplay ? L"1" : L"0", ini.c_str());
     }
     const std::wstring dispSec = (v.perGameDisplay && gameSec != kSection) ? gameSec : kSection;
+    int saveW = v.windowWidth;
+    int saveH = v.windowHeight;
+    if (v.displayMode != DisplayMode::Windowed && saveW <= 800 && saveH <= 600) {
+        saveW = 1920;
+        saveH = 1080;
+        g_values.windowWidth = saveW;
+        g_values.windowHeight = saveH;
+    }
     WritePrivateProfileStringW(dispSec.c_str(), L"DisplayMode", std::to_wstring((int)v.displayMode).c_str(), ini.c_str());
-    WritePrivateProfileStringW(dispSec.c_str(), L"WindowWidth", std::to_wstring(v.windowWidth).c_str(), ini.c_str());
-    WritePrivateProfileStringW(dispSec.c_str(), L"WindowHeight", std::to_wstring(v.windowHeight).c_str(), ini.c_str());
+    WritePrivateProfileStringW(dispSec.c_str(), L"WindowWidth", std::to_wstring(saveW).c_str(), ini.c_str());
+    WritePrivateProfileStringW(dispSec.c_str(), L"WindowHeight", std::to_wstring(saveH).c_str(), ini.c_str());
     sound::SetEnabled(v.uiSounds);
     ApplyEntitlements();
     sound::SetVolume(v.soundVolume);
@@ -188,6 +217,16 @@ void Set(const Values& v) {
 
 void ApplyEntitlements() {   // the saved pack is kept; without BLU a members-only one is not played
     sound::SetPack(blu::GatePack(Get().soundPack, blu::Active()));
+}
+
+bool ShouldAutoApplyDisplay(HWND gameHwnd) {
+    if (!gameHwnd || !IsWindow(gameHwnd) || IsHungAppWindow(gameHwnd)) return false;
+    // DirectDraw / legacy fixed-resolution titles switch display modes exclusively or blit fixed-size surfaces;
+    // stretching or restyling them into borderless fullscreen causes mode-fight flicker or corner rendering.
+    if (GetModuleHandleW(L"ddraw.dll") != nullptr) return false;
+    const LONG_PTR style = GetWindowLongPtrW(gameHwnd, GWL_STYLE);
+    if ((style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) == 0) return false;
+    return true;
 }
 
 bool ApplyDisplayToWindow(HWND gameHwnd, const Values& v) {

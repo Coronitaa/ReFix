@@ -204,6 +204,7 @@ void App::Begin(uint32_t appId, std::optional<Profile> active, bool allowWelcome
     // Ensure a previous muted exit/restart never leaves the Windows Audio session muted.
     sound::SetProcessAudioMute(false);
     lastPlaytimeTick_ = GetTickCount64();
+    startedAt_ = lastPlaytimeTick_;
 #if REFIX_STEAM_LINK
     steamlink::SetAccountChangedCallback([](uint64_t newSteamId) {
         App::Get().HandleSteamAccountChanged(newSteamId);
@@ -597,8 +598,12 @@ void App::Frame(const host::GameWindow& game, ImVec2 viewport) {
     if (now - lastNvidiaCheck_ >= kNvidiaCheckMs) {
         lastNvidiaCheck_ = now;
         SetNvidiaOverlayHidden(settings::Get().blockReflex && game.foreground);
-        // Windows remembers a mute: a game closed while muted starts muted, and its session may not exist yet in Begin().
-        if (!audioRestored_ && !overlayOpen_) audioRestored_ = sound::SetProcessAudioMute(false);
+        // Windows remembers a mute: a game closed while muted starts muted, and audio engines like FMOD/Vivox
+        // can register additional sessions seconds after startup. Keep unmuting while closed for the first 25s.
+        if (!overlayOpen_ && (!audioRestored_ || (startedAt_ && now - startedAt_ < 25000 && now - lastAudioRestore_ >= 1000))) {
+            lastAudioRestore_ = now;
+            if (sound::SetProcessAudioMute(false)) audioRestored_ = true;
+        }
     }
     if (started_) {
         Refresh(game);
@@ -655,15 +660,23 @@ void App::Frame(const host::GameWindow& game, ImVec2 viewport) {
             }
         }
 #endif
+        if (appliedDisplayHwnd_ && game.hwnd == appliedDisplayHwnd_ && !appliedDisplayDone_ &&
+            now - appliedDisplayStartMs_ >= 5000) {
+            // Expire the startup enforce window even if ApplyDisplayToWindow stripped WS_THICKFRAME (borderless),
+            // so changing display mode in-game later is never overwritten.
+            appliedDisplayDone_ = true;
+        }
         if (dialog_ == DialogKind::None && game.hwnd && !game.minimized &&
-            !displayConfirm_.active && settings::HasSavedDisplay()) {
+            !displayConfirm_.active && settings::HasSavedDisplay() &&
+            settings::ShouldAutoApplyDisplay(game.hwnd)) {
             const settings::Values& disp = settings::Get();
             if (game.hwnd != appliedDisplayHwnd_) {
-                if (settings::ApplyDisplayToWindow(game.hwnd, disp)) {
-                    appliedDisplayHwnd_ = game.hwnd;
-                    appliedDisplayStartMs_ = now;
-                    appliedDisplayLastCheckMs_ = now;
-                    appliedDisplayDone_ = false;
+                appliedDisplayHwnd_ = game.hwnd;
+                appliedDisplayStartMs_ = now;
+                appliedDisplayLastCheckMs_ = now;
+                appliedDisplayDone_ = false;
+                if (!settings::WindowMatchesDisplay(game.hwnd, disp) &&
+                    settings::ApplyDisplayToWindow(game.hwnd, disp)) {
                     ReFixLog("[Overlay] Applied saved display mode=%d (%dx%d) to HWND %p",
                              (int)disp.displayMode, disp.windowWidth, disp.windowHeight, (void*)game.hwnd);
                 }
@@ -673,9 +686,6 @@ void App::Frame(const host::GameWindow& game, ImVec2 viewport) {
                     settings::ApplyDisplayToWindow(game.hwnd, disp);
                     ReFixLog("[Overlay] Re-applied saved display mode=%d (%dx%d) after init to HWND %p",
                              (int)disp.displayMode, disp.windowWidth, disp.windowHeight, (void*)game.hwnd);
-                }
-                if (now - appliedDisplayStartMs_ >= 5000) {
-                    appliedDisplayDone_ = true;
                 }
             }
         }
@@ -1005,11 +1015,14 @@ void App::ApplyDisplaySettingsWithConfirm(const settings::Values& newVals) {
 void App::ConfirmDisplaySettings() {
     if (!displayConfirm_.active) return;
     settings::Set(displayConfirm_.pending);
-    settings::MarkDisplayCustomized(true);
+    const bool keepCustom = displayConfirm_.pending.perGameDisplay ||
+                            displayConfirm_.pending.displayMode != settings::DisplayMode::FullscreenWindowed;
+    settings::MarkDisplayCustomized(keepCustom);
     appliedDisplayHwnd_ = host::CurrentGame().hwnd;
     appliedDisplayDone_ = true;
     displayConfirm_.active = false;
-    ReFixLog("[Overlay] Display settings confirmed by user (perGame=%d)", displayConfirm_.pending.perGameDisplay ? 1 : 0);
+    ReFixLog("[Overlay] Display settings confirmed by user (perGame=%d, custom=%d)",
+             displayConfirm_.pending.perGameDisplay ? 1 : 0, keepCustom ? 1 : 0);
 }
 
 void App::RevertDisplaySettings() {

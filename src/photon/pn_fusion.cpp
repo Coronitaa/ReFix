@@ -9,6 +9,7 @@ constexpr uint8_t kVersionWithNatType = 4;              // V1_2_0
 constexpr uint8_t kVersionWithUniqueId = 6;             // V1_2_3
 constexpr uint8_t kVersionWithPlayerRef = 7;            // V1_3_0
 constexpr uint8_t kVersionWithEncryption = 9;           // V1_5_0
+constexpr uint8_t kVersionWithPlayerCounterRef = 12;    // V1_7_0
 constexpr size_t kBufferAlignment = 4;
 
 // Fusion.Protocol.BitStream: bits are filled from the least significant bit of each byte.
@@ -123,6 +124,9 @@ bool ParseJoin(const std::string& buffer, Header& header, Join& join) {
         r.Optional(join.encryptionKey);
         r.Optional(join.encryptionKeySecret);
     }
+    if (v >= kVersionWithPlayerCounterRef) {
+        join.playerCounterRef = r.I32();
+    }
     return r.ok;
 }
 
@@ -140,6 +144,9 @@ std::string BuildJoin(const Header& header, const Join& join) {
     if (v >= kVersionWithEncryption) {
         w.Optional(join.encryptionKey);
         w.Optional(join.encryptionKeySecret);
+    }
+    if (v >= kVersionWithPlayerCounterRef) {
+        w.I32(join.playerCounterRef);
     }
     WriteFooter(w, header);
     return w.Finish();

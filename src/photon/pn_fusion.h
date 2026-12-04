@@ -52,6 +52,7 @@ struct Join {
     int32_t playerRef = 0;              // from protocol V1_3_0 (7)
     OptionalBytes encryptionKey;        // from protocol V1_5_0 (9)
     OptionalBytes encryptionKeySecret;  // from protocol V1_5_0 (9)
+    int32_t playerCounterRef = 0;       // from protocol V1_7_0 (12)
 };
 
 // Sent by the plugin after Join: the client then initializes its NetworkRunner and, as a client, connects to

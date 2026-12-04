@@ -257,9 +257,11 @@ bool SetProcessAudioMute(bool mute) {
     IMMDeviceEnumerator* enumerator = nullptr;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&enumerator);
     if (SUCCEEDED(hr) && enumerator) {
-        IMMDevice* device = nullptr;
-        hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
-        if (SUCCEEDED(hr) && device) {
+        const DWORD myPid = GetCurrentProcessId();
+        for (ERole role : { eMultimedia, eConsole }) {
+            IMMDevice* device = nullptr;
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, role, &device);
+            if (FAILED(hr) || !device) continue;
             IAudioSessionManager2* sessionManager = nullptr;
             hr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&sessionManager);
             if (SUCCEEDED(hr) && sessionManager) {
@@ -268,7 +270,6 @@ bool SetProcessAudioMute(bool mute) {
                 if (SUCCEEDED(hr) && sessionList) {
                     int count = 0;
                     sessionList->GetCount(&count);
-                    DWORD myPid = GetCurrentProcessId();
                     for (int i = 0; i < count; ++i) {
                         IAudioSessionControl* session = nullptr;
                         if (SUCCEEDED(sessionList->GetSession(i, &session)) && session) {

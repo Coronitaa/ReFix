@@ -378,12 +378,23 @@ namespace UnrealSteamEmu {
         size_t lastSlash = exeDir.find_last_of("\\/");
         if (lastSlash != std::string::npos) exeDir = exeDir.substr(0, lastSlash + 1);
 
+        char dllPathBuf[MAX_PATH] = {0};
+        HMODULE hThisMod = NULL;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&UnrealSteamEmu::Initialize, &hThisMod);
+        GetModuleFileNameA(hThisMod, dllPathBuf, MAX_PATH);
+        std::string dllDir(dllPathBuf);
+        size_t dSlash = dllDir.find_last_of("\\/");
+        dllDir = (dSlash != std::string::npos) ? dllDir.substr(0, dSlash + 1) : exeDir;
+
         std::vector<std::string> iniCandidates = {
             exeDir + "ReFix.ini",
+            dllDir + "ReFix.ini",
             exeDir + "..\\ReFix.ini",
             exeDir + "..\\..\\ReFix.ini",
             exeDir + "..\\..\\..\\ReFix.ini",
-            exeDir + "..\\..\\..\\..\\ReFix.ini"
+            exeDir + "..\\..\\..\\..\\ReFix.ini",
+            ".\\ReFix.ini"
         };
         std::string iniPath = exeDir + "ReFix.ini";
         for (const auto& cand : iniCandidates) {
@@ -453,15 +464,6 @@ namespace UnrealSteamEmu {
                 g_appID = (uint32_t)atoi(bufApp);
                 appIdSource = "ini:[Unreal.Steam] AppId";
             } else {
-                char dllPathBuf[MAX_PATH] = {0};
-                HMODULE hThisMod = NULL;
-                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                   (LPCSTR)&UnrealSteamEmu::Initialize, &hThisMod);
-                GetModuleFileNameA(hThisMod, dllPathBuf, MAX_PATH);
-                std::string dllDir(dllPathBuf);
-                size_t dSlash = dllDir.find_last_of("\\/");
-                if (dSlash != std::string::npos) dllDir = dllDir.substr(0, dSlash + 1);
-
                 std::vector<std::string> appidTxtPaths = {
                     exeDir + "steam_appid.txt",
                     dllDir + "steam_appid.txt",
@@ -7998,10 +8000,61 @@ namespace UnrealSteamEmu {
         }
         virtual int64 GetFileTimestamp(const char *pchFile) override { return ::time(NULL); }
         virtual ERemoteStoragePlatform GetSyncPlatforms(const char *pchFile) override { return k_ERemoteStoragePlatformAll; }
-        virtual int32 GetFileCount() override { return 0; }
+        struct CloudFileEntry {
+            std::string name;
+            int32 size = 0;
+        };
+        std::vector<CloudFileEntry> m_cloudFiles;
+
+        static std::string Narrow(const std::wstring& text, UINT codePage) {
+            if (text.empty()) return std::string();
+            int n = WideCharToMultiByte(codePage, 0, text.data(), (int)text.size(), NULL, 0, NULL, NULL);
+            std::string out((size_t)(n > 0 ? n : 0), '\0');
+            if (n > 0) WideCharToMultiByte(codePage, 0, text.data(), (int)text.size(), &out[0], n, NULL, NULL);
+            return out;
+        }
+        static void ScanCloudDir(const std::wstring& base, const std::wstring& prefix, UINT codePage, std::vector<CloudFileEntry>& out) {
+            WIN32_FIND_DATAW fd = {};
+            HANDLE hFind = FindFirstFileW((base + L"\\*").c_str(), &fd);
+            if (hFind == INVALID_HANDLE_VALUE) return;
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                const std::wstring rel = prefix.empty() ? std::wstring(fd.cFileName) : (prefix + L"/" + fd.cFileName);
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    ScanCloudDir(base + L"\\" + fd.cFileName, rel, codePage, out);
+                } else {
+                    CloudFileEntry e;
+                    e.name = Narrow(rel, codePage);
+                    e.size = (int32)fd.nFileSizeLow;
+                    out.push_back(std::move(e));
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+        void RefreshCloudIndex() {
+            m_cloudFiles.clear();
+            const std::wstring cloudRoot = ReFixOverlay::CloudFolder(g_appID);
+            const bool hasOverlayCloud = !cloudRoot.empty();
+            const std::wstring base = hasOverlayCloud ? cloudRoot : L"saves";
+            ScanCloudDir(base, L"", hasOverlayCloud ? CP_UTF8 : CP_ACP, m_cloudFiles);
+            std::sort(m_cloudFiles.begin(), m_cloudFiles.end(), [](const CloudFileEntry& a, const CloudFileEntry& b) {
+                return a.name < b.name;
+            });
+        }
+        virtual int32 GetFileCount() override {
+            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+            RefreshCloudIndex();
+            return (int32)m_cloudFiles.size();
+        }
         virtual const char *GetFileNameAndSize(int iFile, int32 *pnFileSizeInBytes) override {
-            if (pnFileSizeInBytes) *pnFileSizeInBytes = 0;
-            return "";
+            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+            if (m_cloudFiles.empty()) RefreshCloudIndex();
+            if (iFile < 0 || (size_t)iFile >= m_cloudFiles.size()) {
+                if (pnFileSizeInBytes) *pnFileSizeInBytes = 0;
+                return "";
+            }
+            if (pnFileSizeInBytes) *pnFileSizeInBytes = m_cloudFiles[(size_t)iFile].size;
+            return m_cloudFiles[(size_t)iFile].name.c_str();
         }
         virtual bool GetQuota(uint64 *pnTotalBytes, uint64 *puAvailableBytes) override {
             if (pnTotalBytes) *pnTotalBytes = 107374182400ULL; // 100 GB

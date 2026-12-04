@@ -22,7 +22,7 @@ constexpr size_t kInitAppIdOffset = 9, kInitAppIdSize = 32;
 constexpr uint8_t OP_AUTHENTICATE = 230, OP_AUTHENTICATE_ONCE = 231, OP_JOIN_LOBBY = 229, OP_LEAVE_LOBBY = 228,
                   OP_CREATE_GAME = 227, OP_JOIN_GAME = 226, OP_JOIN_RANDOM = 225, OP_LEAVE = 254,
                   OP_RAISE_EVENT = 253, OP_SET_PROPERTIES = 252, OP_GET_PROPERTIES = 251,
-                  OP_CHANGE_GROUPS = 248, OP_GET_REGIONS = 220, OP_GET_GAME_LIST = 217;
+                  OP_CHANGE_GROUPS = 248, OP_FIND_FRIENDS = 222, OP_GET_REGIONS = 220, OP_GET_GAME_LIST = 217;
 constexpr uint8_t OPI_INIT_ENCRYPTION = 0, OPI_PING = 1;
 constexpr uint8_t P_ROOM_NAME = 255, P_ACTOR_NR = 254, P_TARGET_ACTOR = 253, P_ACTOR_LIST = 252, P_PROPERTIES = 251,
                   P_BROADCAST = 250, P_PLAYER_PROPS = 249, P_GAME_PROPS = 248, P_CACHE = 247, P_RECEIVERS = 246,
@@ -114,9 +114,11 @@ Table Emulator::LocalPublicRooms() const {
         if (const Raw* v = room->props.Find(Byte(254))) AsBool(*v, visible);
         if (!visible) continue;
         Table props = room->props;
-        props.Set(Byte(GP_MAX_PLAYERS), Int(room->maxPlayers));
+        // Photon.Realtime.RoomInfo.InternalCacheProperties unboxes key 255 (MaxPlayers) and key 252 (PlayerCount) as Byte.
+        props.Set(Byte(GP_MAX_PLAYERS), Byte((uint8_t)std::clamp<int32_t>(room->maxPlayers, 0, 255)));
+        if (room->maxPlayers > 255) props.Set(Byte(GP_MAX_PLAYERS_INT), Int(room->maxPlayers));
         props.Set(Byte(GP_IS_OPEN), Bool(open));
-        props.Set(Byte(252), Int((int32_t)room->actors.size()));
+        props.Set(Byte(252), Byte((uint8_t)std::clamp<int32_t>((int32_t)room->actors.size(), 0, 255)));
         gameList.Set(Str(room->name), props.Encode());
     }
     return gameList;
@@ -263,6 +265,33 @@ void Emulator::HandleMaster(Peer& peer, uint8_t op, const Params& params) {
                 }
             }
             Respond(peer, op, 0, { { P_GAME_LIST, gameList.Encode() } });
+            return;
+        }
+        case OP_FIND_FRIENDS: {
+            std::vector<std::string> friends;
+            auto itList = params.find(1);
+            if (itList != params.end()) AsStringArray(itList->second, friends);
+            std::map<std::string, std::string> status;
+            if (m_env.friendRooms) status = m_env.friendRooms();
+            for (const auto& [pk, p] : m_peers) {
+                if (p.role == Role::Game && p.room && !p.userId.empty()) status[p.userId] = p.room->name;
+                else if (!p.userId.empty() && status.find(p.userId) == status.end()) status[p.userId] = "";
+            }
+            std::vector<bool> online;
+            std::vector<std::string> rooms;
+            online.reserve(friends.size());
+            rooms.reserve(friends.size());
+            for (const std::string& f : friends) {
+                auto sit = status.find(f);
+                if (sit != status.end()) {
+                    online.push_back(true);
+                    rooms.push_back(sit->second);
+                } else {
+                    online.push_back(false);
+                    rooms.push_back("");
+                }
+            }
+            Respond(peer, op, 0, { { 1, BoolArray(online) }, { 2, StrArray(rooms) } });
             return;
         }
         case OP_CREATE_GAME: {
@@ -1053,6 +1082,11 @@ void Emulator::SetProperties(Peer& peer, const Params& params) {
     bool toAll = (room.flags & RF_BROADCAST_PROPS_TO_ALL) != 0;
     for (const auto& [nr, a] : room.actors) {
         if (toAll || nr != peer.actor) SendEvent(room, nr, EV_PROPERTIES_CHANGED, ev, true, 0);
+    }
+    if (!target && m_env.roomHosted) {
+        bool vis = true;
+        if (const Raw* v = room.props.Find(Byte(254))) AsBool(*v, vis);
+        m_env.roomHosted(room.name, vis);
     }
 }
 

@@ -25,6 +25,6 @@ public:
 
 // Starts the companion process (path: exePath) and returns its link, or nullptr when it cannot be started.
 std::unique_ptr<Link> StartProcess(const std::string& exePath, const std::string& logPath,
-                                   void (*log)(const char* fmt, ...));
+                                   void (*log)(const char* fmt, ...), const std::string& managedDir = "");
 
 } // namespace PnShared

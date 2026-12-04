@@ -121,7 +121,23 @@ std::string GameDir() {
     return pos != std::string::npos ? p.substr(0, pos + 1) : ".\\";
 }
 
-std::string IniPath() { return GameDir() + "ReFix.ini"; }
+std::string IniPath() {
+    std::string p = GameDir() + "ReFix.ini";
+    if (GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&IniPath, &hm) && hm) {
+        char buf[MAX_PATH] = {};
+        if (GetModuleFileNameA(hm, buf, MAX_PATH) > 0) {
+            std::string dp(buf);
+            size_t pos = dp.find_last_of("\\/");
+            std::string cand = (pos != std::string::npos ? dp.substr(0, pos + 1) : ".\\") + "ReFix.ini";
+            if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        }
+    }
+    if (GetFileAttributesA(".\\ReFix.ini") != INVALID_FILE_ATTRIBUTES) return ".\\ReFix.ini";
+    return p;
+}
 
 void Log(const char* fmt, ...) {
     char buf[1024];
@@ -866,10 +882,10 @@ DWORD WINAPI Thread(LPVOID) {
                 g_resolvedRooms[entry.value + "_voice"] = entry.steamID;
                 if (g_remotePublicLobbies.find(entry.value) == g_remotePublicLobbies.end()) {
                     PnProto18::Table props;
-                    props.Set(PnProto18::Byte(255), PnProto18::Int(8));
+                    props.Set(PnProto18::Byte(255), PnProto18::Byte(8));
                     props.Set(PnProto18::Byte(253), PnProto18::Bool(true));
                     props.Set(PnProto18::Byte(254), PnProto18::Bool(true));
-                    props.Set(PnProto18::Byte(252), PnProto18::Int(1));
+                    props.Set(PnProto18::Byte(252), PnProto18::Byte(1));
                     g_remotePublicLobbies[entry.value] = props;
                 }
                 g_remoteLobbySeen[entry.value] = GetTickCount();
@@ -877,9 +893,30 @@ DWORD WINAPI Thread(LPVOID) {
         }
         return g_remotePublicLobbies;
     };
+    env.friendRooms = []() {
+        std::map<std::string, std::string> out;
+        for (uint64_t peer : KnownPeers()) out[std::to_string(peer)] = "";
+        for (const char* key : { kPresenceKey, "connect" }) {
+            for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(key)) {
+                if (!entry.value.empty()) out[std::to_string(entry.steamID)] = entry.value;
+            }
+        }
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        for (const auto& [room, host] : g_resolvedRooms) {
+            if (host && host != g_self) out[std::to_string(host)] = room;
+        }
+        return out;
+    };
     env.startFusionShared = [] {
+        char exe[MAX_PATH] = { 0 };
+        GetModuleFileNameA(NULL, exe, MAX_PATH);
+        std::string stem(exe);
+        size_t dot = stem.find_last_of('.');
+        if (dot != std::string::npos) stem.resize(dot);
+        std::string managed = stem + "_Data\\Managed";
+        if (GetFileAttributesA((managed + "\\Fusion.Runtime.dll").c_str()) == INVALID_FILE_ATTRIBUTES) managed.clear();
         return PnShared::StartProcess(GameDir() + "ReFix\\FusionShared\\ReFixFusionShared.exe",
-                                      GameDir() + "ReFixFusionShared.log", Log);
+                                      GameDir() + "ReFixFusionShared.log", Log, managed);
     };
     env.log = Log;
     g_emulator = std::make_unique<PnServer::Emulator>(env);
@@ -933,6 +970,8 @@ bool OpenAllListeners() {
     return false;
 }
 
+bool g_localEmulatorActive = false;
+
 #if REFIX_LAN_EDITION
 bool FileExists(const std::string& path) {
     DWORD attr = GetFileAttributesA(path.c_str());
@@ -967,7 +1006,7 @@ bool DetectPhotonStack() {
     size_t dot = stem.find_last_of('.');
     if (dot != std::string::npos) stem.resize(dot);
     const std::string data = stem + "_Data\\";
-    for (const char* dll : { "Photon3Unity3D.dll", "PhotonRealtime.dll", "Fusion.Runtime.dll", "PhotonUnityNetworking.dll", "PhotonDeterministic.dll" })
+    for (const char* dll : { "Photon3Unity3D.dll", "PhotonRealtime.dll", "Photon.Realtime.dll", "PhotonClient.dll", "Fusion.Runtime.dll", "PhotonUnityNetworking.dll", "PhotonDeterministic.dll" })
         if (FileExists(data + "Managed\\" + dll)) return true;
     return FileContains(data + "il2cpp_data\\Metadata\\global-metadata.dat",
                         { "ExitGames.Client.Photon", "Photon.Realtime", "Fusion.NetworkRunner", "Photon.Deterministic" });
@@ -1013,12 +1052,14 @@ void Initialize() {
     }
     const std::string listenAddress = AddressString(g_listenIp, 0);
     PnDns::Install(Split(suffixes, ';'), listenAddress.substr(0, listenAddress.find(':')));
+    g_localEmulatorActive = true;
     if (g_instance) Log("[Photon] Another instance holds 127.0.0.1: this one listens on %s", g_masterAddress.c_str());
     g_thread = CreateThread(nullptr, 0, Thread, nullptr, 0, nullptr);
 }
 
 void Shutdown() {
     if (!g_started.exchange(false)) return;
+    g_localEmulatorActive = false;
     g_stopRequested.store(true, std::memory_order_relaxed);
     if (g_socketEvent != WSA_INVALID_EVENT) WSASetEvent(g_socketEvent);
     bool joined = true;
@@ -1061,6 +1102,10 @@ void RegisterRoomHost(const std::string& roomName, uint64_t hostSteamID) {
 
 bool InRoom() {
     return g_started.load(std::memory_order_relaxed) && g_inRoom.load(std::memory_order_relaxed);
+}
+
+bool IsActive() {
+    return g_localEmulatorActive;
 }
 
 } // namespace ReFixPhotonP2P

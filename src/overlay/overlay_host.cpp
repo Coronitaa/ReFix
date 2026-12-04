@@ -422,9 +422,9 @@ void ScanGameWindow() {
     EnumWindows(FindGameWindow, reinterpret_cast<LPARAM>(&best));
     GameWindow gw;
     gw.hwnd = best.first;
-    if (!gw.hwnd && g_lastGameHwnd && IsWindow(g_lastGameHwnd) && IsIconic(g_lastGameHwnd)) {
+    if (!gw.hwnd && g_lastGameHwnd && IsWindow(g_lastGameHwnd)) {
         gw.hwnd = g_lastGameHwnd;
-        gw.minimized = true;
+        gw.minimized = IsIconic(g_lastGameHwnd) != FALSE;
         gw.client = g_lastGameClient;
         AcquireSRWLockShared(&g_gameLock);
         gw.title = g_game.title;
@@ -435,15 +435,20 @@ void ScanGameWindow() {
         POINT tl{ rc.left, rc.top }, br{ rc.right, rc.bottom };
         ClientToScreen(gw.hwnd, &tl);
         ClientToScreen(gw.hwnd, &br);
-        gw.client = { tl.x, tl.y, br.x, br.y };
+        if (br.x - tl.x >= 320 && br.y - tl.y >= 240) {
+            gw.client = { tl.x, tl.y, br.x, br.y };
+            g_lastGameClient = gw.client;
+        } else {
+            gw.client = g_lastGameClient;
+        }
         wchar_t title[256] = {};
         // Never GetWindowText: it sends WM_GETTEXT to the game thread, which may be blocked on our dialog.
         InternalGetWindowText(gw.hwnd, title, 256);
         gw.title = title;
         g_lastGameHwnd = gw.hwnd;
-        g_lastGameClient = gw.client;
     } else {
         gw.hwnd = nullptr;
+        g_lastGameHwnd = nullptr;
     }
     HWND fg = GetForegroundWindow();
     gw.foreground = fg && IsOurProcessWindow(fg);
@@ -571,7 +576,16 @@ void SetStyles(Mode m) {
 RECT TargetRect(Mode m, const GameWindow& gw) {
     RECT r{};
     if (m == Mode::Overlay && g_childOf) return { 0, 0, gw.client.right - gw.client.left, gw.client.bottom - gw.client.top };
-    if (m == Mode::Overlay && gw.hwnd) return gw.client;
+    if (m == Mode::Overlay && gw.hwnd &&
+        (gw.client.right - gw.client.left) >= 320 && (gw.client.bottom - gw.client.top) >= 240) {
+        return gw.client;
+    }
+    if (m == Mode::Overlay) {
+        HMONITOR mon = MonitorFromWindow(gw.hwnd ? gw.hwnd : GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{ sizeof(mi) };
+        GetMonitorInfoW(mon, &mi);
+        return mi.rcMonitor;
+    }
     if (m == Mode::Toast && gw.hwnd) {
         const ImVec2 sz = g_client->ToastSize();
         const LONG margin = (LONG)ui::S(kToastMargin);
@@ -730,7 +744,8 @@ void FreeMouseForOverlay() {
         if (GetClipCursor(&clip) && !EqualRect(&clip, &screen)) ClipCursor(nullptr);
     }
     while (ShowCursor(TRUE) < 0);
-    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+    HCURSOR arrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    if (GetCursor() != arrow) SetCursor(arrow);
     ImGui::GetIO().MouseDrawCursor = false;
 }
 
@@ -879,6 +894,9 @@ DWORD WINAPI HostThread(LPVOID) {
         return 0;
     }
     ULONGLONG lastScan = 0;
+    ULONGLONG lastRenderMs = 0;
+    Mode lastRenderedMode = Mode::Hidden;
+    bool hiddenPrimed = false;
     while (!g_stopRequested.load(std::memory_order_relaxed)) {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -906,7 +924,11 @@ DWORD WINAPI HostThread(LPVOID) {
         if (m == Mode::Toast && (!gw.hwnd || gw.minimized)) m = Mode::Hidden;
         // Keep the overlay visible when it holds focus (fullscreen games minimize on WA_INACTIVE);
         // only hide on minimize if an external window took focus and the overlay wasn't active there.
-        if (m == Mode::Overlay && (!gw.hwnd || (gw.minimized && fg != g_hwnd && !fgOurs))) m = Mode::Hidden;
+        if (m == Mode::Overlay && fg != g_hwnd && (!gw.hwnd || (gw.minimized && !fgOurs))) {
+            ReFixLog("[Overlay] Hiding open overlay: gw=%p minimized=%d fg=%p fgOurs=%d",
+                     (void*)gw.hwnd, (int)gw.minimized, (void*)fg, (int)fgOurs);
+            m = Mode::Hidden;
+        }
         // Keep the overlay visible even when the game window is inactive; only release game raw input
         // while another application owns the foreground.
         if (!fgOurs) {
@@ -918,13 +940,19 @@ DWORD WINAPI HostThread(LPVOID) {
         if (m != Mode::Hidden) MaybeRescale(gw);
         ApplyMode(m, gw);
         if (g_mode == Mode::Hidden) {
-            // Keep ImGui's frame clock and the client's timers running cheaply.
+            lastRenderedMode = Mode::Hidden;
+            // Pump timers/presence cheaply without running ImGui's full Win32/DX11 frame cycle while hidden.
+            if (!hiddenPrimed) {
+                hiddenPrimed = true;
+                ImGui_ImplDX11_NewFrame();
+                ImGui_ImplWin32_NewFrame();
+                ImGui::NewFrame();
+                g_client->Frame(gw, ImVec2(0, 0));
+                ImGui::EndFrame();
+            } else {
+                g_client->Frame(gw, ImVec2(0, 0));
+            }
             MsgWaitForMultipleObjects(0, nullptr, FALSE, kIdleWaitMs, QS_ALLINPUT);
-            ImGui_ImplDX11_NewFrame();
-            ImGui_ImplWin32_NewFrame();
-            ImGui::NewFrame();
-            g_client->Frame(gw, ImVec2(0, 0));
-            ImGui::EndFrame();
             continue;
         }
         if (!IsWindow(g_hwnd)) {
@@ -937,8 +965,18 @@ DWORD WINAPI HostThread(LPVOID) {
             g_running = false;
             return 0;
         }
-        Render(gw, padState);
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, g_layered ? 16 : 2, QS_ALLINPUT);  // layered fallback has no vsync: ~60 fps
+        // Cap visible frame rate at ~60 fps: CreateSwapChainForComposition does not block on Present(1, 0),
+        // which otherwise spins heavy BLU/ImGui backdrops at hundreds of FPS.
+        constexpr ULONGLONG kFrameBudgetMs = 16;
+        const ULONGLONG preRender = GetTickCount64();
+        if (g_mode != lastRenderedMode || preRender - lastRenderMs >= kFrameBudgetMs) {
+            Render(gw, padState);
+            lastRenderMs = preRender;
+            lastRenderedMode = g_mode;
+        }
+        const ULONGLONG elapsed = GetTickCount64() - lastRenderMs;
+        const DWORD waitMs = (elapsed < kFrameBudgetMs) ? (DWORD)(kFrameBudgetMs - elapsed) : 1;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
     }
     ResumeGameRawInput();
     if (g_hwnd && IsWindow(g_hwnd)) DestroyWindow(g_hwnd);

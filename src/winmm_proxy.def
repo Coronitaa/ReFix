@@ -134,11 +134,11 @@ EXPORTS
     mmsystemGetVersion=mmsystemGetVersion_proxy
     sndPlaySoundA=sndPlaySoundA_proxy
     sndPlaySoundW=sndPlaySoundW_proxy
-    timeBeginPeriod=timeBeginPeriod_proxy
+    timeBeginPeriod=ReFix_timeBeginPeriod
     timeEndPeriod=timeEndPeriod_proxy
     timeGetDevCaps=timeGetDevCaps_proxy
     timeGetSystemTime=timeGetSystemTime_proxy
-    timeGetTime=timeGetTime_proxy
+    timeGetTime=ReFix_timeGetTime
     timeKillEvent=timeKillEvent_proxy
     timeSetEvent=timeSetEvent_proxy
     waveInAddBuffer=waveInAddBuffer_proxy

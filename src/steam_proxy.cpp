@@ -33,6 +33,8 @@
 #include "refix_portable_com.h"
 #if REFIX_LAN_EDITION
 #include "photon/pn_p2p.h"
+#include "playfab/pf_emu.h"
+#include "playfab/pf_http.h"
 #include "refix_steam_flat.h"
 #include "overlay/refix_overlay.h"
 #include "entitlements/xstore_hook.h"
@@ -2521,7 +2523,8 @@ static bool Hooked_ISteamFriends_InviteUserToGame(void* self, uint64_t steamIDFr
 static bool Hooked_ISteamFriends_SetRichPresence(void* self, const char* pchKey, const char* pchValue) {
     ReFixLog("ISteamFriends::SetRichPresence Hook: Key='%s', Value='%s'",
              pchKey ? pchKey : "", pchValue ? pchValue : "");
-    if (g_orig_VTable_SetRichPresence) {
+    UnrealSteamEmu::SetRichPresence(pchKey, pchValue);
+    if (ReFix::NetworkModeManager::IsOnline() && g_orig_VTable_SetRichPresence && self) {
         return g_orig_VTable_SetRichPresence(self, pchKey, pchValue);
     }
     return true;
@@ -3581,10 +3584,22 @@ extern "C" __declspec(dllexport) int __cdecl SteamAPI_ISteamFriends_GetLargeFrie
 }
 
 extern "C" __declspec(dllexport) bool __cdecl SteamAPI_ISteamFriends_SetRichPresence(void* self, const char* pchKey, const char* pchValue) {
-    return true;
+    ReFixLog("SteamAPI_ISteamFriends_SetRichPresence Hook: Key='%s', Value='%s'",
+             pchKey ? pchKey : "", pchValue ? pchValue : "");
+    bool emuOk = UnrealSteamEmu::SetRichPresence(pchKey, pchValue);
+    if (ReFix::NetworkModeManager::IsOnline() && g_pfn_SetRichPresence && self) {
+        return g_pfn_SetRichPresence(self, pchKey, pchValue);
+    }
+    return emuOk;
 }
 
 extern "C" __declspec(dllexport) bool __cdecl SteamAPI_ISteamFriends_ClearRichPresence(void* self) {
+    UnrealSteamEmu::ClearRichPresence();
+    if (ReFix::NetworkModeManager::IsOnline() && EnsureOriginal() && g_hOriginalDll && self) {
+        typedef void(__cdecl* fn_t)(void*);
+        static fn_t pfn = (fn_t)GetProcAddress(g_hOriginalDll, "SteamAPI_ISteamFriends_ClearRichPresence");
+        if (pfn) pfn(self);
+    }
     return true;
 }
 
@@ -4605,7 +4620,10 @@ static void Intercepted_SteamAPI_UnregisterCallback(void* pCallback) {
 }
 
 // C++ Interception handlers
+extern "C" __declspec(dllexport) void ReFix_EarlyBootHooks();
+
 static void Intercepted_SteamAPI_RegisterCallback(void* pCallback, int iCallback) {
+    ReFix_EarlyBootHooks();
     ReFixLog("SteamAPI_RegisterCallback: pCallback=%p, iCallback=%d", pCallback, iCallback);
     
     if (iCallback == 1281) {
@@ -4670,8 +4688,9 @@ static void Intercepted_SteamAPI_RegisterCallback(void* pCallback, int iCallback
 static bool Intercepted_SetRichPresence(void* self, const char* pchKey, const char* pchValue) {
     ReFixLog("SteamAPI_ISteamFriends_SetRichPresence: Key='%s', Value='%s'",
              pchKey ? pchKey : "", pchValue ? pchValue : "");
+    UnrealSteamEmu::SetRichPresence(pchKey, pchValue);
 
-    if (g_pfn_SetRichPresence) {
+    if (ReFix::NetworkModeManager::IsOnline() && g_pfn_SetRichPresence && self) {
         return g_pfn_SetRichPresence(self, pchKey, pchValue);
     }
     return true;
@@ -5595,6 +5614,7 @@ static void ReFixInitializePost(bool success) {
         ReFixLog("ReFixInitializePost: UnrealSteamEmu LAN initialized");
 #if REFIX_LAN_EDITION
         ReFixPhotonP2P::Initialize(); // Photon Cloud replaced by the local emulator over LanCore (no-op without Photon)
+        refix::playfab::Initialize(); // Generic PlayFab HTTP / Multiplayer / Party LAN+WAN layer (no-op if unused)
         ReFixOverlay::Start();        // Shift+Tab overlay, LAN presence and invites
         ReFixIL2CPP::Initialize();     // Generic IL2CPP bridge and hooks (no-op without GameAssembly.dll)
         refix::entitlements::InstallXStoreHooks(g_config.bypassLicenseCheck);
@@ -5624,6 +5644,18 @@ static void EnsureReFixPostInitialized() {
     if (s_refixInitializedPost.load()) return;
     ReFixInitializePre();
     ReFixInitializePost(true);
+}
+
+extern "C" __declspec(dllexport) void ReFix_EarlyBootHooks() {
+    if (IsHelperOrToolProcess()) return;
+    static std::atomic<bool> s_done{ false };
+    if (s_done.exchange(true)) return;
+#if REFIX_LAN_EDITION
+    if (!ReFix::NetworkModeManager::IsOnline()) {
+        refix::overlay::saves::InitEarly();
+        refix::playfab::http::InstallCryptoHooks();
+    }
+#endif
 }
 
 extern "C" __declspec(dllexport) bool SteamAPI_Init() {
@@ -5775,6 +5807,7 @@ extern "C" __declspec(dllexport) bool SteamAPI_InitAnonymousUser() {
 }
 
 extern "C" __declspec(dllexport) bool SteamAPI_RestartAppIfNecessary(unsigned int unOwnAppID) {
+    ReFix_EarlyBootHooks();
     // The game states its own AppID here: use it for the LAN scope so every instance agrees
     if (!ReFix::NetworkModeManager::IsOnline()) UnrealSteamEmu::AdoptAppId(unOwnAppID);
     return false;
@@ -6204,6 +6237,7 @@ extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
     ReFixOverlay::Shutdown();   // after the stats flush, so the last achievements go up too
 #endif
     ReFixPhotonP2P::Shutdown();
+    refix::playfab::Shutdown();
     SteamNetCompat::Shutdown();
     g_authDispatchRunning.store(false, std::memory_order_relaxed);
     SteamP2PHook::Uninstall();
@@ -6279,6 +6313,7 @@ extern "C" __declspec(dllexport) void* SteamClient() {
 }
 
 extern "C" __declspec(dllexport) bool SteamAPI_IsSteamRunning() {
+    ReFix_EarlyBootHooks();
     auto provider = ReFix::ProviderFactory::GetSteamProvider();
     return provider ? provider->IsSteamRunning() : false;
 }

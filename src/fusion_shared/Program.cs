@@ -15,10 +15,10 @@ static class Program {
 
     static int Main(string[] args) {
         if (args.Length < 1 || !int.TryParse(args[0], out int port) || port <= 0 || port > 65535) {
-            Console.Error.WriteLine("usage: ReFixFusionShared <emulator-udp-port> [log-file]");
+            Console.Error.WriteLine("usage: ReFixFusionShared <emulator-udp-port> [log-file] [managed-dir]");
             return 2;
         }
-        if (args.Length > 1) {
+        if (args.Length > 1 && !string.IsNullOrWhiteSpace(args[1])) {
             try {
                 string fullPath = Path.GetFullPath(args[1]);
                 string dir = Path.GetDirectoryName(fullPath);
@@ -30,7 +30,17 @@ static class Program {
                 Console.Error.WriteLine($"[server] failed to open log file {args[1]}: {ex.Message}");
             }
         }
-        UnityRuntime.Install();
+        string managedDir = args.Length > 2 && !string.IsNullOrWhiteSpace(args[2]) ? args[2] : null;
+        UnityRuntime.Install(managedDir);
+        if (!string.IsNullOrEmpty(managedDir)) {
+            string candidateRt = Path.Combine(managedDir, "Fusion.Runtime.dll");
+            if (File.Exists(candidateRt)) {
+                var ver = System.Reflection.AssemblyName.GetAssemblyName(candidateRt).Version;
+                if (ver != null && (ver.Major > 2 || (ver.Major == 2 && ver.Minor >= 1))) {
+                    return DynamicFusionServer.Run(port, managedDir);
+                }
+            }
+        }
         return Run(port);
     }
 

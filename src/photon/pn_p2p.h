@@ -22,4 +22,7 @@ namespace ReFixPhotonP2P {
 
     // True when the local Photon client is currently hosting or connected to any room.
     bool InRoom();
+
+    // True when the local Photon P2P emulator is enabled and listening.
+    bool IsActive();
 }

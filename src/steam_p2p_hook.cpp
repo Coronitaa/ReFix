@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include "playfab/pf_http.h"
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -73,6 +74,14 @@ static bool IsPhotonEgressAllowed(uint16_t port) {
             GetPrivateProfileStringA("Photon", "Backend", "", buf, sizeof(buf), ini.c_str());
             if (_stricmp(buf, "OfficialPhoton") == 0) {
                 s_photonAllowed = 1;
+            } else if (port == 443 || port == 80) {
+                char pfBuf[64] = {0};
+                GetPrivateProfileStringA("PlayFab", "Backend", "", pfBuf, sizeof(pfBuf), ini.c_str());
+                if (_stricmp(pfBuf, "OfficialPlayFab") == 0) {
+                    s_photonAllowed = 1;
+                } else {
+                    s_photonAllowed = 0;
+                }
             } else {
                 s_photonAllowed = 0;
             }
@@ -1315,6 +1324,17 @@ static int WSAAPI Hook_connect(SOCKET s, const struct sockaddr* name, int namele
             ISteamNetworking_AcceptP2PSessionWithUser(g_pSteamNetworking, targetSteamId);
         }
 
+        sockaddr_storage pfTranslated{};
+        int pfLen = translatedLen;
+        if (refix::playfab::http::TranslateConnectEndpoint(effectiveName, pfTranslated, pfLen)) {
+            static int s_pfConnLogs = 0;
+            if (s_pfConnLogs < 5) {
+                ++s_pfConnLogs;
+                SteamP2PHook::Log("[PlayFab-HTTP] Hook_connect redirected virtual endpoint -> loopback (fam=%d)", (int)pfTranslated.ss_family);
+            }
+            return g_orig_connect(s, (const sockaddr*)&pfTranslated, pfLen);
+        }
+
         return g_orig_connect(s, effectiveName, translatedLen);
     } catch (const std::exception& e) {
         SteamP2PHook::Log("[P2PHook] Exception in Hook_connect: %s", e.what());
@@ -1340,6 +1360,12 @@ static int WSAAPI Hook_WSAConnect(SOCKET s, const struct sockaddr* name, int nam
 
         if (targetSteamId != 0 && g_pSteamNetworking) {
             ISteamNetworking_AcceptP2PSessionWithUser(g_pSteamNetworking, targetSteamId);
+        }
+        sockaddr_storage pfTranslated{};
+        int pfLen = translatedLen;
+        if (refix::playfab::http::TranslateConnectEndpoint(effectiveName, pfTranslated, pfLen)) {
+            effectiveName = (const sockaddr*)&pfTranslated;
+            translatedLen = pfLen;
         }
         if (g_orig_WSAConnect) {
             return g_orig_WSAConnect(s, effectiveName, translatedLen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);

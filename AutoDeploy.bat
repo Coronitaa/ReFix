@@ -501,7 +501,7 @@ echo  DLCs: Mode=%DLC_MODE% [%DLCS%]
 echo  LAN Port: %LAN_PORT% [UDP Broadcast Discovery]
 echo  Overlay: %OVERLAY_MODE% [ReFix.ini, section Overlay]
 echo  Storage: Portable in saves\ [USB / Flash Drive Compatible]
-echo  Firewall Helper: "%EXE_DIR%\Configure_LAN_Firewall.bat"
+echo  Firewall Helper: "%APPDATA%\ReFix\Configure_LAN_Firewall.bat"
 goto AFTER_SUMMARY
 
 :AFTER_SUMMARY

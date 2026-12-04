@@ -74,6 +74,7 @@ void Set(const Values& v);           // saves at once
 void ApplyEntitlements();            // after the BLU membership changed (also done by Get and Set)
 bool HasSavedDisplay();              // true once the user explicitly saved/customized display settings
 void MarkDisplayCustomized(bool customized);
+bool ShouldAutoApplyDisplay(HWND gameHwnd); // false for fixed-size / legacy DirectDraw windows
 bool ApplyDisplayToWindow(HWND gameHwnd, const Values& v); // applies DisplayMode + WindowWidth/Height at runtime
 bool WindowMatchesDisplay(HWND gameHwnd, const Values& v); // checks if gameHwnd style/rect already matches v
 std::vector<ResolutionOption> GetSupportedResolutions(HWND gameHwnd);
