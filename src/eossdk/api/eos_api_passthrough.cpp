@@ -128,7 +128,7 @@ std::string GetPlayerDisplayName() {
 }
 
 std::string GetPlayerSteamId() {
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    HMODULE hSteam = FindReFixSteamModule();
     if (hSteam) {
         typedef uint64_t (*fn_GetSteamID)();
         fn_GetSteamID pfn = (fn_GetSteamID)GetProcAddress(hSteam, "ReFix_GetLocalSteamID");
@@ -258,8 +258,7 @@ static void EOS_CALL OnCreateDeviceIdCallback(const EOS_Connect_CreateDeviceIdCa
     if (GetEnvironmentVariableA("REFIX_MULTI_SLOT", slotBuf, sizeof(slotBuf)) > 0) {
         slot = atoi(slotBuf);
     } else {
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-        if (hSteam) {
+        if (HMODULE hSteam = FindReFixSteamModule()) {
             typedef int (*fn_GetSlot)();
             fn_GetSlot pfnSlot = (fn_GetSlot)GetProcAddress(hSteam, "ReFix_GetInstanceSlot");
             if (pfnSlot) slot = pfnSlot();
@@ -708,8 +707,7 @@ EOS_DECLARE_FUNC(void) Passthrough_EOS_Connect_VerifyIdToken(
     }
 
     if (clientSteamId64.empty()) {
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-        if (hSteam) {
+        if (HMODULE hSteam = FindReFixSteamModule()) {
             typedef uint64_t (*fn_GetLastRemoteClient)();
             fn_GetLastRemoteClient pfn = (fn_GetLastRemoteClient)GetProcAddress(hSteam, "ReFix_GetLastRemoteClientSteamID");
             if (pfn) {

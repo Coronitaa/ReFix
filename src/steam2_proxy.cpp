@@ -12,8 +12,7 @@
 #include <unordered_map>
 
 // Generic Valve Steam2 C API (steam.dll) emulator for x86 legacy games.
-// Avoids "Unable to load Steam.dll" and satisfies Steam2 startup/subscription checks
-// cleanly while reading identity & AppID configuration from ReFix.ini when present.
+// Reads identity and AppID from ReFix.ini to satisfy startup and subscription checks.
 
 extern "C" {
 

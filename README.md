@@ -1,6 +1,6 @@
 # ReFix
 
-[![Release](https://img.shields.io/badge/version-v2.7.0-blue.svg)](https://github.com/Coronitaa/ReFix/releases/tag/v2.7.0)
+[![Release](https://img.shields.io/badge/version-v2.7.1-blue.svg)](https://github.com/Coronitaa/ReFix/releases/tag/v2.7.1)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86%20%7C%20Proton-lightgrey.svg)](https://github.com/Coronitaa/ReFix)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 

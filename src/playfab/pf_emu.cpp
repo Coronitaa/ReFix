@@ -122,22 +122,19 @@ struct LobbyObj {
     std::map<std::string, std::string> searchProps;
     std::map<std::string, std::string> lobbyProps;
     std::vector<LobbyMember> members;
-
-    // Scratch buffers for synchronous Get* getters (returned pointers must stay valid across calls)
-    std::vector<PFEntityKey> membersKeyBuf;
-    std::vector<const char*> searchKeysBuf;
-    std::vector<const char*> lobbyKeysBuf;
-    std::vector<const char*> memberKeysBuf;
 };
 
 struct LobbyBatch {
     std::vector<const PFLobbyStateChange*> ptrs;
     std::vector<std::unique_ptr<uint8_t[]>> allocs;
-    std::vector<std::string> strings;
 
+    // Heap-backed strings inside unique_ptr<uint8_t[]> keep stable c_str() addresses across merges.
     const char* KeepStr(const std::string& s) {
-        strings.push_back(s);
-        return strings.back().c_str();
+        auto mem = std::make_unique<uint8_t[]>(s.size() + 1);
+        memcpy(mem.get(), s.c_str(), s.size() + 1);
+        const char* raw = reinterpret_cast<const char*>(mem.get());
+        allocs.push_back(std::move(mem));
+        return raw;
     }
     template <typename T>
     T* Alloc(size_t count = 1) {
@@ -495,11 +492,9 @@ struct PartyNetworkObj {
 struct PartyBatch {
     std::vector<const PARTY_STATE_CHANGE*> ptrs;
     std::vector<std::unique_ptr<uint8_t[]>> allocs;
-    std::vector<std::string> strings;
 
     const char* KeepStr(const std::string& s) {
-        strings.push_back(s);
-        return strings.back().c_str();
+        return reinterpret_cast<const char*>(AllocBytes(s.c_str(), s.size() + 1));
     }
     template <typename T>
     T* Alloc(size_t count = 1) {
@@ -688,7 +683,6 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             lob->lastSeenMs = GetTickCount64();
             std::lock_guard<std::mutex> lock(g_pfMu);
             g_discoveredLobbies[lob->lobbyId] = lob.get();
-            // Store discovered snapshot if not already owned
             bool updated = false;
             for (auto& ex : g_lobbies) {
                 if (ex->lobbyId == lob->lobbyId) {
@@ -775,7 +769,9 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
                 }
                 *l = snap;
                 l->ownerKey = PFEntityKey{ l->ownerEntityId.c_str(), kTitlePlayerType };
-                if (!changedKeys.empty()) QueueLobbyUpdatedLocked(l, changedKeys, {});
+                if (msgType == transport::MSG_LOBBY_UPDATE && !changedKeys.empty()) {
+                    QueueLobbyUpdatedLocked(l, changedKeys, {});
+                }
             }
             l->ownerKey = PFEntityKey{ l->ownerEntityId.c_str(), kTitlePlayerType };
             if (msgType == transport::MSG_LOBBY_JOIN_ACK) {
@@ -846,7 +842,6 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
                 sc2->network = (PARTY_NETWORK_HANDLE)net;
                 b->ptrs.push_back(&sc2->stateChange);
             }
-            // Send ack with all known endpoints in network
             std::vector<uint8_t> ack;
             WriteStr(ack, net->networkId);
             WriteU32(ack, (uint32_t)net->endpoints.size());
@@ -855,6 +850,8 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
                 WriteU64(ack, ep->ownerSteamId);
                 WriteStr(ack, ep->entityId);
             }
+            ReFixLog("[PlayFab-Party] MSG_PARTY_JOIN from %llu net=%s (localEps=%zu)",
+                     (unsigned long long)senderSteamId, net->networkId.c_str(), net->endpoints.size());
             transport::SendToPeer(senderSteamId, transport::MSG_PARTY_JOIN_ACK, ack.data(), (uint32_t)ack.size(), true);
             break;
         }
@@ -865,6 +862,9 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             if (!r.ok || count > 256) break;
             std::lock_guard<std::mutex> lock(g_partyMu);
             PartyNetworkObj* net = FindPartyNetworkLocked(netId);
+            ReFixLog("[PlayFab-Party] %s from %llu net=%s found=%d eps=%u",
+                     msgType == transport::MSG_PARTY_JOIN_ACK ? "MSG_PARTY_JOIN_ACK" : "MSG_PARTY_ENDPOINTS",
+                     (unsigned long long)senderSteamId, netId.c_str(), net ? 1 : 0, count);
             if (!net) break;
             for (uint32_t i = 0; i < count && r.ok; ++i) {
                 uint16_t uid = r.U16();
@@ -1085,7 +1085,6 @@ HRESULT __stdcall Hook_PFMultiplayerStartProcessingLobbyStateChanges(
     for (auto& b : g_pendingLobbyEvents) {
         merged->ptrs.insert(merged->ptrs.end(), b->ptrs.begin(), b->ptrs.end());
         for (auto& a : b->allocs) merged->allocs.push_back(std::move(a));
-        for (auto& s : b->strings) merged->strings.push_back(std::move(s));
     }
     g_pendingLobbyEvents.clear();
     *stateChangeCount = (uint32_t)merged->ptrs.size();
@@ -1157,9 +1156,19 @@ HRESULT __stdcall Hook_PFMultiplayerCreateAndJoinLobby(
     auto snap = SerializeLobby(*raw);
     transport::Broadcast(transport::MSG_LOBBY_ANNOUNCE, snap.data(), (uint32_t)snap.size(), true);
 
-    ReFixLog("[PlayFab-MP] Created lobby %s (max=%u, policy=%u, searchProps=%zu, conn='%s')",
+    std::string lobbyKeys, searchKeys;
+    for (const auto& [k, _] : raw->lobbyProps) {
+        if (!lobbyKeys.empty()) lobbyKeys += ",";
+        lobbyKeys += k;
+    }
+    for (const auto& [k, _] : raw->searchProps) {
+        if (!searchKeys.empty()) searchKeys += ",";
+        searchKeys += k;
+    }
+    ReFixLog("[PlayFab-MP] Created lobby %s (max=%u, policy=%u, searchProps=%zu[%s], lobbyProps=%zu[%s], conn='%s')",
              raw->lobbyId.c_str(), raw->maxMemberCount, (unsigned)raw->accessPolicy,
-             raw->searchProps.size(), raw->connectionString.c_str());
+             raw->searchProps.size(), searchKeys.c_str(),
+             raw->lobbyProps.size(), lobbyKeys.c_str(), raw->connectionString.c_str());
     return S_OK;
 }
 
@@ -1451,9 +1460,11 @@ HRESULT __stdcall Hook_PFLobbyPostUpdate(
     }
     if (l->hostSteamId == transport::LocalSteamId() && (!chSearch.empty() || !chLobby.empty() || (lobbyUpdate && lobbyUpdate->accessPolicy))) {
         transport::Broadcast(transport::MSG_LOBBY_ANNOUNCE, snap.data(), (uint32_t)snap.size(), true);
-        ReFixLog("[PlayFab-MP] PostUpdate lobby %s (policy=%u, searchProps=%zu, lobbyProps=%zu)",
-                 l->lobbyId.c_str(), (unsigned)l->accessPolicy, l->searchProps.size(), l->lobbyProps.size());
     }
+    ReFixLog("[PlayFab-MP] PostUpdate lobby %s (isHost=%d, policy=%u, chSearch=%zu, chLobby=%zu, memUpd=%u, totalSearch=%zu, totalLobby=%zu)",
+             l->lobbyId.c_str(), l->hostSteamId == transport::LocalSteamId() ? 1 : 0, (unsigned)l->accessPolicy,
+             chSearch.size(), chLobby.size(), memberUpdate ? memberUpdate->memberPropertyCount : 0u,
+             l->searchProps.size(), l->lobbyProps.size());
     LobbyBatch* b = NextLobbyBatchLocked();
     auto* sc = b->Alloc<PFLobbyPostUpdateCompletedStateChange>();
     sc->stateChangeType = PFLobbyStateChangeType::PostUpdateCompleted;
@@ -1618,7 +1629,6 @@ PartyError __stdcall Hook_PartyStartProcessingStateChanges(
     for (auto& b : g_pendingPartyEvents) {
         merged->ptrs.insert(merged->ptrs.end(), b->ptrs.begin(), b->ptrs.end());
         for (auto& a : b->allocs) merged->allocs.push_back(std::move(a));
-        for (auto& s : b->strings) merged->strings.push_back(std::move(s));
     }
     g_pendingPartyEvents.clear();
     *stateChangeCount = (uint32_t)merged->ptrs.size();
@@ -1777,6 +1787,9 @@ PartyError __stdcall Hook_PartyConnectToNetwork(
     *cfgCopy = net->config;
     sc2->networkConfiguration = cfgCopy;
     b->ptrs.push_back(&sc2->stateChange);
+    ReFixLog("[PlayFab-Party] ConnectToNetwork net=%s host=%llu self=%llu isHost=%d outNet=%p",
+             net->networkId.c_str(), (unsigned long long)hostSid,
+             (unsigned long long)transport::LocalSteamId(), net->isHost ? 1 : 0, net);
     return kPartyErrorSuccess;
 }
 
@@ -1802,9 +1815,11 @@ PartyError __stdcall Hook_PartyDeserializeNetworkDescriptor(PartyString str, PAR
             strncpy_s(outDesc->networkIdentifier, sizeof(outDesc->networkIdentifier), netId.c_str(), _TRUNCATE);
             strncpy_s(outDesc->regionName, sizeof(outDesc->regionName), reg.c_str(), _TRUNCATE);
             strncpy_s((char*)outDesc->opaqueConnectionInformation, kPartyOpaqueConnInfoSize, op.c_str(), _TRUNCATE);
+            ReFixLog("[PlayFab-Party] DeserializeNetworkDescriptor('%s') -> OK net=%s", str, netId.c_str());
             return kPartyErrorSuccess;
         }
     }
+    ReFixLog("[PlayFab-Party] DeserializeNetworkDescriptor('%s') -> FAIL", str);
     return 1;
 }
 
@@ -1891,6 +1906,9 @@ PartyError __stdcall Hook_PartyNetworkCreateEndpoint(
     sc2->network = network;
     sc2->endpoint = (PARTY_ENDPOINT_HANDLE)raw;
     b->ptrs.push_back(&sc2->stateChange);
+    ReFixLog("[PlayFab-Party] CreateEndpoint net=%s isHost=%d uid=%u owner=%llu handle=%p (totalEps=%zu)",
+             net->networkId.c_str(), net->isHost ? 1 : 0, (unsigned)raw->uniqueId,
+             (unsigned long long)selfSid, raw, net->endpoints.size());
     return kPartyErrorSuccess;
 }
 

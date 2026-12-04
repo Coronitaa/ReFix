@@ -361,10 +361,8 @@ static void SyncGoldbergFolder(const std::string& folderPath,
     std::string mainIni = "[main::general]\nlisten_port=" + listenPort + "\n";
     WriteTextFileIfChanged(settingsDir + "\\configs.main.ini", mainIni);
 
-    std::string appIni = "[app::general]\nappid=" + realAppId + "\n";
-    if (!dlcs.empty()) {
-        appIni += "\n[app::dlcs]\nunlock_all=1\n";
-    }
+    const bool unlockAll = (!dlcs.empty() && _stricmp(dlcs.c_str(), "all") == 0);
+    std::string appIni = "[app::general]\nappid=" + realAppId + "\n\n[app::dlcs]\nunlock_all=" + (unlockAll ? "1" : "0") + "\n";
     WriteTextFileIfChanged(settingsDir + "\\configs.app.ini", appIni);
 }
 
@@ -913,18 +911,22 @@ static HMODULE FindAndPreloadSteamApi(const std::string& baseDir) {
 static BOOL CALLBACK EarlyBootOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
 #ifdef _WIN64
     HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    const char* refixWrap = "steam_api64_o.dll";
 #else
     HMODULE hSteam = GetModuleHandleA("steam_api.dll");
+    const char* refixWrap = "steam_api_o.dll";
 #endif
     if (!hSteam && !g_isValveOnlineMode) {
         hSteam = FindAndPreloadSteamApi(g_resolvedBaseDir);
     }
-    if (hSteam) {
-        typedef void (*fn_EarlyBoot_t)();
-        if (auto fn = (fn_EarlyBoot_t)GetProcAddress(hSteam, "ReFix_EarlyBootHooks")) {
-            fn();
+    typedef void (*fn_EarlyBoot_t)();
+    fn_EarlyBoot_t fn = hSteam ? (fn_EarlyBoot_t)GetProcAddress(hSteam, "ReFix_EarlyBootHooks") : nullptr;
+    if (!fn) {
+        if (HMODULE hWrap = GetModuleHandleA(refixWrap)) {
+            fn = (fn_EarlyBoot_t)GetProcAddress(hWrap, "ReFix_EarlyBootHooks");
         }
     }
+    if (fn) fn();
     return TRUE;
 }
 

@@ -1435,7 +1435,9 @@ disable_lan_only=false
 ; =============================================================================
 [app::general]
 appid=$finalRealAppId
-unlock_all_dlc=$unlockAllDlcStr
+
+[app::dlcs]
+unlock_all=$unlockAllDlcStr
 "@
         [System.IO.File]::WriteAllText((Join-Path $settingsDir "configs.app.ini"), $configsApp)
 

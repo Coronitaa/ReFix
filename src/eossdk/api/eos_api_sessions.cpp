@@ -161,9 +161,7 @@ EOS_SessionDetails_Info* MakeSessionInfo(const LobbyRecord& r) {
     block->BucketId    = r.BucketId;
 
     if (r.OwnerSteamId != 0 && r.HostAddress.Ipv4 != 0) {
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-        if (!hSteam) hSteam = GetModuleHandleA("steam_api.dll");
-        if (hSteam) {
+        if (HMODULE hSteam = FindReFixSteamModule()) {
             typedef void (*fn_Reg_t)(uint64_t, uint32_t);
             auto fn = (fn_Reg_t)GetProcAddress(hSteam, "ReFix_RegisterP2PPeer");
             if (fn) fn(r.OwnerSteamId, _byteswap_ulong(r.HostAddress.Ipv4)); // EOS keeps Ipv4 in network order

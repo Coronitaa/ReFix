@@ -23,12 +23,20 @@
 
 // Steam P2P peer notification - calls into steam_api64.dll (loaded in same process)
 // We use GetProcAddress to avoid a cross-DLL link dependency.
+static HMODULE FindReFixSteamDllForEos() {
+    for (const char* name : { "steam_api64.dll", "steam_api64_o.dll" }) {
+        HMODULE h = GetModuleHandleA(name);
+        if (h && GetProcAddress(h, "ReFix_ModuleMarker")) return h;
+    }
+    return GetModuleHandleA("steam_api64.dll");
+}
+
 static void ReFix_NotifyLobbyID(uint64_t lobbyID) {
     static bool resolved = false;
     static void (*pfn)(uint64_t) = nullptr;
     if (!resolved) {
         resolved = true;
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+        HMODULE hSteam = FindReFixSteamDllForEos();
         if (hSteam) pfn = (void(*)(uint64_t))GetProcAddress(hSteam, "ReFix_NotifyLobbyID");
     }
     if (pfn) pfn(lobbyID);
@@ -39,7 +47,7 @@ static void ReFix_NotifyLobbyMemberChange(uint64_t lobbyID) {
     static void (*pfn)(uint64_t) = nullptr;
     if (!resolved) {
         resolved = true;
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+        HMODULE hSteam = FindReFixSteamDllForEos();
         if (hSteam) pfn = (void(*)(uint64_t))GetProcAddress(hSteam, "ReFix_NotifyLobbyMemberChange");
     }
     if (pfn) pfn(lobbyID);

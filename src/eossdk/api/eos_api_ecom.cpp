@@ -86,10 +86,8 @@ EOS_Ecom_Entitlement* AllocEntitlement(const std::string& name, int32_t index) {
 using Fn_ReFix_PromptPurchase = bool(*)(uint32_t appId, const char* itemName, const char* itemDesc, void(*onComplete)(bool approved, void* ctx), void* ctx);
 
 Fn_ReFix_PromptPurchase ResolvePromptPurchase() {
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam) hSteam = GetModuleHandleA("steam_api.dll");
-    if (!hSteam) return nullptr;
-    return (Fn_ReFix_PromptPurchase)GetProcAddress(hSteam, "ReFix_PromptPurchase");
+    HMODULE hSteam = FindReFixSteamModule();
+    return hSteam ? (Fn_ReFix_PromptPurchase)GetProcAddress(hSteam, "ReFix_PromptPurchase") : nullptr;
 }
 
 struct EosCheckoutCtx {

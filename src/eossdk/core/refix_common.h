@@ -88,4 +88,18 @@ uint64_t NowMs();
 // Wall-clock seconds since the Unix epoch (EOS reports login times this way).
 int64_t UnixSeconds();
 
+// Resolves the loaded ReFix steam_api module even when wrapped by SmokeAPI (*_o.dll).
+inline HMODULE FindReFixSteamModule() {
+    static const char* const kNames[] = {
+        "steam_api64.dll", "steam_api64_o.dll", "steam_api64_valve.dll",
+        "steam_api.dll", "steam_api_o.dll", "steam_api_valve.dll"
+    };
+    for (const char* name : kNames) {
+        if (HMODULE h = GetModuleHandleA(name)) {
+            if (GetProcAddress(h, "ReFix_ModuleMarker")) return h;
+        }
+    }
+    return nullptr;
+}
+
 } // namespace refix

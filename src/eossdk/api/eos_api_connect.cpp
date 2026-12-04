@@ -264,9 +264,7 @@ EOS_DECLARE_FUNC(EOS_ELoginStatus) EOS_Connect_GetLoginStatus(EOS_HConnect Handl
 // chat). A missing token is reported by the title as a failed EOS connection,
 // so a logged-in local user always gets one.
 static uint64_t GetLastRemoteClientSteamID() {
-    HMODULE hSteam = GetModuleHandleW(L"steam_api64.dll");
-    if (!hSteam) hSteam = GetModuleHandleW(L"steam_api.dll");
-    if (hSteam) {
+    if (HMODULE hSteam = FindReFixSteamModule()) {
         typedef uint64_t (*fn_GetLastRemoteClient)();
         fn_GetLastRemoteClient pfn = (fn_GetLastRemoteClient)GetProcAddress(hSteam, "ReFix_GetLastRemoteClientSteamID");
         if (pfn) return pfn();

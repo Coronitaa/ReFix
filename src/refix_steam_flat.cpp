@@ -266,6 +266,13 @@ uint64_t ActiveLobbyID() {
         resolved = true;
         HMODULE hSelf = GetModuleHandleA("steam_api64.dll");
         if (hSelf) pfn = (fn_GetActiveLobbyID_t)GetProcAddress(hSelf, "ReFix_GetActiveLobbyID");
+        if (!pfn) {
+            HMODULE hOwn = nullptr;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)&ActiveLobbyID, &hOwn) && hOwn) {
+                pfn = (fn_GetActiveLobbyID_t)GetProcAddress(hOwn, "ReFix_GetActiveLobbyID");
+            }
+        }
     }
     return pfn ? pfn() : 0;
 }

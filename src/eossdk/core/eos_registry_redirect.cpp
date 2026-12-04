@@ -16,7 +16,7 @@ static std::wstring GetProfileIdW() {
     if (GetEnvironmentVariableW(L"REFIX_ACTIVE_PROFILE", buf, 256) > 0 && buf[0]) {
         return buf;
     }
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    HMODULE hSteam = FindReFixSteamModule();
     if (hSteam) {
         typedef uint64_t (*fn_GetSteamID)();
         fn_GetSteamID pfn = (fn_GetSteamID)GetProcAddress(hSteam, "ReFix_GetLocalSteamID");
@@ -52,7 +52,7 @@ static std::string GetProfileIdA() {
     if (GetEnvironmentVariableA("REFIX_ACTIVE_PROFILE", buf, sizeof(buf)) > 0 && buf[0]) {
         return buf;
     }
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    HMODULE hSteam = FindReFixSteamModule();
     if (hSteam) {
         typedef uint64_t (*fn_GetSteamID)();
         fn_GetSteamID pfn = (fn_GetSteamID)GetProcAddress(hSteam, "ReFix_GetLocalSteamID");
@@ -84,7 +84,7 @@ static std::string GetProfileIdA() {
 }
 
 static uint64_t GetCurrentSteamId64() {
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    HMODULE hSteam = FindReFixSteamModule();
     if (hSteam) {
         typedef uint64_t (*fn_GetSteamID)();
         fn_GetSteamID pfn = (fn_GetSteamID)GetProcAddress(hSteam, "ReFix_GetLocalSteamID");

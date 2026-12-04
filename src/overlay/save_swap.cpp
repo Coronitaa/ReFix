@@ -1873,9 +1873,8 @@ void EnsureUnityRegistryIsolation(const Profile& active) {
         }
     }
 
-    // For non-nativeSaves profiles, strip any pre-existing Unity Authentication / identity keys from the live HKCU
-    // key once _pc is safely backed up, so late-loaded Unity titles (without a root proxy DLL) cannot read another
-    // account's session_token / player_id during early Awake() before HookUnityPlayerPrefs() attaches.
+    // For non-nativeSaves profiles, strip pre-existing identity keys once _pc is backed up so late-loaded
+    // Unity titles without a root proxy DLL cannot read another account's tokens during early Awake().
     if (!active.nativeSaves && GetFileAttributesW(pcSnap.c_str()) != INVALID_FILE_ATTRIBUTES &&
         RegKeyHasDataBypass(g_regTarget.liveSubkey)) {
         ScopedBypass bypass;

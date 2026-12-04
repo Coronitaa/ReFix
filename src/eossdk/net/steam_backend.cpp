@@ -250,9 +250,8 @@ std::string LobbyString(uint64_t lobby, const char* key) {
 
 static void NotifyP2PHookOfPeer(uint64_t steamId, uint32_t ipv4) {
     if (!steamId || !ipv4) return;
-    HMODULE hSteam = g_api.Module;
-    if (!hSteam) hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam) hSteam = GetModuleHandleA("steam_api.dll");
+    HMODULE hSteam = FindReFixSteamModule();
+    if (!hSteam) hSteam = g_api.Module;
     if (hSteam) {
         typedef void (*fn_Reg_t)(uint64_t, uint32_t);
         auto fn = (fn_Reg_t)GetProcAddress(hSteam, "ReFix_RegisterP2PPeer");

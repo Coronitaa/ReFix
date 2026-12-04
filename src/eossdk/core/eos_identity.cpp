@@ -189,9 +189,7 @@ const UserRecord& Identity::ResolveLocalUser(int32_t credentialType, const char*
             type = EAT::EOS_EAT_STEAM;
             m_externalValid = true;
         } else {
-            HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-            if (!hSteam) hSteam = GetModuleHandleA("steam_api.dll");
-            if (hSteam) {
+            if (HMODULE hSteam = FindReFixSteamModule()) {
                 typedef uint64_t (*fn_GetSteamID)();
                 fn_GetSteamID pfn = (fn_GetSteamID)GetProcAddress(hSteam, "ReFix_GetLocalSteamID");
                 if (pfn) {
@@ -221,7 +219,8 @@ const UserRecord& Identity::ResolveLocalUser(int32_t credentialType, const char*
         // No external account system is involved: the player is identified by
         // the machine itself, exactly like an EOS DeviceId login.
         externalId = DerivedId("refix.device|" + HardwareFingerprint(), 8);
-        HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+        HMODULE hSteam = FindReFixSteamModule();
+        if (!hSteam) hSteam = GetModuleHandleA("steam_api64.dll");
         if (!hSteam) hSteam = GetModuleHandleA("steam_api.dll");
         // For Steam-based titles, NEVER report EOS_EAT_EPIC (0), which causes cross-platform
         // platform user factories to resolve "EGS" and crash with ArgumentOutOfRangeException.

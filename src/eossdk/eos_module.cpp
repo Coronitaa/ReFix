@@ -256,9 +256,7 @@ void InitialiseModule() {
 
 #ifdef ENABLE_UNAE
     // Coordinate with UNAE (Universal Network Arbitration Engine) if loaded
-    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
-    if (!hSteam) hSteam = GetModuleHandleA("steam_api64_valve.dll");
-    if (hSteam) {
+    if (HMODULE hSteam = FindReFixSteamModule()) {
         auto pfnUNAE = (void(*)())GetProcAddress(hSteam, "UNAE_Initialize");
         if (pfnUNAE) {
             pfnUNAE();
