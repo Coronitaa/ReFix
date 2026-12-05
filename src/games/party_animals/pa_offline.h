@@ -3,6 +3,7 @@
 namespace pa::offline {
 
 void Initialize();
+void EnsureModeBeforeTrailBlazer();
 void Tick();
 void MainThreadTick();
 void LogLoadingGate(void* menuSceneLoader);

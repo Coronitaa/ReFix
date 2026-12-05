@@ -364,7 +364,7 @@ void RunPostTransitionProbes() {
     char tag[64];
     snprintf(tag, sizeof(tag), "post-transition +%lums", delay);
     LogNavigatorBridgeState(tag);
-    pa::offline::LogLoadingGate(g_pMenuSceneLoaderInstance.load());
+    pa::offline::LogLoadingGate(GetMenuSceneLoaderInstance());
     if (Il2cpp()) {
         Il2cpp()->LogCameraInventory(tag);
         if (s_probeCameraSafeguard.load() && idx >= kFirstScreenCameraSafeguardProbe && !Il2cpp()->EnsureScreenCamera()) {
@@ -439,6 +439,7 @@ void Hooked_SelectServer_OnCellViewSelect(void* self, void* cellView, int dataIn
 }
 
 void Hooked_TrailBlazer_Start(void* self, void* a1, void* a2, void* a3, void* a4, void* method) {
+    pa::offline::EnsureModeBeforeTrailBlazer();
     if (g_orig_TrailBlazer_Start) g_orig_TrailBlazer_Start(self, a1, a2, a3, a4, method);
 }
 
@@ -519,6 +520,9 @@ void InstallHooks() {
     }
 
     rt->ApplyQueuedHooks();
+    if (void* loader = GetMenuSceneLoaderInstance()) {
+        SetCanEnterNemoLandOnInstance(loader, true);
+    }
 }
 
 } // namespace

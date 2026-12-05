@@ -34,6 +34,7 @@ bool g_credentialsInstalled = false;
 bool g_nameRestored = false;
 bool g_gatewayConfigured = false;
 bool g_configCompleted = false;
+bool g_trailBlazerSucceeded = false;
 bool g_accountFetchTriggered = false;
 bool g_storeFetchTriggered = false;
 bool g_storeCatalogSyncedFetch = false;
@@ -432,7 +433,47 @@ void TriggerAccountAndStoreFetch() {
     }
 }
 
+void UpdateTrailBlazerState() {
+    if (g_trailBlazerSucceeded) return;
+    void* tb = AutoSingleton("Recreate.Scripts.Network.Account", "TrailBlazer");
+    if (tb && ReadBoolGetter(tb, "get_isSuccess") == 1) {
+        g_trailBlazerSucceeded = true;
+    }
+}
+
+bool ApplyModeIfNeeded(int32_t target, const char* resetTag) {
+    if (!g_klassGameInfo) g_klassGameInfo = Il2cpp() ? Il2cpp()->FindClass("Recreate", "StaticGameInfoAot") : nullptr;
+    if (!g_klassGameInfo) return false;
+    int32_t current = -1;
+    if (!Il2cpp()->GetStaticField(g_klassGameInfo, "m_ModeType", &current)) return false;
+
+    if (!g_engaged.load()) {
+        if (IsLoginFreeMode(current)) {
+            PaLog("[PA-Offline] modeType already login-free (%d); nothing to change", current);
+        } else {
+            ApplyMode(current, target);
+        }
+        g_engagedTick.store(GetTickCount());
+        g_engaged.store(true);
+        return true;
+    }
+
+    if (current != target && !IsLoginFreeMode(current)) {
+        if (resetTag) PaLog("[PA-Offline] modeType was %s (%d); applying", resetTag, current);
+        ApplyMode(current, target);
+    }
+    return true;
+}
+
 } // namespace
+
+void EnsureModeBeforeTrailBlazer() {
+    if (!g_initialized.load()) return;
+    int32_t target = g_targetMode.load();
+    if (target == kModeDisabled) return;
+    SeedStableFakeId();
+    ApplyModeIfNeeded(target, "active before TrailBlazer");
+}
 
 void LogLoadingGate(void* menuSceneLoader) {
     auto* rt = Il2cpp();
@@ -477,24 +518,7 @@ void Tick() {
     void* getter = nullptr;
     if (!Il2cpp()->GetStaticField(g_klassInjection, "flowNodeGetter", &getter) || !getter) return;
 
-    int32_t current = -1;
-    if (!Il2cpp()->GetStaticField(g_klassGameInfo, "m_ModeType", &current)) return;
-
-    if (!g_engaged.load()) {
-        if (IsLoginFreeMode(current)) {
-            PaLog("[PA-Offline] modeType already login-free (%d); nothing to change", current);
-        } else {
-            ApplyMode(current, target);
-        }
-        g_engagedTick.store(GetTickCount());
-        g_engaged.store(true);
-        return;
-    }
-
-    if (current != target && !IsLoginFreeMode(current)) {
-        PaLog("[PA-Offline] modeType was reset to %d; re-applying", current);
-        ApplyMode(current, target);
-    }
+    ApplyModeIfNeeded(target, "reset");
     if (GetTickCount() - g_engagedTick.load() > kMonitorWindowMs) g_finished.store(true);
 }
 
@@ -509,6 +533,8 @@ void MainThreadTick() {
     if (g_mainThreadDone.load()) return;
     ApplyLanFlag();
     SkipFirstLaunchProfileSteps();
+    UpdateTrailBlazerState();
+    if (!g_trailBlazerSucceeded) return;
     InstallLocalCredentials();
     CompleteClientConfig();
     TriggerAccountAndStoreFetch();
