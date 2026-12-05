@@ -171,6 +171,7 @@ namespace UnrealSteamEmu {
     static std::string g_customBroadcasts = "";
     static bool g_bypassLicenseCheck = true;
     static std::set<uint32_t> g_unlockedDLCs;
+    static std::vector<std::string> g_serverBrowserRpKeys;
 
     static std::atomic<uint64_t> g_nextAPICall{ 100000ULL };
     static std::atomic<uint32_t> g_nextAuthTicket{ 1 };
@@ -6334,11 +6335,20 @@ namespace UnrealSteamEmu {
                 }
             } catch (...) {}
 
-            // 2. Collect from friends rich presence (Party Animals / generic LAN rooms)
+            // 2. Collect from friends rich presence (registered game/generic LAN room keys)
+            std::vector<std::string> rpKeys = { "refix_room" };
+            {
+                std::lock_guard<std::recursive_mutex> lk(g_emuMutex);
+                for (const auto& k : g_serverBrowserRpKeys) rpKeys.push_back(k);
+            }
             int friendCount = g_steamFriendsInstance.GetFriendCount(k_EFriendFlagImmediate);
             for (int i = 0; i < friendCount; i++) {
                 CSteamID fid = g_steamFriendsInstance.GetFriendByIndex(i, k_EFriendFlagImmediate);
-                const char* val = g_steamFriendsInstance.GetFriendRichPresence(fid, "refix_pa_room");
+                const char* val = nullptr;
+                for (const auto& rk : rpKeys) {
+                    const char* candidate = g_steamFriendsInstance.GetFriendRichPresence(fid, rk.c_str());
+                    if (candidate && *candidate) { val = candidate; break; }
+                }
                 if (val && *val) {
                     bool found = false;
                     for (const auto& existing : q.servers) {
@@ -9849,6 +9859,14 @@ namespace UnrealSteamEmu {
     }
     std::vector<std::pair<uint64_t, std::string>> GetAllFriendsWithRichPresence(const char* pchKey) {
         return g_steamFriendsInstance.GetAllFriendsWithRichPresence(pchKey);
+    }
+    void AddServerBrowserPresenceKey(const char* pchKey) {
+        if (!pchKey || !*pchKey) return;
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        for (const auto& existing : g_serverBrowserRpKeys) {
+            if (existing == pchKey) return;
+        }
+        g_serverBrowserRpKeys.emplace_back(pchKey);
     }
 
     uint64_t Matchmaking_CreateLobby(int eLobbyType, int cMaxMembers) {

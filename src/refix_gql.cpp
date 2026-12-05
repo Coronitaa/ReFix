@@ -1,10 +1,10 @@
-#include "refix_pa_gql.h"
+#include "refix_gql.h"
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
-namespace ReFixPAGql {
+namespace ReFixGql {
 
 namespace {
 
@@ -114,4 +114,4 @@ std::string Success(const std::string& operation, const std::string& dataJson) {
     return "{\"code\":0,\"httpStatus\":200,\"data\":{\"" + operation + "\":" + dataJson + "},\"result\":{\"" + operation + "\":" + dataJson + "},\"message\":\"\"}";
 }
 
-} // namespace ReFixPAGql
+} // namespace ReFixGql

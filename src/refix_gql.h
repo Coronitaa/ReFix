@@ -1,9 +1,8 @@
 #pragma once
 #include <string>
 
-// Minimal JSON / GraphQL text helpers for the Party Animals local backend. The game builds queries with
-// BaseDataClass.BuildMutate/BuildFullQuery: string args are JSON-encoded, numbers/bools are raw tokens.
-namespace ReFixPAGql {
+// Minimal JSON / GraphQL text helpers for local backend handlers.
+namespace ReFixGql {
     // Parses a JSON/GraphQL string literal starting at text[pos] == '"'.
     bool ReadQuoted(const std::string& text, size_t pos, std::string& out, size_t* end = nullptr);
 
@@ -27,6 +26,6 @@ namespace ReFixPAGql {
     // `name: 12` argument as a raw token (number / bool / enum); empty when missing.
     std::string ScalarArg(const std::string& query, const char* name);
 
-    // Successful LambdaResult envelope: {"code":0,...,"result":{"<operation>":<dataJson>}}.
+    // Successful GraphQL/JSON envelope: {"code":0,...,"result":{"<operation>":<dataJson>}}.
     std::string Success(const std::string& operation, const std::string& dataJson);
 }

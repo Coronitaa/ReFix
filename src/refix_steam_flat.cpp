@@ -109,6 +109,13 @@ bool HasSteamUser(HMODULE module) {
 // called SteamAPI_Init on has a user. Prefer ours, otherwise any loaded original that is initialized.
 HMODULE InitializedSteamModule() {
     if (g_hOriginalDll && HasSteamUser(g_hOriginalDll)) return g_hOriginalDll;
+    // Prefer ReFix's own module before scanning (wrappers like SmokeAPI may sit ahead of us in PEB order).
+    HMODULE hSelf = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&InitializedSteamModule, &hSelf) &&
+        hSelf && HasSteamUser(hSelf) && GetProcAddress(hSelf, "SteamInternal_FindOrCreateUserInterface")) {
+        return hSelf;
+    }
     HMODULE modules[1024];
     DWORD needed = 0;
     if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &needed)) return nullptr;

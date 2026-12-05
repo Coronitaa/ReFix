@@ -1,6 +1,7 @@
 # Build output and temp directories
 build/
 build_csgo_mod/
+build_pa_mod/
 deploy/
 pre_release/
 *.zip
@@ -73,6 +74,7 @@ bin/x86/
 bin/steam_api64.dll
 bin/refix_net_test.exe
 bin/refix_csgo.dll
+bin/refix_style_lab.exe
 
 # OAuth client IDs (docs/wiki/cloud-sync-setup.md)
 src/overlay/cloud_keys.local.h

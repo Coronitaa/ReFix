@@ -322,8 +322,8 @@ bool DetectUnity(Location& out) {
     const std::wstring wc = FromUtf8(company), wp = FromUtf8(product);
     out.label = L"Unity_" + Sanitize(wc) + L"_" + Sanitize(wp);
     out.live = low + L"\\" + wc + L"\\" + wp;
-    // Unity has its log open from the first frame; its analytics cache is not a save.
-    out.keepLive = { L"Player.log", L"Player-prev.log", L"output_log.txt", L"Unity", L"sentry-unity.lock", L"*.lock", L"*.log", L"*.tmp", L"Sentry", L"SentryNative", L"eventcache" };
+    // Unity has its log open from the first frame; engine/bundle/audio caches are not saves.
+    out.keepLive = { L"Player.log", L"Player-prev.log", L"output_log.txt", L"Unity", L"BundleCache", L"com.unity.addressables", L"LoginTrackingBackup", L"*.wem", L"*.wem.md5", L"sentry-unity.lock", L"*.lock", L"*.log", L"*.tmp", L"Sentry", L"SentryNative", L"eventcache" };
     return true;
 }
 
@@ -1775,7 +1775,7 @@ static void HookExport(const char* name, void* hookFn, void** trueFn) {
     if (target) {
         MH_STATUS st = MH_CreateHook(target, hookFn, trueFn);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
-            MH_EnableHook(target);
+            MH_QueueEnableHook(target);
         }
     }
 }
@@ -1788,7 +1788,7 @@ static void HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
     if (pKb && hookKb && trueKb) {
         MH_STATUS st = MH_CreateHook(pKb, hookKb, trueKb);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
-            MH_EnableHook(pKb);
+            MH_QueueEnableHook(pKb);
         } else {
             ReFixLog("[Saves] HookRegDualExport kb %s failed (st=%d)", name, (int)st);
         }
@@ -1796,7 +1796,7 @@ static void HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
     if (pAdv && pAdv != pKb && hookAdv && trueAdv) {
         MH_STATUS st = MH_CreateHook(pAdv, hookAdv, trueAdv);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
-            MH_EnableHook(pAdv);
+            MH_QueueEnableHook(pAdv);
         } else {
             ReFixLog("[Saves] HookRegDualExport adv %s failed (st=%d)", name, (int)st);
         }
@@ -2466,6 +2466,7 @@ void InstallFileSystemHooks() {
     HOOK_REG(RegCloseKey);
 #undef HOOK_REG
 
+    MH_ApplyQueued();
     g_hooksInstalled = true;
     ReFixLog("[Saves] Multi-instance filesystem redirection hooks installed successfully");
 }

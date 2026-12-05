@@ -48,7 +48,20 @@ namespace ReFixIL2CPPScene {
     bool InvokeStaticBoolGetter(void* klass, const char* methodName, bool* out);
 
     // Native code pointer of klass::methodName with argc parameters (nullptr if missing / not compiled).
+    // Strips leading padding/trap bytes (0xCC/0x90/0xFA) so HybridCLR/IL2CPP trampolines hook safely.
     void* GetMethodCode(void* klass, const char* methodName, int argc);
+    void* ResolveRealCodePointer(void* pCode);
+    void* FindMethod(void* klass, const char* methodName, int argc);
+    void* GetMethodCodeFromMethod(void* method);
+    void* ResolveConcreteMethod(void* obj, void* intfMethod, void* fallbackKlass, const char* methodName);
+    bool IsCodeUniqueInClass(void* klass, void* method);
+    void* GetObjectClass(void* obj);
+    bool SetObjectActive(void* unityObj, bool active);
+    bool ReadArrayObjects(void* arr, void** outItems, size_t maxItems, size_t* outCount);
+    void* InvokeMethod(void* method, void* obj, void** params, void** exc);
+    void* ThreadAttach();
+    void ThreadDetach(void* threadHandle);
+    uint32_t GcHandleNew(void* obj, bool pinned);
 
     // UTF-8 text of a System.String; other objects as "<Namespace.Class> " + ToString().
     std::string ObjectToDisplayString(void* obj);

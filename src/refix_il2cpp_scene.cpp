@@ -51,6 +51,9 @@ struct Api {
     int (*field_get_flags)(void*) = nullptr;
     void* (*string_new)(const char*) = nullptr;
     uint32_t (*gchandle_new)(void*, bool) = nullptr;
+    void* (*object_get_virtual_method)(void*, void*) = nullptr;
+    void* (*class_get_methods)(void*, void**) = nullptr;
+    const char* (*method_get_name)(void*) = nullptr;
     bool ready = false;
 };
 
@@ -92,6 +95,9 @@ const Api* GetApi() {
         Resolve(ga, g_api.field_get_flags, "il2cpp_field_get_flags");
         Resolve(ga, g_api.string_new, "il2cpp_string_new");
         Resolve(ga, g_api.gchandle_new, "il2cpp_gchandle_new");
+        Resolve(ga, g_api.object_get_virtual_method, "il2cpp_object_get_virtual_method");
+        Resolve(ga, g_api.class_get_methods, "il2cpp_class_get_methods");
+        Resolve(ga, g_api.method_get_name, "il2cpp_method_get_name");
         g_api.ready = g_api.domain_get && g_api.thread_attach && g_api.domain_get_assemblies &&
                       g_api.assembly_get_image && g_api.class_from_name && g_api.class_get_method_from_name &&
                       g_api.runtime_invoke && g_api.object_get_class && g_api.class_get_name &&
@@ -538,12 +544,142 @@ bool InvokeStaticBoolGetter(void* klass, const char* methodName, bool* out) {
     return true;
 }
 
-void* GetMethodCode(void* klass, const char* methodName, int argc) {
+void* ResolveRealCodePointer(void* pCode) {
+    if (!pCode) return nullptr;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(pCode);
+    for (int i = 0; i < 32; i++) {
+        if (p[i] != 0xCC && p[i] != 0x90 && p[i] != 0xFA) {
+            return const_cast<uint8_t*>(p + i);
+        }
+    }
+    return pCode;
+}
+
+void* FindMethod(void* klass, const char* methodName, int argc) {
     const Api* api = GetApi();
     ScopedAttach il2cppAttach(api);
-    if (!api || !klass) return nullptr;
-    void* method = api->class_get_method_from_name(klass, methodName, argc);
-    return method ? *reinterpret_cast<void**>(method) : nullptr;
+    if (!api || !klass || !methodName) return nullptr;
+    if (argc >= 0) return api->class_get_method_from_name(klass, methodName, argc);
+    if (api->class_get_methods && api->method_get_name) {
+        void* iter = nullptr;
+        while (void* m = api->class_get_methods(klass, &iter)) {
+            const char* n = api->method_get_name(m);
+            if (n && std::strcmp(n, methodName) == 0) return m;
+        }
+    }
+    for (int a = 0; a <= 8; a++) {
+        if (void* m = api->class_get_method_from_name(klass, methodName, a)) return m;
+    }
+    return nullptr;
+}
+
+void* GetMethodCodeFromMethod(void* method) {
+    if (!method) return nullptr;
+    void* pCode = nullptr;
+    if (!SafeReadPtr(method, &pCode)) return nullptr;
+    return ResolveRealCodePointer(pCode);
+}
+
+void* GetMethodCode(void* klass, const char* methodName, int argc) {
+    void* method = FindMethod(klass, methodName, argc);
+    return GetMethodCodeFromMethod(method);
+}
+
+void* ResolveConcreteMethod(void* obj, void* intfMethod, void* fallbackKlass, const char* methodName) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api) return intfMethod;
+    if (obj && intfMethod && api->object_get_virtual_method) {
+        if (void* virt = api->object_get_virtual_method(obj, intfMethod)) return virt;
+    }
+    void* objKlass = (obj && api->object_get_class) ? api->object_get_class(obj) : nullptr;
+    void* candidates[2] = { objKlass, fallbackKlass };
+    for (void* klass : candidates) {
+        if (!klass || !api->class_get_methods || !api->method_get_name || !methodName) continue;
+        void* iter = nullptr;
+        while (void* m = api->class_get_methods(klass, &iter)) {
+            const char* n = api->method_get_name(m);
+            if (n && (std::strcmp(n, methodName) == 0 || std::strstr(n, methodName) != nullptr)) return m;
+        }
+    }
+    return intfMethod;
+}
+
+bool IsCodeUniqueInClass(void* klass, void* method) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api || !klass || !method || !api->class_get_methods) return false;
+    void* targetCode = GetMethodCodeFromMethod(method);
+    if (!targetCode) return false;
+    void* iter = nullptr;
+    while (void* m = api->class_get_methods(klass, &iter)) {
+        if (m != method && GetMethodCodeFromMethod(m) == targetCode) return false;
+    }
+    return true;
+}
+
+void* GetObjectClass(void* obj) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    return (api && obj && api->object_get_class) ? api->object_get_class(obj) : nullptr;
+}
+
+bool SetObjectActive(void* unityObj, bool active) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api || !unityObj) return false;
+    void* go = CallObject(api, unityObj, "get_gameObject");
+    if (!go) go = unityObj;
+    return CallSetter(api, go, "SetActive", active);
+}
+
+bool ReadArrayObjects(void* arr, void** outItems, size_t maxItems, size_t* outCount) {
+    if (outCount) *outCount = 0;
+    if (!arr || !outItems || maxItems == 0) return false;
+    std::vector<void*> items = ReadObjectArray(arr);
+    size_t n = (items.size() < maxItems) ? items.size() : maxItems;
+    for (size_t i = 0; i < n; ++i) outItems[i] = items[i];
+    if (outCount) *outCount = n;
+    return true;
+}
+
+static void* InvokeMethodSeh(decltype(Api::runtime_invoke) fn, void* method, void* obj, void** params, void** exc) {
+    void* localExc = nullptr;
+    void* res = nullptr;
+    __try {
+        res = fn(method, obj, params, &localExc);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (exc) *exc = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+        return nullptr;
+    }
+    if (exc) *exc = localExc;
+    return res;
+}
+
+void* InvokeMethod(void* method, void* obj, void** params, void** exc) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api || !method || !*reinterpret_cast<void**>(method)) return nullptr;
+    return InvokeMethodSeh(api->runtime_invoke, method, obj, params, exc);
+}
+
+void* ThreadAttach() {
+    const Api* api = GetApi();
+    if (!api || !api->domain_get || !api->thread_attach) return nullptr;
+    if (api->thread_current && api->thread_current()) return nullptr;
+    void* domain = api->domain_get();
+    return domain ? api->thread_attach(domain) : nullptr;
+}
+
+void ThreadDetach(void* threadHandle) {
+    const Api* api = GetApi();
+    if (api && api->thread_detach && threadHandle) api->thread_detach(threadHandle);
+}
+
+uint32_t GcHandleNew(void* obj, bool pinned) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    return (api && api->gchandle_new && obj) ? api->gchandle_new(obj, pinned) : 0;
 }
 
 std::string ObjectToDisplayString(void* obj) {

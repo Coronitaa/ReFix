@@ -223,6 +223,7 @@ namespace UnrealSteamEmu {
     int GetFriendRichPresenceKeyCount(uint64_t steamIDFriend);
     const char* GetFriendRichPresenceKeyByIndex(uint64_t steamIDFriend, int iKey);
     std::vector<std::pair<uint64_t, std::string>> GetAllFriendsWithRichPresence(const char* pchKey);
+    void AddServerBrowserPresenceKey(const char* pchKey);
 
     // Network isolation runtime verification
     uint64_t GetBlockedEgressCount();

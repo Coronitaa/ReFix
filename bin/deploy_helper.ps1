@@ -759,7 +759,7 @@ if (-not $script:hasRealSteamDll) {
 # Detect if game is 32-bit (x86) before adding ExeDir fallback.
 $isX86Game = $null
 $gameExesInDir = Get-ChildItem -LiteralPath $ExeDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notlike "*UnityCrashHandler*" -and $_.Name -notlike "*crashpad*" -and $_.Name -notlike "*EOSBootstrapper*" -and $_.Name -notlike "*gamelaunchhelper*" }
+    Where-Object { $_.Name -notlike "*UnityCrashHandler*" -and $_.Name -notlike "*crashpad*" -and $_.Name -notlike "*EOSBootstrapper*" -and $_.Name -notlike "*gamelaunchhelper*" -and $_.Name -notlike "*.steamstub.exe" -and $_.Name -notlike "*.unpacked.exe" -and $_.Name -notlike "*.original.exe" }
 
 $candidateExes = @()
 $mainExe = $gameExesInDir | Where-Object { $_.Name -like "*$GameName*" } | Select-Object -First 1
@@ -1536,7 +1536,7 @@ unlock_all=$unlockAllDlcStr
     $fwHelperBat = Join-Path $refixFwDir "Configure_LAN_Firewall.bat"
     $fwGameExe = ""
     $exeLeafCandidate = Get-ChildItem -Path $ExeDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|F10\.exe|EOSBootstrapper|gamelaunchhelper)" } |
+        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|F10\.exe|EOSBootstrapper|gamelaunchhelper|\.steamstub\.exe$|\.unpacked\.exe$|\.original\.exe$)" } |
         Sort-Object Length -Descending | Select-Object -First 1
     if ($exeLeafCandidate) { $fwGameExe = $exeLeafCandidate.FullName }
     $fwBatLines = @(
@@ -2856,6 +2856,117 @@ if ("$PortableRuntime".Trim() -match '^(?i:n|no|false|0|off)$') {
 } else {
     try { Install-BundledDirectXRuntime -GameDir $TargetDir -ExeFolder $ExeDir -IsX86 ([bool]$isX86Game) }
     catch { Write-Host "  [WARN] Could not extract the bundled DirectX runtime: $_" -ForegroundColor Yellow }
+}
+
+function Remove-SteamStubProtection {
+    param([string]$Directory)
+    if (-not $Directory -or -not (Test-Path -LiteralPath $Directory)) { return }
+
+    $candidates = Get-ChildItem -LiteralPath $Directory -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Name -notmatch "(?i)(UnityCrashHandler|crashpad|EOSBootstrapper|gamelaunchhelper|refix_|\.(steamstub|unpacked|original)\.exe$)"
+        }
+
+    foreach ($exe in $candidates) {
+        try {
+            $bytes = [IO.File]::ReadAllBytes($exe.FullName)
+            if ($bytes.Length -lt 0x200 -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { continue }
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($peOff -lt 0 -or ($peOff + 0x108) -gt $bytes.Length) { continue }
+            if ([BitConverter]::ToUInt32($bytes, $peOff) -ne 0x00004550) { continue }
+            # Valve SteamStub v3.1 x64 (.bind) payload header sits 0x100 bytes before EntryPoint.
+            if ([BitConverter]::ToUInt16($bytes, $peOff + 4) -ne 0x8664) { continue }
+            if ([BitConverter]::ToUInt16($bytes, $peOff + 24) -ne 0x020B) { continue }
+
+            $epRva = [BitConverter]::ToUInt32($bytes, $peOff + 0x28)
+            $numSec = [BitConverter]::ToUInt16($bytes, $peOff + 6)
+            $optSz = [BitConverter]::ToUInt16($bytes, $peOff + 20)
+            $secBase = $peOff + 24 + $optSz
+            if (($secBase + $numSec * 40) -gt $bytes.Length) { continue }
+
+            $secs = @()
+            $epSec = $null
+            for ($i = 0; $i -lt $numSec; $i++) {
+                $o = $secBase + $i * 40
+                $secName = [Text.Encoding]::ASCII.GetString($bytes, $o, 8).TrimEnd([char]0)
+                $vSz = [BitConverter]::ToUInt32($bytes, $o + 8)
+                $va = [BitConverter]::ToUInt32($bytes, $o + 12)
+                $rawSz = [BitConverter]::ToUInt32($bytes, $o + 16)
+                $rawPtr = [BitConverter]::ToUInt32($bytes, $o + 20)
+                $secObj = [pscustomobject]@{ Name = $secName; VA = $va; VSz = $vSz; RawPtr = $rawPtr; RawSz = $rawSz }
+                $secs += $secObj
+                if ($epRva -ge $va -and $epRva -lt ($va + $vSz)) { $epSec = $secObj }
+            }
+            if ($null -eq $epSec -or $epSec.Name -ne ".bind") { continue }
+
+            $epOff = $epSec.RawPtr + ($epRva - $epSec.VA)
+            if ($epOff -lt 0x100 -or $epOff -gt $bytes.Length) { continue }
+            $hdrOff = $epOff - 0x100
+
+            $dec = New-Object byte[] 256
+            [Array]::Copy($bytes, $hdrOff, $dec, 0, 4)
+            for ($i = 4; $i -lt 256; $i += 4) {
+                $v = [BitConverter]::ToUInt32($bytes, $hdrOff + $i) -bxor [BitConverter]::ToUInt32($bytes, $hdrOff + $i - 4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$v), 0, $dec, $i, 4)
+            }
+            if ([BitConverter]::ToUInt32($dec, 0x14) -ne 0xC0DEC0DFL) { continue }
+
+            $oep = [BitConverter]::ToUInt64($dec, 0x30)
+            if ($oep -eq 0 -or $oep -gt 0xFFFFFFFFL) { continue }
+            $oepSec = $secs | Where-Object { $oep -ge $_.VA -and $oep -lt ($_.VA + $_.VSz) } | Select-Object -First 1
+            if ($null -eq $oepSec -or $oepSec.Name -eq ".bind") { continue }
+
+            $textRva = [BitConverter]::ToUInt64($dec, 0x58)
+            $textSz = [BitConverter]::ToUInt64($dec, 0x60)
+            if ($textSz -gt 0) {
+                if (($textSz % 16) -ne 0 -or $textSz -lt 16) { continue }
+                $textSec = $secs | Where-Object { $textRva -ge $_.VA -and $textRva -lt ($_.VA + $_.VSz) } | Select-Object -First 1
+                if ($null -eq $textSec) { continue }
+                $textOff = $textSec.RawPtr + ($textRva - $textSec.VA)
+                if (($textOff + $textSz) -gt $bytes.Length) { continue }
+
+                $aesKey = New-Object byte[] 32
+                $aesIv = New-Object byte[] 16
+                $stolen = New-Object byte[] 16
+                [Array]::Copy($dec, 0x68, $aesKey, 0, 32)
+                [Array]::Copy($dec, 0x88, $aesIv, 0, 16)
+                [Array]::Copy($dec, 0x98, $stolen, 0, 16)
+
+                $aes = [Security.Cryptography.Aes]::Create()
+                try {
+                    $aes.Key = $aesKey
+                    $aes.Padding = [Security.Cryptography.PaddingMode]::None
+                    $aes.Mode = [Security.Cryptography.CipherMode]::ECB
+                    $decIv = $aes.CreateDecryptor().TransformFinalBlock($aesIv, 0, 16)
+                    $aes.Mode = [Security.Cryptography.CipherMode]::CBC
+                    $aes.IV = $decIv
+
+                    $cipherBuf = New-Object byte[] $textSz
+                    [Array]::Copy($stolen, 0, $cipherBuf, 0, 16)
+                    [Array]::Copy($bytes, $textOff, $cipherBuf, 16, $textSz - 16)
+                    $plainText = $aes.CreateDecryptor().TransformFinalBlock($cipherBuf, 0, $cipherBuf.Length)
+                    [Array]::Copy($plainText, 0, $bytes, $textOff, $textSz)
+                } finally {
+                    $aes.Dispose()
+                }
+            }
+
+            [Array]::Copy([BitConverter]::GetBytes([uint32]$oep), 0, $bytes, $peOff + 0x28, 4)
+
+            $backupPath = "$($exe.FullName).steamstub.exe"
+            if (-not (Test-Path -LiteralPath $backupPath)) {
+                Copy-Item -LiteralPath $exe.FullName -Destination $backupPath -Force -ErrorAction Stop
+            }
+            [IO.File]::WriteAllBytes($exe.FullName, $bytes)
+            Write-Host ("  [OK] Unpacked Valve SteamStub v3.1 (.bind) on {0} (OEP=0x{1:X}, backup: {2})" -f $exe.Name, [uint32]$oep, (Split-Path $backupPath -Leaf)) -ForegroundColor Green
+        } catch {
+            Write-Host ("  [WARN] Could not inspect/unpack SteamStub on {0}: {1}" -f $exe.Name, $_) -ForegroundColor Yellow
+        }
+    }
+}
+
+if ($OnlineMode -in @("goldberg", "offline", "lan", "mixed")) {
+    Remove-SteamStubProtection -Directory $ExeDir
 }
 
 Install-GameMods

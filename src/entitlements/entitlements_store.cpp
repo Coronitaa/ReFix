@@ -83,4 +83,13 @@ void EntitlementsStore::AuthorizeMicroTxn(uint64_t order_id, bool authorized) {
     UnrealSteamEmu::AuthorizeMicroTxn(UnrealSteamEmu::GetAppID(), order_id, authorized);
 }
 
+void EntitlementsStore::PromptMicroTxn(uint32_t app_id, uint64_t order_id, const char* name, const char* description, void (*callback)(bool approved, void* user_data), void* user_data) {
+    uint32_t resolvedApp = app_id ? app_id : UnrealSteamEmu::GetAppID();
+    std::string itemName = name ? name : "Item";
+    std::string itemDesc = description ? description : "";
+    ReFixOverlay::PromptPurchase(resolvedApp, order_id, itemName, itemDesc, true, [callback, user_data](bool approved) {
+        if (callback) callback(approved, user_data);
+    });
+}
+
 } // namespace refix::entitlements

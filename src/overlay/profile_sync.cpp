@@ -86,6 +86,9 @@ bool IsVolatileSyncEntry(const std::wstring& n, bool isDir) {
                _wcsicmp(n.c_str(), L"CrashDumps") == 0 ||
                _wcsicmp(n.c_str(), L"eventcache") == 0 ||
                _wcsicmp(n.c_str(), L"Unity") == 0 ||
+               _wcsicmp(n.c_str(), L"BundleCache") == 0 ||
+               _wcsicmp(n.c_str(), L"com.unity.addressables") == 0 ||
+               _wcsicmp(n.c_str(), L"LoginTrackingBackup") == 0 ||
                _wcsicmp(n.c_str(), L"ShaderCache") == 0 ||
                _wcsicmp(n.c_str(), L"RfsCache") == 0 ||
                _wcsicmp(n.c_str(), L"RfsPlayerCache") == 0;
@@ -98,13 +101,17 @@ bool IsVolatileSyncEntry(const std::wstring& n, bool isDir) {
         _wcsicmp(n.c_str(), L"output_log.txt") == 0) {
         return true;
     }
+    if (n.size() > 8 && _wcsicmp(n.c_str() + n.size() - 8, L".wem.md5") == 0) {
+        return true;
+    }
     const size_t dot = n.find_last_of(L'.');
     if (dot != std::wstring::npos) {
         const std::wstring ext = n.substr(dot);
         if (_wcsicmp(ext.c_str(), L".log") == 0 ||
             _wcsicmp(ext.c_str(), L".tmp") == 0 ||
             _wcsicmp(ext.c_str(), L".lock") == 0 ||
-            _wcsicmp(ext.c_str(), L".dmp") == 0) {
+            _wcsicmp(ext.c_str(), L".dmp") == 0 ||
+            _wcsicmp(ext.c_str(), L".wem") == 0) {
             return true;
         }
     }
