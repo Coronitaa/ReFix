@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "refix.partyanimals.lan_overhaul",
+  "name": "Party Animals LAN & Store Overhaul",
+  "version": "1.0.0",
+  "author": "ReFix Official",
+  "author_pubkey": "00306210b98e23fd0699179bb38ab8d1ed58498e5569abc95652cd53caaec9c9",
+  "execution_tier": "native",
+  "entrypoint": "pa_mod.dll",
+  "phase": "OnSteamApiInit",
+  "priority": 100,
+  "target_games": [
+    {
+      "app_id": 1260320,
+      "exe_name": "PartyAnimals.exe",
+      "engine": "Unity"
+    }
+  ],
+  "capabilities": [],
+  "files": {
+    "pa_mod.dll": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}
