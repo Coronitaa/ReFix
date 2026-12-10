@@ -1,6 +1,6 @@
 # ReFix
 
-[![Release](https://img.shields.io/badge/version-v2.7.1-blue.svg)](https://github.com/Coronitaa/ReFix/releases/tag/v2.7.1)
+[![Release](https://img.shields.io/badge/version-v2.7.2-blue.svg)](https://github.com/Coronitaa/ReFix/releases/tag/v2.7.2)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20x86%20%7C%20Proton-lightgrey.svg)](https://github.com/Coronitaa/ReFix)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
@@ -10,16 +10,14 @@ On top of that it adds an in-game overlay, separate player profiles with their o
 
 ---
 
-## Responsible use / Uso responsable
+## Responsible use
 
-**Use ReFix only with games you own a licence for, on any platform.** Crossplay is the point: you own the game on Steam, a friend owns it on Epic, and you want to play together.
+**Use ReFix only with games you own a licence for, on any platform.** Crossplay is the point: you own the game on Steam, a friend owns it on EpicGames or Xbox, and you want to play together.
 
-- ReFix is not affiliated with, endorsed by or sponsored by Valve, Epic Games, or any game publisher. Steam and Epic are trademarks of their owners.
+- ReFix is not affiliated with, endorsed by or sponsored by Valve, Epic Games, Microsoft, or any game publisher. Steam,  Xbox and Epic are trademarks of their owners.
 - ReFix gives you no way around buying a game, and we give no support for doing that. Requests for it will be closed.
 - The authors are not responsible for how you use this software, or for bans, data loss or other consequences in the games you run it with.
 - Do not use it against anti-cheat systems or to affect players who did not choose to play with you.
-
-Usa ReFix solo con juegos de los que tengas licencia, en cualquier plataforma. No es una herramienta para saltarse compras y no damos soporte para eso.
 
 ---
 
