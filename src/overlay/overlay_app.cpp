@@ -58,6 +58,46 @@ void CopyToClipboardUtf8(const std::string& utf8) {
     CloseClipboard();
 }
 
+std::string ExtractInviteRoomCode(const std::string& connect) {
+    if (connect.empty()) return {};
+    size_t start = 0;
+    while (start < connect.size() && (connect[start] == ' ' || connect[start] == '\t')) ++start;
+    size_t end = connect.size();
+    while (end > start && (connect[end - 1] == ' ' || connect[end - 1] == '\t')) --end;
+    const std::string trimmed = connect.substr(start, end - start);
+    if (trimmed.empty()) return {};
+
+    auto startsWithNoCase = [&](const char* prefix, std::string& rest) -> bool {
+        const size_t plen = std::strlen(prefix);
+        if (trimmed.size() <= plen) return false;
+        for (size_t i = 0; i < plen; ++i) {
+            if (std::tolower((unsigned char)trimmed[i]) != std::tolower((unsigned char)prefix[i])) return false;
+        }
+        rest = trimmed.substr(plen);
+        return !rest.empty();
+    };
+
+    std::string rest;
+    if (startsWithNoCase("refix_photon:", rest) ||
+        startsWithNoCase("refix_room:", rest) ||
+        startsWithNoCase("room:", rest) ||
+        startsWithNoCase("code:", rest)) {
+        return rest;
+    }
+
+    if (trimmed.size() >= 4 && trimmed.size() <= 16 && trimmed[0] != '-' && trimmed[0] != '+') {
+        bool validCode = true;
+        for (unsigned char c : trimmed) {
+            if (!(std::isalnum(c) || c == '-' || c == '_')) {
+                validCode = false;
+                break;
+            }
+        }
+        if (validCode) return trimmed;
+    }
+    return {};
+}
+
 std::wstring ApplyDisplayModeToCommandLine(const std::wstring& originalCmd) {
     const auto& s = settings::Get();
     std::wstring cmd = originalCmd;
@@ -638,8 +678,32 @@ void App::Frame(const host::GameWindow& game, ImVec2 viewport) {
                     steamlink::ProbeLicenses(appId_, bs.customAppId);
                 }
             }
+            if (!settings::IsBridgeOwner()) {
+                bool promoted = false;
+                if (settings::TryClaimBridgeOwnership(&promoted) && promoted) {
+                    const settings::BridgeSettings bs = settings::GetBridgeSettings();
+                    const uint32_t selected = settings::EffectiveBridgeAppId(appId_);
+                    const steamlink::LicenseProbe probe = steamlink::GetLicenseProbe();
+                    const bool owned = (selected == 480) ||
+                        (probe.done && !probe.probing && probe.steamSignedIn &&
+                         ((selected == appId_ && probe.currentGameOwned) ||
+                          (selected == bs.customAppId && probe.customAppOwned)));
+                    const uint32_t nextMask = (owned && selected != 0 && selected != 480) ? selected : 0;
+                    settings::SetOfficialServersActive(false);
+                    steamlink::SetBridgeAppId(480);
+                    steamlink::SetMaskAppId(nextMask);
+                    ReFixLog("[Overlay] Bridge ownership promoted to this instance (mask=%u, official=off)",
+                             nextMask);
+                    if (nextMask != 0) {
+                        ShowInfo(
+                            i18n::T("Bridge slot acquired", "Control de puente adquirido"),
+                            i18n::T("Spacewar (480) + selected game mask active. Official servers stay disabled for promoted instances.",
+                                    "Spacewar (480) + máscara del juego activa. Los servidores oficiales quedan desactivados en instancias promovidas."));
+                    }
+                }
+            }
             const settings::BridgeSettings bs = settings::GetBridgeSettings();
-            const uint32_t curBridge = settings::EffectiveBridgeAppId(appId_);
+            const uint32_t curBridge = settings::IsBridgeOwner() ? settings::EffectiveBridgeAppId(appId_) : 480u;
             if (curBridge != 480) {
                 const steamlink::LicenseProbe probe = steamlink::GetLicenseProbe();
                 if (probe.done && !probe.probing && probe.steamSignedIn) {
@@ -796,25 +860,19 @@ void App::Join(const net::RemotePlayer& p) {
         }
     } else if (!p.connect.empty()) {
         constexpr const char* kPhotonPrefix = "refix_photon:";
-        if (p.connect.rfind(kPhotonPrefix, 0) == 0) {
-            const std::string roomCode = p.connect.substr(strlen(kPhotonPrefix));
-            if (!roomCode.empty()) {
-                ReFixPhotonP2P::RegisterRoomHost(roomCode, p.steamId);
-                GameRichPresenceJoinRequested_t cb = {};
-                cb.m_steamIDFriend = CSteamID(p.steamId);
-                strncpy_s(cb.m_rgchConnect, roomCode.c_str(), _TRUNCATE);
-                UnrealSteamEmu::PostCallback(GameRichPresenceJoinRequested_t::k_iCallback, &cb, sizeof(cb));
-                if (!UnrealSteamEmu::HasClientCallback(GameRichPresenceJoinRequested_t::k_iCallback)) {
-                    CopyToClipboardUtf8(roomCode);
-                    ShowInfo(i18n::T("Room code copied", "Código de sala copiado"),
-                             std::string(i18n::T("Paste it in Join Room: ", "Pégalo en Unirse a sala: ")) + roomCode);
-                }
-            }
-        } else {
-            GameRichPresenceJoinRequested_t cb = {};
-            cb.m_steamIDFriend = CSteamID(p.steamId);
-            strncpy_s(cb.m_rgchConnect, p.connect.c_str(), _TRUNCATE);
-            UnrealSteamEmu::PostCallback(GameRichPresenceJoinRequested_t::k_iCallback, &cb, sizeof(cb));
+        const std::string roomCode = ExtractInviteRoomCode(p.connect);
+        if (p.connect.rfind(kPhotonPrefix, 0) == 0 && !roomCode.empty()) {
+            ReFixPhotonP2P::RegisterRoomHost(roomCode, p.steamId);
+        }
+        const std::string& connectPayload = roomCode.empty() ? p.connect : roomCode;
+        GameRichPresenceJoinRequested_t cb = {};
+        cb.m_steamIDFriend = CSteamID(p.steamId);
+        strncpy_s(cb.m_rgchConnect, connectPayload.c_str(), _TRUNCATE);
+        UnrealSteamEmu::PostCallback(GameRichPresenceJoinRequested_t::k_iCallback, &cb, sizeof(cb));
+        if (!roomCode.empty()) {
+            CopyToClipboardUtf8(roomCode);
+            ShowInfo(i18n::T("Room code copied", "Código de sala copiado"),
+                     std::string(i18n::T("Paste it in Join Room: ", "Pégalo en Unirse a sala: ")) + roomCode);
         }
     } else if (p.ip != 0) {
         // Direct IP connect without rich presence connect string: queue to main thread (satisfies R5)

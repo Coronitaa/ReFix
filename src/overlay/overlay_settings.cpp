@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <string>
 
 namespace refix::overlay::settings {
@@ -412,6 +413,11 @@ std::wstring BridgeSectionForGame() {
 }
 
 std::atomic<bool> g_officialServersActive{ false };
+std::mutex g_bridgeMutexLock;
+HANDLE g_bridgeOwnerMutex = nullptr;
+std::atomic<bool> g_bridgeOwned{ false };
+std::atomic<bool> g_wasNonOwner{ false };
+std::atomic<bool> g_officialAllowedForInstance{ true };
 
 } // namespace
 
@@ -451,6 +457,55 @@ uint32_t EffectiveBridgeAppId(uint32_t currentGameAppId) {
     if (b.mode == BridgeMode::CurrentGame && currentGameAppId != 0) return currentGameAppId;
     if (b.mode == BridgeMode::Custom && b.customAppId != 0) return b.customAppId;
     return 480;
+}
+
+bool TryClaimBridgeOwnership(bool* outPromotedFromWait) {
+    if (outPromotedFromWait) *outPromotedFromWait = false;
+    if (g_bridgeOwned.load(std::memory_order_acquire)) return true;
+
+    std::lock_guard<std::mutex> lock(g_bridgeMutexLock);
+    if (g_bridgeOwned.load(std::memory_order_relaxed)) return true;
+    if (!g_bridgeOwnerMutex) {
+        g_bridgeOwnerMutex = CreateMutexW(nullptr, FALSE, L"Local\\ReFix_BridgeOwner_Mutex");
+    }
+    if (!g_bridgeOwnerMutex) {
+        // Fallback: if OS mutex creation fails, do not block primary bridge behavior.
+        g_bridgeOwned.store(true, std::memory_order_release);
+        return true;
+    }
+    const DWORD wr = WaitForSingleObject(g_bridgeOwnerMutex, 0);
+    if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED) {
+        const bool promoted = g_wasNonOwner.load(std::memory_order_acquire);
+        if (promoted) {
+            g_officialAllowedForInstance.store(false, std::memory_order_release);
+        }
+        g_bridgeOwned.store(true, std::memory_order_release);
+        if (outPromotedFromWait) *outPromotedFromWait = promoted;
+        return true;
+    }
+    g_wasNonOwner.store(true, std::memory_order_release);
+    g_officialAllowedForInstance.store(false, std::memory_order_release);
+    return false;
+}
+
+bool IsBridgeOwner() {
+    return g_bridgeOwned.load(std::memory_order_acquire);
+}
+
+bool IsOfficialServersAllowedForInstance() {
+    return g_bridgeOwned.load(std::memory_order_acquire) &&
+           g_officialAllowedForInstance.load(std::memory_order_acquire);
+}
+
+void ReleaseBridgeOwnership() {
+    std::lock_guard<std::mutex> lock(g_bridgeMutexLock);
+    if (g_bridgeOwnerMutex) {
+        if (g_bridgeOwned.exchange(false, std::memory_order_acq_rel)) {
+            ReleaseMutex(g_bridgeOwnerMutex);
+        }
+        CloseHandle(g_bridgeOwnerMutex);
+        g_bridgeOwnerMutex = nullptr;
+    }
 }
 
 bool BlockReflexEarly(bool iniDefault) {

@@ -74,8 +74,9 @@ bin/steam_api64.dll
 bin/refix_net_test.exe
 bin/refix_csgo.dll
 
-# OAuth client IDs (docs/wiki/cloud-sync-setup.md)
+# OAuth client IDs & BLU worker host (never commit)
 src/overlay/cloud_keys.local.h
+src/overlay/blu_keys.local.h
 # Google OAuth client downloads (secret: never commit)
 client_secret_*.json
 

@@ -1733,6 +1733,8 @@ void App::DrawEmulationSettings() {
 
     // Bridge selection dropdown
     SyncSection(ui::icon::Switch, i18n::T("Steam Online Bridge", "Puente de Steam Online"));
+    const bool bridgeOwner = settings::IsBridgeOwner();
+    const bool officialAllowed = settings::IsOfficialServersAllowedForInstance();
     const bool hasCurrentGameOption = (appId_ != 0 && appId_ != 480);
     const bool curGameLicensed = hasCurrentGameOption && probe.done && probe.steamSignedIn &&
                                  probe.currentGameAppId == appId_ && probe.currentGameOwned;
@@ -1743,7 +1745,9 @@ void App::DrawEmulationSettings() {
     const std::string customMenuLabel = i18n::T("Custom AppID...", "AppID personalizado...");
 
     std::string activeComboLabel;
-    if (s_customModeOpen || bs.mode == settings::BridgeMode::Custom) {
+    if (!bridgeOwner) {
+        activeComboLabel = spacewarLabel;
+    } else if (s_customModeOpen || bs.mode == settings::BridgeMode::Custom) {
         if (bs.mode == settings::BridgeMode::Custom && bs.customAppId != 0) {
             activeComboLabel = std::string(i18n::T("Custom: ", "Personalizado: ")) + std::to_string(bs.customAppId);
         } else {
@@ -1756,9 +1760,11 @@ void App::DrawEmulationSettings() {
     }
 
     auto applyBridge = [&](settings::BridgeSettings nextBs) {
+        if (!bridgeOwner) return;
+        if (!officialAllowed) nextBs.officialServers = false;
         settings::SetBridgeSettings(nextBs);
         const uint32_t nextSelected = settings::EffectiveBridgeAppId(appId_);
-        const bool wantOfficial = hasCurrentGameOption &&
+        const bool wantOfficial = officialAllowed && hasCurrentGameOption &&
                                   nextBs.mode == settings::BridgeMode::CurrentGame &&
                                   nextBs.officialServers;
         if (wantOfficial != settings::IsOfficialServersActive()) {
@@ -1805,6 +1811,7 @@ void App::DrawEmulationSettings() {
 
         ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - comboW, p0.y + (h - comboH) * 0.5f));
         ImGui::SetNextItemWidth(comboW);
+        if (!bridgeOwner) ImGui::BeginDisabled(true);
         ImGui::PushID("bridge_combo");
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
@@ -1862,6 +1869,7 @@ void App::DrawEmulationSettings() {
         ImGui::PopStyleVar(3);
         ImGui::PopStyleColor(8);
         ImGui::PopID();
+        if (!bridgeOwner) ImGui::EndDisabled();
 
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
         ImGui::Dummy(ImVec2(width, ui::S(kRowGap)));
@@ -1961,13 +1969,23 @@ void App::DrawEmulationSettings() {
         ImGui::Dummy(ImVec2(w, ui::S(kRowGap)));
     }
 
-    if (hasCurrentGameOption && bs.mode == settings::BridgeMode::CurrentGame) {
-        bool official = bs.officialServers;
+    if (!bridgeOwner) {
+        ui::TextColored(ui::color::Muted,
+                        i18n::T("Another ReFix instance holds the bridge game slot; using Spacewar (480).",
+                                "Otra instancia de ReFix tiene el control del juego puente; usando Spacewar (480)."));
+        ImGui::Dummy(ImVec2(0, ui::S(kRowGap)));
+    }
+
+    if (bridgeOwner && hasCurrentGameOption && bs.mode == settings::BridgeMode::CurrentGame) {
+        bool official = officialAllowed ? bs.officialServers : false;
         if (SettingRow("official_servers",
                        i18n::T("Play on official servers", "Jugar en servidores oficiales"),
-                       i18n::T("Allows connecting to the game's official servers with your active Steam account.",
-                               "Permite conectarse a los servidores oficiales del juego con tu cuenta activa de Steam."),
-                       &official, true)) {
+                       officialAllowed
+                           ? i18n::T("Allows connecting to the game's official servers with your active Steam account.",
+                                     "Permite conectarse a los servidores oficiales del juego con tu cuenta activa de Steam.")
+                           : i18n::T("Disabled for promoted secondary instances (keeps Spacewar + selected game mask).",
+                                     "Desactivado en instancias secundarias promovidas (mantiene Spacewar + máscara del juego)."),
+                       &official, officialAllowed)) {
             if (official && !bs.officialServers) {
                 g_officialWarnOpen = true;
             } else {

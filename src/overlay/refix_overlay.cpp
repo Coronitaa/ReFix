@@ -239,9 +239,13 @@ void ArmEarly() {
 
 void StartSteamLinkWithBridge(uint32_t appId, bool blockSteamOverlay) {
 #if REFIX_STEAM_LINK
+    bool promoted = false;
+    const bool isOwner = refix::overlay::settings::TryClaimBridgeOwnership(&promoted);
     const refix::overlay::settings::BridgeSettings bs = refix::overlay::settings::GetBridgeSettings();
-    const uint32_t selected = refix::overlay::settings::EffectiveBridgeAppId(appId);
-    const bool official = (appId != 0 && appId != 480 && selected == appId &&
+    const uint32_t selected = isOwner ? refix::overlay::settings::EffectiveBridgeAppId(appId) : 480u;
+    const bool official = (isOwner && !promoted &&
+                           refix::overlay::settings::IsOfficialServersAllowedForInstance() &&
+                           appId != 0 && appId != 480 && selected == appId &&
                            bs.mode == refix::overlay::settings::BridgeMode::CurrentGame && bs.officialServers);
     refix::overlay::settings::SetOfficialServersActive(official);
     if (official) {
@@ -251,6 +255,9 @@ void StartSteamLinkWithBridge(uint32_t appId, bool blockSteamOverlay) {
         // Spacewar (480) stays the base online network while any selected AppID runs alongside as a Steam mask.
         refix::steamlink::SetBridgeAppId(480);
         refix::steamlink::SetMaskAppId((selected != 0 && selected != 480) ? selected : 0);
+    }
+    if (!isOwner) {
+        ReFixLog("[Overlay] Secondary instance detected on PC; keeping Spacewar (480) only");
     }
     refix::steamlink::SetLocalGame(appId);
     refix::steamlink::SetSteamOverlay(!blockSteamOverlay);
@@ -453,6 +460,7 @@ void Shutdown() {
     refix::overlay::App::Get().FlushPlaytime();
     refix::overlay::host::Stop();
 #if REFIX_STEAM_LINK
+    refix::overlay::settings::ReleaseBridgeOwnership();
     refix::steamlink::Disable();
 #endif
     sync::Shutdown();

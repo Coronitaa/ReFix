@@ -106,6 +106,10 @@ void SetBridgeSettings(const BridgeSettings& b);
 uint32_t EffectiveBridgeAppId(uint32_t currentGameAppId);
 bool IsOfficialServersActive();
 void SetOfficialServersActive(bool active);
+bool TryClaimBridgeOwnership(bool* outPromotedFromWait = nullptr);
+bool IsBridgeOwner();
+bool IsOfficialServersAllowedForInstance();
+void ReleaseBridgeOwnership();
 
 // DllMain-safe read of the Reflex setting (no shell APIs): the player's choice, else `iniDefault`.
 bool BlockReflexEarly(bool iniDefault);

@@ -9601,7 +9601,13 @@ namespace UnrealSteamEmu {
         std::string c = g_steamFriendsInstance.LocalRichPresence("connect");
         if (!c.empty()) return c;
         std::string photon = g_steamFriendsInstance.LocalRichPresence("refix_photon_room");
-        return photon.empty() ? std::string() : ("refix_photon:" + photon);
+        if (!photon.empty()) return "refix_photon:" + photon;
+        static const char* kRoomKeys[] = { "room", "room_code", "code", "lobby_code", "join_code" };
+        for (const char* key : kRoomKeys) {
+            std::string val = g_steamFriendsInstance.LocalRichPresence(key);
+            if (!val.empty()) return "refix_room:" + val;
+        }
+        return {};
     }
 
     void Overlay_SetPersonaName(const std::string& name) {
