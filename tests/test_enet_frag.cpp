@@ -12,6 +12,7 @@ namespace {
 
 constexpr uint8_t CT_CONNECT = 2;
 constexpr uint8_t CT_SENDFRAGMENT = 8;
+constexpr uint8_t CT_SENDUNSEQUENCED = 11;
 constexpr uint8_t CT_FRAGMENT_UNSEQUENCED = 15;
 constexpr uint8_t FV_RELIABLE = 1;
 constexpr uint8_t FV_UNRELIABLE_UNSEQUENCED = 2;
@@ -79,14 +80,38 @@ void TestUnreliable1139ByteFragmentation() {
     sender.Tick(100);
     emitted.clear();
 
-    std::string payload(1139, '\0');
+    std::string payload(1150, '\0');
     for (size_t i = 0; i < payload.size(); ++i) payload[i] = (char)((i * 37 + 11) & 0xFF);
 
     sender.SendPayload(payload, false, 3);
     sender.Tick(120);
 
-    assert(emitted.size() == 2);
+    assert(emitted.size() == 1);
     std::vector<uint8_t> cmdTypes, cmdFlags;
+    for (const std::string& d : emitted) InspectCommandTypes(d, cmdTypes, cmdFlags);
+    assert(cmdTypes.size() == 1);
+    assert(cmdTypes[0] == CT_SENDUNSEQUENCED);
+    assert(cmdFlags[0] == FV_UNRELIABLE_UNSEQUENCED);
+
+    for (const std::string& d : emitted) {
+        receiver.OnDatagram((const uint8_t*)d.data(), d.size(), 125);
+    }
+
+    assert(received.size() == 1);
+    assert(received[0].second == false);
+    assert(received[0].first == payload);
+
+    emitted.clear();
+    received.clear();
+    std::string bigPayload(2400, '\0');
+    for (size_t i = 0; i < bigPayload.size(); ++i) bigPayload[i] = (char)((i * 19 + 5) & 0xFF);
+
+    sender.SendPayload(bigPayload, false, 3);
+    sender.Tick(135);
+
+    assert(emitted.size() == 3);
+    cmdTypes.clear();
+    cmdFlags.clear();
     for (const std::string& d : emitted) InspectCommandTypes(d, cmdTypes, cmdFlags);
 
     int unseqFrags = 0;
@@ -97,17 +122,17 @@ void TestUnreliable1139ByteFragmentation() {
             unseqFrags++;
         }
     }
-    assert(unseqFrags == 2);
+    assert(unseqFrags == 3);
 
     // Reverse datagram arrival order to exercise out-of-order reassembly.
     std::reverse(emitted.begin(), emitted.end());
     for (const std::string& d : emitted) {
-        receiver.OnDatagram((const uint8_t*)d.data(), d.size(), 125);
+        receiver.OnDatagram((const uint8_t*)d.data(), d.size(), 145);
     }
 
     assert(received.size() == 1);
     assert(received[0].second == false);
-    assert(received[0].first == payload);
+    assert(received[0].first == bigPayload);
 }
 
 } // namespace

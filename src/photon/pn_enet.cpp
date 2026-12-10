@@ -11,7 +11,8 @@ constexpr uint8_t kControlChannel = 255;
 constexpr size_t kHeaderSize = 12;          // datagram and command header size
 constexpr size_t kFragmentExtra = 20;
 constexpr size_t kMtu = 1200;               // client default MTU
-constexpr size_t kMaxPayload = 1100;        // per command, leaves room for headers
+constexpr size_t kMaxPayload = 1100;        // per reliable command, leaves room for headers
+constexpr size_t kMaxUnsequencedPayload = 1168; // fits single CT_SENDUNSEQUENCED (12+12+4+1168 <= 1200)
 constexpr size_t kVerifyConnectPayload = 32;
 constexpr uint32_t kResendMs = 300;
 constexpr int kMaxSends = 100;              // extended retransmissions before giving up
@@ -216,7 +217,7 @@ void PnEnetConnection::QueueUnsequenced(uint8_t channel, const std::string& payl
 
 void PnEnetConnection::SendPayload(const std::string& message, bool reliable, uint8_t channel) {
     if (m_closed) return;
-    if (!reliable && message.size() <= kMaxPayload) {
+    if (!reliable && message.size() <= kMaxUnsequencedPayload) {
         QueueUnsequenced(channel, message);
         return;
     }
