@@ -13,6 +13,10 @@
 #include <iphlpapi.h>
 #pragma comment(lib, "iphlpapi.lib")
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
 namespace refix::lan {
 
 namespace {
@@ -41,20 +45,95 @@ bool IsLocalHostInterfaceIp(uint32_t ipHostOrder) {
     return std::find(s_localIps.begin(), s_localIps.end(), ipHostOrder) != s_localIps.end();
 }
 
-} // namespace
+void DisableUdpConnReset(SOCKET s) {
+    DWORD bytesReturned = 0;
+    BOOL newBehavior = FALSE;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+             nullptr, 0, &bytesReturned, nullptr, nullptr);
+}
 
-uint32_t ResolveLocalIpv4(std::string* outReason) {
-    // 1. Explicit configuration via environment variable (absolute user priority)
-    char envBuf[128] = {0};
-    if (GetEnvironmentVariableA("REFIX_LAN_INTERFACE_IP", envBuf, sizeof(envBuf)) > 0 ||
-        GetEnvironmentVariableA("REFIX_BIND_IP", envBuf, sizeof(envBuf)) > 0) {
+std::string TrimAscii(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+std::string ReadNetworkIniSetting(const char* key) {
+    std::vector<std::string> iniCandidates;
+    auto pushDirIni = [&](const std::string& dir) {
+        if (!dir.empty()) iniCandidates.push_back(dir + "ReFix.ini");
+    };
+
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&ReadNetworkIniSetting), &hm) && hm) {
+        char modPath[MAX_PATH] = {};
+        if (GetModuleFileNameA(hm, modPath, MAX_PATH) > 0) {
+            std::string dp(modPath);
+            size_t slash = dp.find_last_of("\\/");
+            if (slash != std::string::npos) pushDirIni(dp.substr(0, slash + 1));
+        }
+    }
+
+    char exePath[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        std::string exeDir(exePath);
+        size_t slash = exeDir.find_last_of("\\/");
+        if (slash != std::string::npos) exeDir = exeDir.substr(0, slash + 1);
+        pushDirIni(exeDir);
+        pushDirIni(exeDir + "..\\");
+        pushDirIni(exeDir + "..\\..\\");
+        pushDirIni(exeDir + "..\\..\\..\\");
+    }
+
+    for (const auto& cand : iniCandidates) {
+        if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            char buf[128] = {};
+            GetPrivateProfileStringA("Network", key, "", buf, sizeof(buf), cand.c_str());
+            std::string val = TrimAscii(buf);
+            if (!val.empty()) return val;
+        }
+    }
+    return "";
+}
+
+uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
+                                  std::vector<uint32_t>* outInterfaceBcasts) {
+    if (outPrefixLen) *outPrefixLen = 24;
+    if (outInterfaceBcasts) outInterfaceBcasts->clear();
+
+    // 1. Explicit configuration via environment variable or [Network] LocalIP
+    std::string explicitStr;
+    const char* explicitSource = nullptr;
+    for (const char* envName : { "REFIX_LOCAL_IP", "REFIX_LAN_INTERFACE_IP", "REFIX_BIND_IP", "REFIX_NETWORK_LOCALIP" }) {
+        char envBuf[128] = {0};
+        DWORD n = GetEnvironmentVariableA(envName, envBuf, sizeof(envBuf));
+        if (n > 0 && n < sizeof(envBuf)) {
+            std::string trimmed = TrimAscii(std::string(envBuf, n));
+            if (!trimmed.empty()) {
+                explicitStr = trimmed;
+                explicitSource = envName;
+                break;
+            }
+        }
+    }
+    if (explicitStr.empty()) {
+        std::string iniVal = ReadNetworkIniSetting("LocalIP");
+        if (!iniVal.empty()) {
+            explicitStr = iniVal;
+            explicitSource = "[Network] LocalIP";
+        }
+    }
+
+    uint32_t explicitIpHost = 0;
+    if (!explicitStr.empty()) {
         in_addr parsedAddr{};
-        if (inet_pton(AF_INET, envBuf, &parsedAddr) == 1 && parsedAddr.s_addr != INADDR_NONE && parsedAddr.s_addr != 0) {
-            uint32_t ip = ntohl(parsedAddr.s_addr);
-            std::string reason = std::string("Explicitly configured via environment: ") + envBuf;
-            if (outReason) *outReason = reason;
-            printf("[LanTransport] Interface selected: %s (Reason: %s)\n", envBuf, reason.c_str());
-            return ip;
+        if (inet_pton(AF_INET, explicitStr.c_str(), &parsedAddr) == 1 &&
+            parsedAddr.s_addr != INADDR_NONE && parsedAddr.s_addr != 0) {
+            explicitIpHost = ntohl(parsedAddr.s_addr);
+        } else {
+            printf("[LanTransport] Ignoring invalid %s '%s'\n", explicitSource, explicitStr.c_str());
         }
     }
 
@@ -66,7 +145,7 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
 #ifndef GAA_FLAG_INCLUDE_GATEWAYS
 #define GAA_FLAG_INCLUDE_GATEWAYS 0x0080
 #endif
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+    ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
     DWORD ret = GetAdaptersAddresses(AF_INET, flags, nullptr, pAddresses, &outBufLen);
     if (ret == ERROR_BUFFER_OVERFLOW) {
         buffer.resize(outBufLen);
@@ -76,12 +155,15 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
 
     struct Candidate {
         uint32_t ip = 0;
+        uint8_t prefixLen = 24;
         int score = 0;
         std::string name;
         std::string desc;
         std::string reason;
     };
     std::vector<Candidate> candidates;
+    uint8_t explicitPrefixLen = 24;
+    bool foundExplicitOnAdapter = false;
 
     if (ret == NO_ERROR && pAddresses != nullptr) {
         for (PIP_ADAPTER_ADDRESSES curr = pAddresses; curr != nullptr; curr = curr->Next) {
@@ -110,12 +192,20 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
             std::string descLower = desc;
             std::transform(descLower.begin(), descLower.end(), descLower.begin(), [](unsigned char c){ return static_cast<char>(::tolower(c)); });
 
+            bool isGamingVpn = false;
+            const char* vpnKeywords[] = { "zerotier", "tailscale", "radmin", "hamachi", "wireguard", "wintun" };
+            for (const char* kw : vpnKeywords) {
+                if (nameLower.find(kw) != std::string::npos || descLower.find(kw) != std::string::npos) {
+                    isGamingVpn = true;
+                    break;
+                }
+            }
+
             bool isVirtual = false;
             const char* vKeywords[] = {
                 "virtual", "vbox", "vmware", "hyper-v", "hyperv", "wsl", "docker",
-                "tap", "tun", "tailscale", "zerotier", "wireguard", "vpn", "host-only",
-                "vethernet", "veth", "switch", "conmutador", "npcap", "pcap", "bridge",
-                "multiplexor", "pseudo", "loopback", "vmnet"
+                "tap", "tun", "host-only", "vethernet", "veth", "switch", "conmutador",
+                "npcap", "pcap", "bridge", "multiplexor", "pseudo", "loopback", "vmnet"
             };
             for (const char* kw : vKeywords) {
                 if (nameLower.find(kw) != std::string::npos || descLower.find(kw) != std::string::npos) {
@@ -133,6 +223,20 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
 
                 if ((ip & 0xFF000000) == 0x7F000000) continue; // Loopback
 
+                uint8_t prefixLen = (u->OnLinkPrefixLength >= 1 && u->OnLinkPrefixLength <= 32) ? u->OnLinkPrefixLength : 24;
+                if (outInterfaceBcasts && prefixLen >= 1 && prefixLen < 31) {
+                    uint32_t mask = (~0u) << (32 - prefixLen);
+                    uint32_t bcast = ip | ~mask;
+                    if (std::find(outInterfaceBcasts->begin(), outInterfaceBcasts->end(), bcast) == outInterfaceBcasts->end()) {
+                        outInterfaceBcasts->push_back(bcast);
+                    }
+                }
+
+                if (explicitIpHost != 0 && ip == explicitIpHost) {
+                    explicitPrefixLen = prefixLen;
+                    foundExplicitOnAdapter = true;
+                }
+
                 bool isRfc1918_10 = ((ip & 0xFF000000) == 0x0A000000);   // 10.0.0.0/8
                 bool isRfc1918_172 = ((ip & 0xFFF00000) == 0xAC100000);  // 172.16.0.0/12
                 bool isRfc1918_192 = ((ip & 0xFFFF0000) == 0xC0A80000);  // 192.168.0.0/16
@@ -142,7 +246,10 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
                 int score = 0;
                 std::string reason;
 
-                if (curr->IfType == IF_TYPE_ETHERNET_CSMACD && !isVirtual) {
+                if (isGamingVpn && !isVirtual) {
+                    score += hasGateway ? 90 : 45;
+                    reason = "Gaming VPN Adapter";
+                } else if (curr->IfType == IF_TYPE_ETHERNET_CSMACD && !isVirtual) {
                     score += hasGateway ? 120 : 60;
                     reason = "Physical Ethernet";
                 } else if (curr->IfType == IF_TYPE_IEEE80211 && !isVirtual) {
@@ -152,14 +259,14 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
                     score += hasGateway ? 70 : 30;
                     reason = "Physical Adapter";
                 } else {
-                    score -= 100;
-                    reason = "Virtual Adapter";
+                    score -= isGamingVpn ? 25 : 100;
+                    reason = isGamingVpn ? "Gaming VPN Adapter" : "Virtual Adapter";
                 }
 
                 if (hasGateway) {
                     score += 50;
                     reason += " (Gateway Present)";
-                } else {
+                } else if (!isGamingVpn) {
                     score -= 40;
                     reason += " (No Gateway)";
                 }
@@ -169,7 +276,7 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
                 } else if (isRfc1918_172) {
                     if (hasGateway && !isVirtual) {
                         score += 20;
-                    } else {
+                    } else if (!isGamingVpn) {
                         score -= 80;
                         reason += " (172.16-31 Internal Subnet without Gateway)";
                     }
@@ -186,6 +293,7 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
 
                 Candidate cand;
                 cand.ip = ip;
+                cand.prefixLen = prefixLen;
                 cand.score = score;
                 cand.name = name;
                 cand.desc = desc;
@@ -193,6 +301,16 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
                 candidates.push_back(cand);
             }
         }
+    }
+
+    if (explicitIpHost != 0) {
+        if (outPrefixLen) *outPrefixLen = explicitPrefixLen;
+        std::string reason = std::string("Explicitly configured via ") + explicitSource + ": " + explicitStr +
+                             "/" + std::to_string((unsigned)explicitPrefixLen) +
+                             (foundExplicitOnAdapter ? "" : " (not matched on adapter, default /24)");
+        if (outReason) *outReason = reason;
+        printf("[LanTransport] Interface selected: %s (Reason: %s)\n", explicitStr.c_str(), reason.c_str());
+        return explicitIpHost;
     }
 
     if (!candidates.empty()) {
@@ -203,6 +321,7 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
         });
 
         const auto& best = candidates.front();
+        if (outPrefixLen) *outPrefixLen = best.prefixLen;
         char ipStr[32];
         snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u",
                  (best.ip >> 24) & 0xFF, (best.ip >> 16) & 0xFF,
@@ -210,7 +329,7 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
 
         std::string finalReason = best.reason + " [" + best.name + " (" + best.desc + ")] (score=" + std::to_string(best.score) + ")";
         if (outReason) *outReason = finalReason;
-        printf("[LanTransport] Interface selected: %s (Reason: %s)\n", ipStr, finalReason.c_str());
+        printf("[LanTransport] Interface selected: %s/%u (Reason: %s)\n", ipStr, (unsigned)best.prefixLen, finalReason.c_str());
         return best.ip;
     }
 
@@ -243,9 +362,16 @@ uint32_t ResolveLocalIpv4(std::string* outReason) {
         }
     }
 
+    if (outPrefixLen) *outPrefixLen = 8;
     if (outReason) *outReason = "Fallback to localhost loopback (127.0.0.1)";
     printf("[LanTransport] Interface selected: 127.0.0.1 (Reason: Fallback loopback)\n");
     return 0x7F000001; // 127.0.0.1 fallback
+}
+
+} // namespace
+
+uint32_t ResolveLocalIpv4(std::string* outReason) {
+    return ResolveLocalIpv4Detailed(outReason, nullptr, nullptr);
 }
 
 constexpr uint16_t REFIX_DEFAULT_DISCOVERY_PORT = 47584;
@@ -297,13 +423,14 @@ bool LanTransport::Start(uint16_t discoveryPort, ILanTransportListener* listener
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    m_localDataEndpoint.ipv4 = ResolveLocalIpv4();
+    m_localDataEndpoint.ipv4 = ResolveLocalIpv4Detailed(nullptr, &m_localPrefixLen, &m_interfaceBroadcasts);
 
     // 1. Setup Group Socket (Multicast + Broadcast Listener)
     m_groupSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (m_groupSocket == INVALID_SOCKET) {
         return false;
     }
+    DisableUdpConnReset(m_groupSocket);
     if (g_socketLifecycleCb) g_socketLifecycleCb((uintptr_t)m_groupSocket, true);
 
     BOOL reuse = TRUE;
@@ -387,6 +514,7 @@ bool LanTransport::Start(uint16_t discoveryPort, ILanTransportListener* listener
         m_groupSocket = INVALID_SOCKET;
         return false;
     }
+    DisableUdpConnReset(m_dataSocket);
     if (g_socketLifecycleCb) g_socketLifecycleCb((uintptr_t)m_dataSocket, true);
 
     setsockopt(m_dataSocket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
@@ -1532,11 +1660,20 @@ bool LanTransport::BroadcastDiscoveryPacket(MsgType type, const void* data, size
         sendToTarget(0xFFFFFFFF);
         // 3. Localhost (127.0.0.1)
         sendToTarget(0x7F000001);
-        // 4. Local adapter IP and subnet directed broadcast
+        // 4. Local adapter IP, real subnet broadcast, and secondary interface broadcasts
+        uint32_t primaryBcast = 0;
         if (m_localDataEndpoint.ipv4 != 0 && m_localDataEndpoint.ipv4 != 0x7F000001) {
             sendToTarget(m_localDataEndpoint.ipv4);
-            uint32_t subnetBcast = (m_localDataEndpoint.ipv4 & 0xFFFFFF00) | 0x000000FF;
-            sendToTarget(subnetBcast);
+            if (m_localPrefixLen >= 1 && m_localPrefixLen < 31) {
+                uint32_t mask = (~0u) << (32 - m_localPrefixLen);
+                primaryBcast = m_localDataEndpoint.ipv4 | ~mask;
+                sendToTarget(primaryBcast);
+            }
+        }
+        for (uint32_t bcastIp : m_interfaceBroadcasts) {
+            if (bcastIp != 0 && bcastIp != 0xFFFFFFFF && bcastIp != primaryBcast) {
+                sendToTarget(bcastIp);
+            }
         }
     };
 

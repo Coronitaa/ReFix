@@ -225,6 +225,22 @@ void PnEnetConnection::SendPayload(const std::string& message, bool reliable, ui
         return;
     }
     int32_t count = (int32_t)((message.size() + kMaxPayload - 1) / kMaxPayload);
+    if (!reliable) {
+        int32_t start = ++m_unsequencedGroup;
+        for (int32_t i = 0; i < count; i++) {
+            size_t offset = (size_t)i * kMaxPayload;
+            std::string chunk = message.substr(offset, kMaxPayload);
+            std::string cmd = CommandHeader(CT_FRAGMENT_UNSEQUENCED, channel, FV_UNRELIABLE_UNSEQUENCED,
+                                            (int32_t)(kHeaderSize + kFragmentExtra + chunk.size()), 0);
+            PutBE32(cmd, start);
+            PutBE32(cmd, count);
+            PutBE32(cmd, i);
+            PutBE32(cmd, (int32_t)message.size());
+            PutBE32(cmd, (int32_t)offset);
+            m_unreliableQueue.push_back(cmd + chunk);
+        }
+        return;
+    }
     int32_t start = m_outReliableSeq[channel] + 1;
     for (int32_t i = 0; i < count; i++) {
         size_t offset = (size_t)i * kMaxPayload;

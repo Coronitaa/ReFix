@@ -272,6 +272,56 @@ void BroadcastRoomAnnounce(const std::string& roomName, bool open) {
     }
 }
 
+std::vector<std::string> RoomVariants(const std::string& name) {
+    std::vector<std::string> out;
+    if (name.empty()) return out;
+    out.push_back(name);
+    bool isVoice = false;
+    std::string base = PnServer::StripVoiceSuffix(name, &isVoice);
+    if (isVoice) {
+        out.push_back(base);
+    } else {
+        out.push_back(name + "_voice");
+        out.push_back(name + "_voice_");
+    }
+    std::string canon = PnServer::CanonicalRoomCode(name);
+    if (!canon.empty() && std::find(out.begin(), out.end(), canon) == out.end()) {
+        out.push_back(canon);
+    }
+    return out;
+}
+
+void RegisterResolvedRoomLocked(const std::string& name, uint64_t host) {
+    for (const std::string& v : RoomVariants(name)) {
+        g_resolvedRooms[v] = host;
+    }
+}
+
+void EraseResolvedRoomLocked(const std::string& name) {
+    for (const std::string& v : RoomVariants(name)) {
+        g_resolvedRooms.erase(v);
+    }
+}
+
+bool HostsRoomOrVariant(const std::string& name) {
+    if (!g_emulator) return false;
+    for (const std::string& v : RoomVariants(name)) {
+        if (g_emulator->HostsRoom(v)) return true;
+    }
+    return false;
+}
+
+bool LookupResolvedRoomLocked(const std::string& name, uint64_t& outHost) {
+    for (const std::string& v : RoomVariants(name)) {
+        auto it = g_resolvedRooms.find(v);
+        if (it != g_resolvedRooms.end()) {
+            outHost = it->second;
+            return true;
+        }
+    }
+    return false;
+}
+
 uint64_t ResolveHost(const std::string& name) {
     if (uint64_t id = SteamIdPrefix(name)) {
         Log("[Photon] Room '%s' hosted by %llu (name/lobby)", name.c_str(), (unsigned long long)id);
@@ -280,38 +330,14 @@ uint64_t ResolveHost(const std::string& name) {
     std::string canon = PnServer::CanonicalRoomCode(name);
     {
         std::lock_guard<std::mutex> lock(g_discoveryMutex);
-        if (g_emulator && (g_emulator->HostsRoom(name) ||
-            (!canon.empty() && g_emulator->HostsRoom(canon)) ||
-            (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0 && g_emulator->HostsRoom(name.substr(0, name.size() - 6))) ||
-            g_emulator->HostsRoom(name + "_voice"))) {
+        if (HostsRoomOrVariant(name)) {
             Log("[Photon] Room '%s' (canon '%s') is hosted locally", name.c_str(), canon.c_str());
             return g_self;
         }
-        auto it = g_resolvedRooms.find(name);
-        if (it != g_resolvedRooms.end()) {
-            Log("[Photon] Room '%s' resolved to %llu from cache", name.c_str(), (unsigned long long)it->second);
-            return it->second;
-        }
-        if (!canon.empty()) {
-            it = g_resolvedRooms.find(canon);
-            if (it != g_resolvedRooms.end()) {
-                Log("[Photon] Room '%s' (canon '%s') resolved to %llu from cache", name.c_str(), canon.c_str(), (unsigned long long)it->second);
-                return it->second;
-            }
-        }
-        if (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0) {
-            it = g_resolvedRooms.find(name.substr(0, name.size() - 6));
-            if (it != g_resolvedRooms.end()) {
-                Log("[Photon] Room '%s' (base '%s') resolved to %llu from cache",
-                    name.c_str(), name.substr(0, name.size() - 6).c_str(), (unsigned long long)it->second);
-                return it->second;
-            }
-        } else {
-            it = g_resolvedRooms.find(name + "_voice");
-            if (it != g_resolvedRooms.end()) {
-                Log("[Photon] Room '%s' (voice variant) resolved to %llu from cache", name.c_str(), (unsigned long long)it->second);
-                return it->second;
-            }
+        uint64_t resolved = 0;
+        if (LookupResolvedRoomLocked(name, resolved)) {
+            Log("[Photon] Room '%s' resolved to %llu from cache", name.c_str(), (unsigned long long)resolved);
+            return resolved;
         }
     }
     uint64_t activeLobby = ReFixSteamFlat::ActiveLobbyID();
@@ -321,12 +347,7 @@ uint64_t ResolveHost(const std::string& name) {
             Log("[Photon] Active lobby %llu owner %llu assumed host for room '%s'",
                 (unsigned long long)activeLobby, (unsigned long long)owner, name.c_str());
             std::lock_guard<std::mutex> lock(g_discoveryMutex);
-            g_resolvedRooms[name] = owner;
-            if (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0) {
-                g_resolvedRooms[name.substr(0, name.size() - 6)] = owner;
-            } else {
-                g_resolvedRooms[name + "_voice"] = owner;
-            }
+            RegisterResolvedRoomLocked(name, owner);
             return owner;
         }
     }
@@ -337,7 +358,8 @@ uint64_t ResolveHost(const std::string& name) {
                 std::string entryCanon = PnServer::CanonicalRoomCode(entry.value);
                 if (!canon.empty() && !entryCanon.empty() && entryCanon == canon) {
                     match = true;
-                } else if (name == entry.value + "_voice" || entry.value == name + "_voice" ||
+                } else if (name == entry.value + "_voice" || name == entry.value + "_voice_" ||
+                    entry.value == name + "_voice" || entry.value == name + "_voice_" ||
                     entry.value.find(name) != std::string::npos ||
                     (!canon.empty() && entry.value.find(canon) != std::string::npos)) {
                     match = true;
@@ -347,12 +369,7 @@ uint64_t ResolveHost(const std::string& name) {
                 Log("[Photon] Room '%s' found in friend %llu presence ('%s' = '%s')",
                     name.c_str(), (unsigned long long)entry.steamID, key, entry.value.c_str());
                 std::lock_guard<std::mutex> lock(g_discoveryMutex);
-                g_resolvedRooms[name] = entry.steamID;
-                if (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0) {
-                    g_resolvedRooms[name.substr(0, name.size() - 6)] = entry.steamID;
-                } else {
-                    g_resolvedRooms[name + "_voice"] = entry.steamID;
-                }
+                RegisterResolvedRoomLocked(name, entry.steamID);
                 return entry.steamID;
             }
         }
@@ -375,25 +392,10 @@ uint64_t ResolveHost(const std::string& name) {
             Sleep(25);
             ReFixSteamFlat::ReceiveMessages(g_channel, kSteamBatch, OnSteamMessage);
             std::lock_guard<std::mutex> lock(g_discoveryMutex);
-            auto it = g_resolvedRooms.find(name);
-            if (it != g_resolvedRooms.end()) {
-                Log("[Photon] P2P room query succeeded: '%s' is hosted by %llu", name.c_str(), (unsigned long long)it->second);
-                return it->second;
-            }
-            if (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0) {
-                it = g_resolvedRooms.find(name.substr(0, name.size() - 6));
-                if (it != g_resolvedRooms.end()) {
-                    Log("[Photon] P2P room query succeeded: '%s' (base '%s') is hosted by %llu",
-                        name.c_str(), name.substr(0, name.size() - 6).c_str(), (unsigned long long)it->second);
-                    return it->second;
-                }
-            } else {
-                it = g_resolvedRooms.find(name + "_voice");
-                if (it != g_resolvedRooms.end()) {
-                    Log("[Photon] P2P room query succeeded: '%s' (voice variant) is hosted by %llu",
-                        name.c_str(), (unsigned long long)it->second);
-                    return it->second;
-                }
+            uint64_t resolved = 0;
+            if (LookupResolvedRoomLocked(name, resolved)) {
+                Log("[Photon] P2P room query succeeded: '%s' is hosted by %llu", name.c_str(), (unsigned long long)resolved);
+                return resolved;
             }
         }
     }
@@ -455,7 +457,8 @@ std::vector<std::string> JoinableRooms() {
 
 void RoomHosted(const std::string& name, bool open) {
     if (open) g_photonActive.store(true, std::memory_order_relaxed);
-    bool isVoice = (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0);
+    bool isVoice = false;
+    PnServer::StripVoiceSuffix(name, &isVoice);
     if (!isVoice) {
         ReFixSteamFlat::SetRichPresence(kPresenceKey, open ? name : std::string());
     } else {
@@ -464,19 +467,9 @@ void RoomHosted(const std::string& name, bool open) {
     {
         std::lock_guard<std::mutex> lock(g_discoveryMutex);
         if (open) {
-            g_resolvedRooms[name] = g_self;
-            if (isVoice) {
-                g_resolvedRooms[name.substr(0, name.size() - 6)] = g_self;
-            } else {
-                g_resolvedRooms[name + "_voice"] = g_self;
-            }
+            RegisterResolvedRoomLocked(name, g_self);
         } else {
-            g_resolvedRooms.erase(name);
-            if (isVoice) {
-                g_resolvedRooms.erase(name.substr(0, name.size() - 6));
-            } else {
-                g_resolvedRooms.erase(name + "_voice");
-            }
+            EraseResolvedRoomLocked(name);
         }
     }
     BroadcastRoomAnnounce(name, open);
@@ -544,7 +537,7 @@ bool IsReliableENet(const char* data, size_t size) {
         int32_t cmdSize = (int32_t)((uint32_t)p[offset + 4] << 24 | (uint32_t)p[offset + 5] << 16 |
                                     (uint32_t)p[offset + 6] << 8 | (uint32_t)p[offset + 7]);
         if (cmdType == 2 || cmdType == 3 || cmdType == 4 || cmdType == 6 || cmdType == 8 ||
-            cmdType == 14 || cmdType == 15 || (cmdFlags & 1)) {
+            cmdType == 14 || (cmdFlags & 1)) {
             return true;
         }
         if (cmdSize <= 0) break;
@@ -631,14 +624,7 @@ void OnSteamMessage(uint64_t from, const uint8_t* data, uint32_t size) {
         uint8_t flags = data[1];
         uint16_t queryId = (uint16_t)((data[2] << 8) | data[3]);
         std::string roomName((const char*)data + 4, size - 4);
-        std::string canonQuery = PnServer::CanonicalRoomCode(roomName);
-        bool hosted = false;
-        if (g_emulator) {
-            if (g_emulator->HostsRoom(roomName) || (!canonQuery.empty() && g_emulator->HostsRoom(canonQuery))) hosted = true;
-            else if (roomName.size() > 6 && roomName.compare(roomName.size() - 6, 6, "_voice") == 0 &&
-                     g_emulator->HostsRoom(roomName.substr(0, roomName.size() - 6))) hosted = true;
-            else if (g_emulator->HostsRoom(roomName + "_voice")) hosted = true;
-        }
+        bool hosted = HostsRoomOrVariant(roomName);
         if (hosted) {
             Log("[Photon] Responding to room query for '%s' from %llu", roomName.c_str(), (unsigned long long)from);
             std::string reply;
@@ -662,15 +648,8 @@ void OnSteamMessage(uint64_t from, const uint8_t* data, uint32_t size) {
         std::string roomName((const char*)data + 6, size - 6);
         Log("[Photon] Discovered host %llu for room '%s' (port %u) via P2P query", (unsigned long long)from, roomName.c_str(), gamePort);
         {
-            std::string canonReply = PnServer::CanonicalRoomCode(roomName);
             std::lock_guard<std::mutex> lock(g_discoveryMutex);
-            g_resolvedRooms[roomName] = from;
-            if (!canonReply.empty()) g_resolvedRooms[canonReply] = from;
-            if (roomName.size() > 6 && roomName.compare(roomName.size() - 6, 6, "_voice") == 0) {
-                g_resolvedRooms[roomName.substr(0, roomName.size() - 6)] = from;
-            } else {
-                g_resolvedRooms[roomName + "_voice"] = from;
-            }
+            RegisterResolvedRoomLocked(roomName, from);
         }
         ForwarderFor(from);
         return;
@@ -878,8 +857,7 @@ DWORD WINAPI Thread(LPVOID) {
         for (const char* key : { kPresenceKey, "connect" }) {
             for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(key)) {
                 if (entry.value.empty()) continue;
-                g_resolvedRooms[entry.value] = entry.steamID;
-                g_resolvedRooms[entry.value + "_voice"] = entry.steamID;
+                RegisterResolvedRoomLocked(entry.value, entry.steamID);
                 if (g_remotePublicLobbies.find(entry.value) == g_remotePublicLobbies.end()) {
                     PnProto18::Table props;
                     props.Set(PnProto18::Byte(255), PnProto18::Byte(8));
@@ -1091,12 +1069,7 @@ void Shutdown() {
 void RegisterRoomHost(const std::string& roomName, uint64_t hostSteamID) {
     if (roomName.empty() || !hostSteamID) return;
     std::lock_guard<std::mutex> lock(g_discoveryMutex);
-    g_resolvedRooms[roomName] = hostSteamID;
-    if (roomName.size() > 6 && roomName.compare(roomName.size() - 6, 6, "_voice") == 0) {
-        g_resolvedRooms[roomName.substr(0, roomName.size() - 6)] = hostSteamID;
-    } else {
-        g_resolvedRooms[roomName + "_voice"] = hostSteamID;
-    }
+    RegisterResolvedRoomLocked(roomName, hostSteamID);
     Log("[Photon] RegisterRoomHost: '%s' mapped to host %llu", roomName.c_str(), (unsigned long long)hostSteamID);
 }
 

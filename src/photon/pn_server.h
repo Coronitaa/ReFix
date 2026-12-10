@@ -21,8 +21,22 @@ namespace PnServer {
 
 enum class Role { NameServer, Master, Game };
 
+// Strips trailing "_voice_" or "_voice" from a room name (after optional region prefix).
+inline std::string StripVoiceSuffix(const std::string& name, bool* outIsVoice = nullptr) {
+    if (name.size() > 7 && name.compare(name.size() - 7, 7, "_voice_") == 0) {
+        if (outIsVoice) *outIsVoice = true;
+        return name.substr(0, name.size() - 7);
+    }
+    if (name.size() > 6 && name.compare(name.size() - 6, 6, "_voice") == 0) {
+        if (outIsVoice) *outIsVoice = true;
+        return name.substr(0, name.size() - 6);
+    }
+    if (outIsVoice) *outIsVoice = false;
+    return name;
+}
+
 // Normalizes a room name to its canonical code by stripping region prefix (e.g. "eu#123456" -> "123456")
-// and voice suffix (e.g. "123456_voice" -> "123456").
+// and voice suffix (e.g. "123456_voice" / "123456_voice_" -> "123456").
 inline std::string CanonicalRoomCode(const std::string& name) {
     if (name.empty()) return "";
     std::string s = name;
@@ -30,10 +44,7 @@ inline std::string CanonicalRoomCode(const std::string& name) {
     if (hashPos != std::string::npos && hashPos + 1 < s.size()) {
         s = s.substr(hashPos + 1);
     }
-    if (s.size() > 6 && s.compare(s.size() - 6, 6, "_voice") == 0) {
-        s = s.substr(0, s.size() - 6);
-    }
-    return s;
+    return StripVoiceSuffix(s);
 }
 
 struct Environment {
@@ -68,19 +79,9 @@ public:
     bool HostsRoom(const std::string& name) const;
     bool HasActiveRooms() const { return !m_rooms.empty(); }
 
-    // Normalizes a room name to its canonical code by stripping region prefix (e.g. "eu#123456" -> "123456")
-    // and voice suffix (e.g. "123456_voice" -> "123456").
+    // Normalizes a room name to its canonical code by delegating to PnServer::CanonicalRoomCode.
     static inline std::string CanonicalRoomCode(const std::string& name) {
-        if (name.empty()) return "";
-        std::string s = name;
-        size_t hashPos = s.find('#');
-        if (hashPos != std::string::npos && hashPos + 1 < s.size()) {
-            s = s.substr(hashPos + 1);
-        }
-        if (s.size() > 6 && s.compare(s.size() - 6, 6, "_voice") == 0) {
-            s = s.substr(0, s.size() - 6);
-        }
-        return s;
+        return PnServer::CanonicalRoomCode(name);
     }
 
     // Returns table of local public rooms hosted on this machine (suitable for P_GAME_LIST).
@@ -118,6 +119,7 @@ private:
         int32_t nextActor = 1;
         int32_t master = 0;
         int32_t fusionServer = 0;   // actor that joined Fusion as Server (client/server mode), 0 if none
+        bool fusionDisableNatPunch = false;
         std::map<int32_t, PnFusion::Header> fusionConfigWaiters; // clients started once the host sends its config
         std::map<int32_t, FusionPending> fusionRelayInfo; // per client: the server's ReflexiveInfo, sent when due
         std::map<int32_t, std::string> fusionUniqueIds;    // 8-byte Fusion UniqueId given to each actor in its Join

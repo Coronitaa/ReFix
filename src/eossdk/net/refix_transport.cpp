@@ -9,6 +9,10 @@
 #include <vector>
 #include <algorithm>
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
 // EOS LAN discovery ports, kept apart from the Steam LanCore range (47584..47599)
 static constexpr uint16_t kEosDiscoveryPortBase = 47610;
 static constexpr uint16_t kEosDiscoveryPortLast = 47615;
@@ -38,8 +42,40 @@ Transport& Transport::Get() { static Transport t; return t; }
 
 namespace {
 
-// Best-effort local IPv4 with adapter scoring to penalize virtual adapters (e.g. VirtualBox)
-uint32_t DiscoverLocalIpv4() {
+struct LocalIpv4Info {
+    uint32_t ipNetOrder = 0;
+    uint8_t  prefixLen  = 24;
+};
+
+void DisableUdpConnReset(SOCKET s) {
+    DWORD bytesReturned = 0;
+    BOOL newBehavior = FALSE;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+             nullptr, 0, &bytesReturned, nullptr, nullptr);
+}
+
+std::string ResolveConfiguredLocalIp(const char*& outSource) {
+    for (const char* envName : { "REFIX_LOCAL_IP", "REFIX_LAN_INTERFACE_IP", "REFIX_BIND_IP" }) {
+        char buf[128] = {};
+        DWORD n = GetEnvironmentVariableA(envName, buf, (DWORD)sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            std::string trimmed = Trim(std::string(buf, n));
+            if (!trimmed.empty()) {
+                outSource = envName;
+                return trimmed;
+            }
+        }
+    }
+    std::string cfgIp = Trim(Config::Get().GetString("Network", "LocalIP", ""));
+    if (!cfgIp.empty()) {
+        outSource = "[Network] LocalIP";
+        return cfgIp;
+    }
+    return "";
+}
+
+// Best-effort local IPv4 with [Network] LocalIP override and adapter scoring.
+LocalIpv4Info DiscoverLocalIpv4() {
     ULONG outBufLen = 15000;
     std::vector<uint8_t> buffer(outBufLen);
     PIP_ADAPTER_ADDRESSES pAddresses = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
@@ -55,9 +91,23 @@ uint32_t DiscoverLocalIpv4() {
         ret = GetAdaptersAddresses(AF_INET, flags, nullptr, pAddresses, &outBufLen);
     }
 
+    const char* explicitSource = nullptr;
+    std::string explicitStr = ResolveConfiguredLocalIp(explicitSource);
+    uint32_t explicitNetIp = 0;
+    if (!explicitStr.empty()) {
+        in_addr parsed{};
+        if (inet_pton(AF_INET, explicitStr.c_str(), &parsed) == 1 &&
+            parsed.s_addr != 0 && parsed.s_addr != INADDR_NONE) {
+            explicitNetIp = parsed.s_addr;
+        } else {
+            RFLOG(Net, "Transport: ignoring invalid %s '%s'", explicitSource, explicitStr.c_str());
+        }
+    }
+
     struct Candidate {
         uint32_t ip; // host byte order
-        int score;
+        uint8_t  prefixLen;
+        int      score;
     };
     std::vector<Candidate> candidates;
 
@@ -85,12 +135,20 @@ uint32_t DiscoverLocalIpv4() {
                 }
             }
 
+            bool isGamingVpn = false;
+            const char* vpnKeywords[] = { "zerotier", "tailscale", "radmin", "hamachi", "wireguard", "wintun" };
+            for (const char* kw : vpnKeywords) {
+                if (nameLower.find(kw) != std::string::npos || descLower.find(kw) != std::string::npos) {
+                    isGamingVpn = true;
+                    break;
+                }
+            }
+
             bool isVirtual = false;
             const char* vKeywords[] = {
                 "virtual", "vbox", "vmware", "hyper-v", "hyperv", "wsl", "docker",
-                "tap", "tun", "tailscale", "zerotier", "wireguard", "vpn", "host-only",
-                "vethernet", "veth", "switch", "conmutador", "npcap", "pcap", "bridge",
-                "multiplexor", "pseudo", "loopback", "vmnet"
+                "tap", "tun", "host-only", "vethernet", "veth", "switch", "conmutador",
+                "npcap", "pcap", "bridge", "multiplexor", "pseudo", "loopback", "vmnet"
             };
             for (const char* kw : vKeywords) {
                 if (nameLower.find(kw) != std::string::npos || descLower.find(kw) != std::string::npos) {
@@ -104,7 +162,14 @@ uint32_t DiscoverLocalIpv4() {
             for (PIP_ADAPTER_UNICAST_ADDRESS u = curr->FirstUnicastAddress; u != nullptr; u = u->Next) {
                 if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
                 auto* sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
-                uint32_t ip = ntohl(sin->sin_addr.s_addr);
+                uint32_t netIp = sin->sin_addr.s_addr;
+                uint32_t ip = ntohl(netIp);
+                uint8_t prefixLen = (u->OnLinkPrefixLength >= 1 && u->OnLinkPrefixLength <= 32) ? u->OnLinkPrefixLength : 24;
+
+                if (explicitNetIp != 0 && netIp == explicitNetIp) {
+                    RFLOG(Net, "Transport: using configured %s %s/%u", explicitSource, explicitStr.c_str(), (unsigned)prefixLen);
+                    return { explicitNetIp, prefixLen };
+                }
 
                 if ((ip & 0xFF000000) == 0x7F000000) continue; // Loopback
 
@@ -115,19 +180,21 @@ uint32_t DiscoverLocalIpv4() {
                 bool isVBoxDefault = ((ip & 0xFFFFFF00) == 0xC0A83800); // 192.168.56.0/24
 
                 int score = 0;
-                if (curr->IfType == IF_TYPE_ETHERNET_CSMACD && !isVirtual) {
+                if (isGamingVpn && !isVirtual) {
+                    score += hasGateway ? 90 : 45;
+                } else if (curr->IfType == IF_TYPE_ETHERNET_CSMACD && !isVirtual) {
                     score += hasGateway ? 120 : 60;
                 } else if (curr->IfType == IF_TYPE_IEEE80211 && !isVirtual) {
                     score += hasGateway ? 110 : 50;
                 } else if (!isVirtual) {
                     score += hasGateway ? 70 : 30;
                 } else {
-                    score -= 100;
+                    score -= isGamingVpn ? 25 : 100;
                 }
 
                 if (hasGateway) {
                     score += 50;
-                } else {
+                } else if (!isGamingVpn) {
                     score -= 40;
                 }
 
@@ -136,7 +203,7 @@ uint32_t DiscoverLocalIpv4() {
                 } else if (isRfc1918_172) {
                     if (hasGateway && !isVirtual) {
                         score += 20;
-                    } else {
+                    } else if (!isGamingVpn) {
                         score -= 80;
                     }
                 }
@@ -144,24 +211,29 @@ uint32_t DiscoverLocalIpv4() {
                 if (isApipa) score -= 100;
                 if (isVBoxDefault) score -= 150;
 
-                candidates.push_back({ip, score});
+                candidates.push_back({ip, prefixLen, score});
             }
         }
+    }
+
+    if (explicitNetIp != 0) {
+        RFLOG(Net, "Transport: using configured %s %s/24", explicitSource, explicitStr.c_str());
+        return { explicitNetIp, 24 };
     }
 
     if (!candidates.empty()) {
         std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
             return a.score > b.score;
         });
-        return htonl(candidates.front().ip);
+        return { htonl(candidates.front().ip), candidates.front().prefixLen };
     }
 
     char host[256] = {0};
-    if (gethostname(host, sizeof(host)) != 0) return htonl(INADDR_LOOPBACK);
+    if (gethostname(host, sizeof(host)) != 0) return { htonl(INADDR_LOOPBACK), 8 };
 
     addrinfo hints{}; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_DGRAM;
     addrinfo* res = nullptr;
-    if (getaddrinfo(host, nullptr, &hints, &res) != 0 || !res) return htonl(INADDR_LOOPBACK);
+    if (getaddrinfo(host, nullptr, &hints, &res) != 0 || !res) return { htonl(INADDR_LOOPBACK), 8 };
 
     uint32_t best = 0;
     for (addrinfo* p = res; p; p = p->ai_next) {
@@ -173,7 +245,7 @@ uint32_t DiscoverLocalIpv4() {
         break;
     }
     freeaddrinfo(res);
-    return best ? best : htonl(INADDR_LOOPBACK);
+    return best ? LocalIpv4Info{ best, 24 } : LocalIpv4Info{ htonl(INADDR_LOOPBACK), 8 };
 }
 
 } // namespace
@@ -195,6 +267,7 @@ bool Transport::Start() {
     // Unicast socket: an ephemeral port, so any number of instances coexist.
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) { RFLOG(Net, "Transport: socket() failed (%d)", WSAGetLastError()); return false; }
+    DisableUdpConnReset(s);
 
     sockaddr_in bindAddr{};
     bindAddr.sin_family = AF_INET;
@@ -216,7 +289,8 @@ bool Transport::Start() {
 
     // Pin multicast egress to the adapter we advertise, so the looped-back copy reaches the other
     // instances' group sockets on this PC instead of leaving through whatever the route picks.
-    const uint32_t localIp = DiscoverLocalIpv4();
+    const LocalIpv4Info localInfo = DiscoverLocalIpv4();
+    const uint32_t localIp = localInfo.ipNetOrder;
     if (localIp != 0 && localIp != htonl(INADDR_LOOPBACK)) {
         in_addr ifAddr{}; ifAddr.s_addr = localIp;
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&ifAddr, sizeof(ifAddr));
@@ -229,6 +303,7 @@ bool Transport::Start() {
     // Group socket: shared port, joined by every instance on the machine.
     SOCKET g = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (g != INVALID_SOCKET) {
+        DisableUdpConnReset(g);
         setsockopt(g, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
         sockaddr_in ga{};
         ga.sin_family = AF_INET;
@@ -283,6 +358,7 @@ bool Transport::Start() {
     m_groupSocket = (uintptr_t)g;
     m_local.Ipv4  = localIp;
     m_local.Port  = ntohs(bound.sin_port);
+    m_localPrefixLen = localInfo.prefixLen;
     m_running     = true;
     m_thread      = std::thread(&Transport::ReceiveLoop, this);
 
@@ -360,8 +436,10 @@ bool Transport::SendToGroup(const void* data, size_t len) {
     if (m_local.Ipv4 != 0 && m_local.Ipv4 != htonl(INADDR_LOOPBACK)) {
         blast(m_local.Ipv4);
         uint32_t hostIp = ntohl(m_local.Ipv4);
-        uint32_t subnetBcast = htonl((hostIp & 0xFFFFFF00) | 0x000000FF);
-        blast(subnetBcast);
+        if (m_localPrefixLen >= 1 && m_localPrefixLen < 31) {
+            uint32_t mask = (~0u) << (32 - m_localPrefixLen);
+            blast(htonl(hostIp | ~mask));
+        }
     }
     for (uint32_t extra : m_extraBroadcasts) any = blast(extra) || any;
     return any;

@@ -67,6 +67,7 @@ private:
     std::thread       m_thread;
     Handler           m_handler;
     Endpoint          m_local;
+    uint8_t           m_localPrefixLen = 24;
     uint32_t          m_groupAddr = 0;
     uint16_t          m_groupPort = 0;
     std::vector<uint32_t> m_extraBroadcasts;

@@ -59,26 +59,36 @@ void LobbyDirectory::BeginMessage(Writer& w, uint8_t type) const {
 }
 
 void LobbyDirectory::SetLocalPuid(const std::string& puid) {
+    std::string name;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_localPuid = puid;
+        name = m_localName;
     }
-    SteamBackend::Get().SetLocalIdentity(puid, m_localName);
+    SteamBackend::Get().SetLocalIdentity(puid, name);
 }
 
 void LobbyDirectory::SetLocalName(const std::string& name) {
+    std::string puid;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_localName = name;
+        puid = m_localPuid;
     }
-    SteamBackend::Get().SetLocalIdentity(m_localPuid, name);
+    SteamBackend::Get().SetLocalIdentity(puid, name);
 }
 
-// The Steam mirror re-reports lobbies every few seconds, often with only a SteamID. Overwriting
-// would drop the direct UDP address learned from a join, so known fields are only ever filled in.
+// Preserve verified UDP flags when Steam or announcements merge peer info.
 static void MergePeer(PeerRef& slot, const PeerRef& peer) {
     if (peer.SteamId) slot.SteamId = peer.SteamId;
-    if (peer.Udp.Valid()) slot.Udp = peer.Udp;
+    if (peer.Udp.Valid()) {
+        if (!(slot.Udp == peer.Udp)) {
+            slot.Udp = peer.Udp;
+            slot.UdpVerified = peer.UdpVerified;
+        } else if (peer.UdpVerified) {
+            slot.UdpVerified = true;
+        }
+    }
 }
 
 // The first packet of each game connection is the one worth seeing in the log: which route it
@@ -90,29 +100,42 @@ static bool FirstP2PFor(const std::string& key) {
     return s_seen.insert(key).second;
 }
 
-// Sends to whichever path the peer is reachable on. In ReFix LAN the "Steam" backend is
-// the local emulator, which only re-wraps the packet for the same LAN, so the peer's direct
-// UDP address goes first; Steam stays as the fallback for peers known only by SteamID.
 bool LobbyDirectory::SendToPeer(const PeerRef& to, const void* data, size_t len) {
-    if (to.Udp.Valid() && Transport::Get().SendTo(to.Udp, data, len)) {
+    // Only prefer UDP when packet reachability was verified or Steam is unavailable.
+    const bool steamAvail = to.SteamId && SteamBackend::Get().Available();
+    if (to.Udp.Valid() && (to.UdpVerified || !steamAvail)) {
+        if (Transport::Get().SendTo(to.Udp, data, len)) return true;
+    }
+    if (steamAvail && SteamBackend::Get().SendTo(to.SteamId, data, len)) {
         return true;
     }
-    return to.SteamId && SteamBackend::Get().Available() &&
-           SteamBackend::Get().SendTo(to.SteamId, data, len);
+    return to.Udp.Valid() && !to.UdpVerified && Transport::Get().SendTo(to.Udp, data, len);
 }
 
-// Wires the Steam backend's events into the same authoritative model the LAN
-// path feeds, so a lobby behaves identically whichever way a player arrived.
-// Brings the Steam backend up the first time it is actually ready, and wires
-// its events exactly once.
 void LobbyDirectory::EnsureSteam() {
-    static bool installed = false;
-    if (installed) return;
+    static std::mutex s_steamInitMutex;
+    std::lock_guard<std::mutex> initLock(s_steamInitMutex);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_steamInstalled) return;
+    }
     if (!SteamBackend::Get().Start()) return;
-    installed = true;
-    InstallSteamEvents();
-    SteamBackend::Get().SetLocalIdentity(m_localPuid, m_localName);
-    RFLOG(Net, "Steam backend attached: WAN discovery, invites and relay are available");
+    std::string puid, name;
+    bool shouldInstall = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_steamInstalled) {
+            m_steamInstalled = true;
+            shouldInstall = true;
+            puid = m_localPuid;
+            name = m_localName;
+        }
+    }
+    if (shouldInstall) {
+        InstallSteamEvents();
+        SteamBackend::Get().SetLocalIdentity(puid, name);
+        RFLOG(Net, "Steam backend attached: WAN discovery, invites and relay are available");
+    }
 }
 
 void LobbyDirectory::InstallSteamEvents() {
@@ -132,12 +155,19 @@ void LobbyDirectory::InstallSteamEvents() {
         // from process start, so the sweep saw an age of "uptime" ms and dropped every
         // Steam-mirrored lobby within 250 ms of discovery.
         copy.LastSeenMs = NowMillis();
+        copy.DiscoveredViaSteam = true;
+        auto prev = m_known.find(copy.LobbyId);
+        if (prev != m_known.end()) {
+            copy.DiscoveredViaLan = prev->second.DiscoveredViaLan;
+            if (!copy.HostAddress.Valid() && prev->second.HostAddress.Valid())
+                copy.HostAddress = prev->second.HostAddress;
+        }
         for (const auto& m : copy.Members)
             if (m.SteamId || m.Address.Valid()) {
                 PeerRef p; p.Udp = m.Address; p.SteamId = m.SteamId;
                 MergePeer(m_addresses[m.Puid], p);
             }
-        if (copy.OwnerSteamId) {
+        if (copy.OwnerSteamId || copy.HostAddress.Valid()) {
             PeerRef p; p.Udp = copy.HostAddress; p.SteamId = copy.OwnerSteamId;
             MergePeer(m_addresses[copy.OwnerPuid], p);
         }
@@ -209,6 +239,7 @@ bool LobbyDirectory::Start(const std::string& scope) {
     Transport::Get().SetHandler([this](const Endpoint& from, const uint8_t* d, size_t n) {
         PeerRef peer;
         peer.Udp = from;
+        peer.UdpVerified = true;
         OnDatagram(peer, d, n);
     });
 
@@ -246,9 +277,12 @@ void LobbyDirectory::Stop() {
 std::string LobbyDirectory::CreateLobby(LobbyRecord record) {
     EnsureSteam();
     if (record.LobbyId.empty()) record.LobbyId = NewLobbyId(record.OwnerPuid);
-    record.HostAddress = Transport::Get().LocalEndpoint();
-    record.Revision    = 1;
-    record.LastSeenMs  = NowMillis();
+    record.HostAddress  = Transport::Get().LocalEndpoint();
+    if (SteamBackend::Get().Available()) {
+        if (uint64_t sid = SteamBackend::Get().LocalSteamId()) record.OwnerSteamId = sid;
+    }
+    record.Revision     = 1;
+    record.LastSeenMs   = NowMillis();
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -363,15 +397,33 @@ std::vector<LobbyRecord> LobbyDirectory::Snapshot() const {
     return out;
 }
 
-bool LobbyDirectory::Join(const LobbyRecord& target, const LobbyMember& self) {
-    // In ReFix LAN the host is on the local network, so a known host address is joined
-    // directly. Joining through the emulated Steam lobby never reached the host's EOS
-    // directory: the client waited for an answer that never came. Steam is the fallback
-    // for lobbies whose host address is unknown.
-    if (!target.HostAddress.Valid() && target.SteamLobbyId && SteamBackend::Get().Available()) {
+bool LobbyDirectory::JoinViaSteam(const LobbyRecord& target, const LobbyMember& self) {
+    if (!SteamBackend::Get().Available()) return false;
+    bool sent = false;
+    if (target.OwnerSteamId) {
+        Writer w;
+        BeginMessage(w, MSG_JOIN_REQ);
+        w.Str(target.LobbyId);
+        w.Str(self.Puid);
+        w.Str(self.DisplayName);
+        w.U32(Transport::Get().LocalEndpoint().Ipv4);
+        w.U16(Transport::Get().LocalEndpoint().Port);
+        RFLOG(Lobby, "join request for %s -> host Steam %llu",
+              target.LobbyId.c_str(), (unsigned long long)target.OwnerSteamId);
+        sent = SteamBackend::Get().SendTo(target.OwnerSteamId, w.Data().data(), w.Size());
+    }
+    if (target.SteamLobbyId) {
         RFLOG(Lobby, "joining %s through Steam lobby %llu",
               target.LobbyId.c_str(), (unsigned long long)target.SteamLobbyId);
-        return SteamBackend::Get().JoinSteamLobby(target.SteamLobbyId);
+        sent = SteamBackend::Get().JoinSteamLobby(target.SteamLobbyId) || sent;
+    }
+    return sent;
+}
+
+bool LobbyDirectory::Join(const LobbyRecord& target, const LobbyMember& self) {
+    if ((!target.DiscoveredViaLan || !target.HostAddress.Valid()) &&
+        (target.OwnerSteamId || target.SteamLobbyId) && SteamBackend::Get().Available()) {
+        return JoinViaSteam(target, self);
     }
     if (!target.HostAddress.Valid()) {
         RFLOG(Lobby, "join %s: host address unknown", target.LobbyId.c_str());
@@ -386,7 +438,8 @@ bool LobbyDirectory::Join(const LobbyRecord& target, const LobbyMember& self) {
     w.U16(Transport::Get().LocalEndpoint().Port);
     RFLOG(Lobby, "join request for %s -> host %s",
           target.LobbyId.c_str(), target.HostAddress.ToString().c_str());
-    return Transport::Get().SendTo(target.HostAddress, w.Data().data(), w.Size());
+    if (Transport::Get().SendTo(target.HostAddress, w.Data().data(), w.Size())) return true;
+    return JoinViaSteam(target, self);
 }
 
 bool LobbyDirectory::Leave(const std::string& lobbyId, const std::string& puid) {
@@ -482,21 +535,27 @@ PeerRef LobbyDirectory::AddressOf(const std::string& puid) const {
 void LobbyDirectory::RememberAddress(const std::string& puid, const PeerRef& peer) {
     if (puid.empty() || !peer.Valid()) return;
     std::lock_guard<std::mutex> lock(m_mutex);
-    PeerRef& slot = m_addresses[puid];
-    if (peer.SteamId) slot.SteamId = peer.SteamId;
-    if (peer.Udp.Valid()) slot.Udp = peer.Udp;
+    MergePeer(m_addresses[puid], peer);
 }
 
 bool LobbyDirectory::SendP2P(const std::string& toPuid, const std::string& socketName,
                              uint8_t channel, const void* data, size_t len) {
     PeerRef to = AddressOf(toPuid);
-    if (FirstP2PFor("out:" + toPuid + "/" + socketName))
+    std::string localPuid;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        localPuid = m_localPuid;
+    }
+    if (FirstP2PFor("out:" + toPuid + "/" + socketName)) {
+        const bool steamAvail = to.SteamId && SteamBackend::Get().Available();
         RFLOG(P2P, "first packet to %s socket '%s' via %s", toPuid.c_str(), socketName.c_str(),
-              to.Udp.Valid() ? to.Udp.ToString().c_str() : (to.SteamId ? "Steam" : "<no known address>"));
+              (to.Udp.Valid() && (to.UdpVerified || !steamAvail)) ? to.Udp.ToString().c_str()
+              : (steamAvail ? "Steam" : (to.Udp.Valid() ? to.Udp.ToString().c_str() : "<no known address>")));
+    }
     if (!to.Valid()) return false;
     Writer w;
     BeginMessage(w, MSG_P2P);
-    w.Str(m_localPuid);
+    w.Str(localPuid);
     w.Str(socketName);
     w.U8(channel);
     w.Bytes(data, len);
@@ -524,7 +583,9 @@ void LobbyDirectory::PublishUpdate(const LobbyRecord& record) {
     // Members are told directly so an update never depends on multicast
     // reaching them, and the group copy keeps lobby browsers current.
     for (const auto& m : record.Members) {
-        PeerRef peer; peer.Udp = m.Address; peer.SteamId = m.SteamId;
+        PeerRef peer = AddressOf(m.Puid);
+        PeerRef memberAddr; memberAddr.Udp = m.Address; memberAddr.SteamId = m.SteamId;
+        MergePeer(peer, memberAddr);
         if (peer.Valid()) SendToPeer(peer, w.Data().data(), w.Size());
     }
     Transport::Get().SendToGroup(w.Data().data(), w.Size());
@@ -535,10 +596,21 @@ void LobbyDirectory::PublishUpdate(const LobbyRecord& record) {
 
 void LobbyDirectory::MaintenanceLoop() {
     while (m_running) {
+        EnsureSteam();
+        uint64_t localSteam = SteamBackend::Get().Available() ? SteamBackend::Get().LocalSteamId() : 0;
         std::vector<LobbyRecord> toAnnounce;
+        std::vector<LobbyRecord> toPublishSteam;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             uint64_t now = NowMillis();
+            if (localSteam != 0) {
+                for (auto& kv : m_hosted) {
+                    if (kv.second.OwnerSteamId == 0) {
+                        kv.second.OwnerSteamId = localSteam;
+                        toPublishSteam.push_back(kv.second);
+                    }
+                }
+            }
             if (now - m_lastAnnounceMs >= kAnnounceEveryMs) {
                 m_lastAnnounceMs = now;
                 for (const auto& kv : m_hosted) toAnnounce.push_back(kv.second);
@@ -548,7 +620,7 @@ void LobbyDirectory::MaintenanceLoop() {
                 else ++it;
             }
         }
-        EnsureSteam();
+        for (const auto& r : toPublishSteam) SteamBackend::Get().PublishLobby(r);
         for (const auto& r : toAnnounce) Announce(r);
         Sleep(250);
     }
@@ -590,19 +662,31 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
                 return;
             }
             record.LastSeenMs = NowMillis();
+            if (from.Udp.Valid()) record.DiscoveredViaLan = true;
+            if (from.SteamId != 0) record.DiscoveredViaSteam = true;
             if (!record.HostAddress.Valid()) record.HostAddress = from.Udp;
             if (!record.OwnerSteamId) record.OwnerSteamId = from.SteamId;
             auto it = m_known.find(record.LobbyId);
+            if (it != m_known.end()) {
+                record.DiscoveredViaLan   |= it->second.DiscoveredViaLan;
+                record.DiscoveredViaSteam |= it->second.DiscoveredViaSteam;
+            }
+            PeerRef owner;
+            owner.Udp = record.HostAddress;
+            owner.SteamId = record.OwnerSteamId;
+            owner.UdpVerified = from.UdpVerified && from.Udp == record.HostAddress;
             if (it != m_known.end() && it->second.Revision > record.Revision) {
                 it->second.LastSeenMs = record.LastSeenMs;   // stale copy, keep ours
+                it->second.DiscoveredViaLan |= record.DiscoveredViaLan;
+                it->second.DiscoveredViaSteam |= record.DiscoveredViaSteam;
+                if (owner.Valid()) MergePeer(m_addresses[record.OwnerPuid], owner);
                 return;
             }
             for (const auto& m : record.Members) {
                 PeerRef p; p.Udp = m.Address; p.SteamId = m.SteamId;
-                if (p.Valid()) m_addresses[m.Puid] = p;
+                if (p.Valid()) MergePeer(m_addresses[m.Puid], p);
             }
-            PeerRef owner; owner.Udp = record.HostAddress; owner.SteamId = record.OwnerSteamId;
-            if (owner.Valid()) m_addresses[record.OwnerPuid] = owner;
+            if (owner.Valid()) MergePeer(m_addresses[record.OwnerPuid], owner);
             m_known[record.LobbyId] = record;
         }
         if (type == MSG_UPDATE && m_events.OnLobbyUpdated) m_events.OnLobbyUpdated(record);
@@ -669,14 +753,18 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
                 duplicateIdentity = true;
             } else if (it->second.Permission == EOS_ELobbyPermissionLevel::EOS_LPL_INVITEONLY) {
                 result = ER::EOS_Lobby_NotAllowed;
-            } else if (const LobbyMember* existing = it->second.FindMember(joiner.Puid)) {
-                const bool sameOrigin = (from.SteamId && existing->SteamId == from.SteamId) ||
-                                        (from.Udp.Valid() && existing->Address == from.Udp);
+            } else if (LobbyMember* existing = it->second.FindMember(joiner.Puid)) {
+                const bool sameOrigin =
+                    (from.SteamId && existing->SteamId == from.SteamId) ||
+                    (from.Udp.Valid() && existing->Address == from.Udp) ||
+                    (from.Udp.Valid() && !existing->Address.Valid() && existing->SteamId != 0);
                 if (fromElsewhere && (existing->SteamId || existing->Address.Valid()) && !sameOrigin) {
                     // Same id, different machine: also a duplicate identity.
                     result = ER::EOS_DuplicateNotAllowed;
                     duplicateIdentity = true;
                 } else {
+                    if (from.SteamId && !existing->SteamId) existing->SteamId = from.SteamId;
+                    if (from.Udp.Valid() && !existing->Address.Valid()) existing->Address = from.Udp;
                     result = ER::EOS_Success;             // genuine re-join
                     updated = it->second;
                 }
@@ -691,8 +779,10 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             }
             // Never let a joiner's address replace the host's own entry.
             if (result == ER::EOS_Success && joiner.Puid != it->second.OwnerPuid) {
-                PeerRef p; p.Udp = joiner.Address; p.SteamId = joiner.SteamId;
-                if (p.Valid()) m_addresses[joiner.Puid] = p;
+                PeerRef p = from;
+                if (!p.Udp.Valid()) p.Udp = joiner.Address;
+                if (!p.SteamId) p.SteamId = joiner.SteamId;
+                if (p.Valid()) MergePeer(m_addresses[joiner.Puid], p);
             }
         }
 
@@ -730,15 +820,20 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
         if (result == ER::EOS_Success) {
             if (!LobbyRecord::Read(r, record)) return;
             record.LastSeenMs = NowMillis();
+            if (from.Udp.Valid()) record.DiscoveredViaLan = true;
+            if (from.SteamId != 0) record.DiscoveredViaSteam = true;
             if (!record.HostAddress.Valid()) record.HostAddress = from.Udp;
             if (!record.OwnerSteamId) record.OwnerSteamId = from.SteamId;
             std::lock_guard<std::mutex> lock(m_mutex);
             for (const auto& m : record.Members) {
                 PeerRef p; p.Udp = m.Address; p.SteamId = m.SteamId;
-                if (p.Valid()) m_addresses[m.Puid] = p;
+                if (p.Valid()) MergePeer(m_addresses[m.Puid], p);
             }
-            PeerRef owner; owner.Udp = record.HostAddress; owner.SteamId = record.OwnerSteamId;
-            if (owner.Valid()) m_addresses[record.OwnerPuid] = owner;
+            PeerRef owner;
+            owner.Udp = record.HostAddress;
+            owner.SteamId = record.OwnerSteamId;
+            owner.UdpVerified = from.UdpVerified && from.Udp == record.HostAddress;
+            if (owner.Valid()) MergePeer(m_addresses[record.OwnerPuid], owner);
             m_known[record.LobbyId] = record;
         }
         RFLOG(Lobby, "join response for %s -> result=%d", lobbyId.c_str(), (int)result);
@@ -794,11 +889,16 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             record.LastSeenMs = NowMillis();
+            if (from.Udp.Valid()) record.DiscoveredViaLan = true;
+            if (from.SteamId != 0) record.DiscoveredViaSteam = true;
             if (!record.HostAddress.Valid()) record.HostAddress = from.Udp;
             if (!record.OwnerSteamId) record.OwnerSteamId = from.SteamId;
             m_known[record.LobbyId] = record;
-            PeerRef owner; owner.Udp = record.HostAddress; owner.SteamId = record.OwnerSteamId;
-            if (owner.Valid()) m_addresses[record.OwnerPuid] = owner;
+            PeerRef owner;
+            owner.Udp = record.HostAddress;
+            owner.SteamId = record.OwnerSteamId;
+            owner.UdpVerified = from.UdpVerified && from.Udp == record.HostAddress;
+            if (owner.Valid()) MergePeer(m_addresses[record.OwnerPuid], owner);
         }
         RFLOG(Lobby, "invite %s to %s from %s", inviteId.c_str(), lobbyId.c_str(), fromPuid.c_str());
         if (m_events.OnInviteReceived) m_events.OnInviteReceived(lobbyId, fromPuid, inviteId);

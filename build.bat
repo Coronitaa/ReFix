@@ -61,7 +61,7 @@ if "%ENABLE_EOS_LEGACY%"=="1" (
     cl /nologo /O2 /EHsc /LD /Fobuild\ src\eos_proxy.cpp src\upnp_firewall.cpp build\eos_fwd.obj /Febuild\EOSSDK-Win64-Shipping.dll user32.lib kernel32.lib advapi32.lib ws2_32.lib wininet.lib ole32.lib oleaut32.lib /link /DEF:src\eos_proxy.def
 ) else (
     echo [*] Building EOSSDK-Win64-Shipping.dll and RedboneEOS.dll [ReFix EOS v3 emulator]...
-    cl /nologo /O2 /Zi /EHsc /std:c++17 /DEOS_MONOLITHIC=1 /Fobuild\ /Isrc /Isrc\lan_core /Isrc\eossdk /Isrc\include /Isrc\include\steam src\eossdk\eos_module.cpp src\eossdk\core\refix_common.cpp src\eossdk\core\refix_config.cpp src\eossdk\core\refix_log.cpp src\eossdk\core\refix_hash.cpp src\eossdk\core\eos_ids.cpp src\eossdk\core\eos_identity.cpp src\eossdk\core\eos_dispatch.cpp src\eossdk\core\lobby_model.cpp src\eossdk\core\eos_online.cpp src\eossdk\net\refix_transport.cpp src\eossdk\net\lobby_directory.cpp src\eossdk\net\steam_backend.cpp src\eossdk\api\eos_api_platform.cpp src\eossdk\api\eos_api_connect.cpp src\eossdk\api\eos_api_user.cpp src\eossdk\api\eos_api_lobby.cpp src\eossdk\api\eos_api_sessions.cpp src\eossdk\api\eos_api_p2p.cpp src\eossdk\api\eos_api_storage.cpp src\eossdk\api\eos_api_anticheat.cpp src\eossdk\api\eos_api_ecom.cpp src\eossdk\api\eos_api_passthrough.cpp src\eossdk\core\eos_registry_redirect.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde64.c src\lan_core\refix_lan_firewall.cpp /LD build\eos_fwd.obj /Febuild\EOSSDK-Win64-Shipping.dll /Fdbuild\eos.pdb user32.lib kernel32.lib advapi32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib version.lib /link /DEF:src\eos_proxy.def /DEBUG /MAP:build\eos.map
+    cl /nologo /O2 /Zi /EHsc /std:c++17 /DEOS_MONOLITHIC=1 /Fobuild\ /Isrc /Isrc\lan_core /Isrc\eossdk /Isrc\include /Isrc\include\steam src\eossdk\eos_module.cpp src\eossdk\core\refix_common.cpp src\eossdk\core\refix_config.cpp src\eossdk\core\refix_log.cpp src\eossdk\core\refix_hash.cpp src\eossdk\core\eos_ids.cpp src\eossdk\core\eos_identity.cpp src\eossdk\core\eos_dispatch.cpp src\eossdk\core\lobby_model.cpp src\eossdk\core\eos_online.cpp src\eossdk\net\refix_transport.cpp src\eossdk\net\lobby_directory.cpp src\eossdk\net\steam_backend.cpp src\eossdk\api\eos_api_platform.cpp src\eossdk\api\eos_api_connect.cpp src\eossdk\api\eos_api_user.cpp src\eossdk\api\eos_api_lobby.cpp src\eossdk\api\eos_api_sessions.cpp src\eossdk\api\eos_api_p2p.cpp src\eossdk\api\eos_api_storage.cpp src\eossdk\api\eos_api_anticheat.cpp src\eossdk\api\eos_api_ecom.cpp src\eossdk\api\eos_api_rtc.cpp src\eossdk\api\eos_api_passthrough.cpp src\eossdk\core\eos_registry_redirect.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde64.c src\lan_core\refix_lan_firewall.cpp /LD build\eos_fwd.obj /Febuild\EOSSDK-Win64-Shipping.dll /Fdbuild\eos.pdb user32.lib kernel32.lib advapi32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib version.lib /link /DEF:src\eos_proxy.def /DEBUG /MAP:build\eos.map
 )
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling EOSSDK-Win64-Shipping.dll & exit /b 1 )
 copy /Y build\EOSSDK-Win64-Shipping.dll build\RedboneEOS.dll >nul
@@ -149,6 +149,16 @@ cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tests\test_appearance.cpp
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_appearance.exe & exit /b 1 )
 bin\test_appearance.exe
 if %ERRORLEVEL% neq 0 ( echo [!] test_appearance failed & exit /b 1 )
+echo [*] Building test_photon_leave.exe ^(Photon LeaveRoom and voice room suffix^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Itests /Fobuild\ tests\test_photon_leave.cpp src\photon\pn_server.cpp src\photon\pn_proto18.cpp src\photon\pn_crypto.cpp src\photon\pn_fusion.cpp src\photon\pn_quantum.cpp /Febin\test_photon_leave.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_photon_leave.exe & exit /b 1 )
+bin\test_photon_leave.exe
+if %ERRORLEVEL% neq 0 ( echo [!] test_photon_leave failed & exit /b 1 )
+echo [*] Building test_enet_frag.exe ^(ENet unsequenced fragmentation^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Itests /Fobuild\ tests\test_enet_frag.cpp src\photon\pn_enet.cpp /Febin\test_enet_frag.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_enet_frag.exe & exit /b 1 )
+bin\test_enet_frag.exe
+if %ERRORLEVEL% neq 0 ( echo [!] test_enet_frag failed & exit /b 1 )
 echo [*] Building refix_style_lab.exe ^(overlay style designer^)...
 cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tools\style_lab.cpp src\overlay\blu_license.cpp src\overlay\overlay_theme.cpp src\overlay\overlay_decor.cpp src\overlay\overlay_appearance.cpp src\overlay\overlay_color_presets.cpp src\overlay\styles\*.cpp src\imgui\imgui.cpp src\imgui\imgui_draw.cpp src\imgui\imgui_widgets.cpp src\imgui\imgui_tables.cpp src\imgui\imgui_impl_win32.cpp src\imgui\imgui_impl_dx11.cpp /Febin\refix_style_lab.exe /link user32.lib gdi32.lib shell32.lib ole32.lib dwmapi.lib imm32.lib d3d11.lib d3dcompiler.lib dxgi.lib
 if %ERRORLEVEL% neq 0 ( echo [!] Error building refix_style_lab.exe & exit /b 1 )

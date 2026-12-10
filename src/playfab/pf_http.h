@@ -12,6 +12,7 @@ void InstallCryptoHooks();
 bool Install(uint64_t steamId, const std::string& personaName);
 void Shutdown();
 bool IsActive();
+bool IsHttpsReady();
 
 // Translates a Winsock connect destination targeting virtual PlayFab IP (127.81.0.1:443)
 // to the in-process loopback HTTPS responder (127.0.0.1:<port>).

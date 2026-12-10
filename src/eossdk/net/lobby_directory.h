@@ -49,6 +49,7 @@ struct DirectoryEvents {
 struct PeerRef {
     Endpoint Udp;
     uint64_t SteamId = 0;
+    bool     UdpVerified = false;
     bool Valid() const { return SteamId != 0 || Udp.Valid(); }
 };
 
@@ -91,6 +92,7 @@ public:
     void        RequestSearch();                          // ask hosts to re-announce
     std::vector<LobbyRecord> Snapshot() const;            // everything currently known
     bool        Join(const LobbyRecord& target, const LobbyMember& self);
+    bool        JoinViaSteam(const LobbyRecord& target, const LobbyMember& self);
     bool        Leave(const std::string& lobbyId, const std::string& puid);
     bool        SendInvite(const std::string& lobbyId, const std::string& targetPuid);
 
@@ -133,6 +135,7 @@ private:
     std::thread                            m_maintenance;
     uint64_t                               m_lastAnnounceMs = 0;
     uint64_t                               m_lastSteamListMs = 0;
+    bool                                   m_steamInstalled = false;
 };
 
 } // namespace refix

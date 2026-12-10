@@ -4788,7 +4788,7 @@ static bool EnsureOriginal() {
     if (!ReFix::NetworkModeManager::IsOnline()) {
         InitializeLanForwardTable();
 #if REFIX_LAN_EDITION
-        refix::overlay::saves::InitEarly();
+        if (refix::overlay::saves::IsIsolateSavesEnabled()) refix::overlay::saves::InitEarly();
 #endif
         return true;
     }
@@ -5652,7 +5652,7 @@ extern "C" __declspec(dllexport) void ReFix_EarlyBootHooks() {
     if (s_done.exchange(true)) return;
 #if REFIX_LAN_EDITION
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        refix::overlay::saves::InitEarly();
+        if (refix::overlay::saves::IsIsolateSavesEnabled()) refix::overlay::saves::InitEarly();
         refix::playfab::http::InstallCryptoHooks();
     }
 #endif

@@ -474,6 +474,34 @@ bool Emulator::HandleFusionProtocol(Peer& peer, const Raw& data) {
                 return true;
             }
             return false;
+        case PnFusion::MSG_DISCONNECT:
+            room.fusionRelayInfo.erase(peer.actor);
+            room.fusionConfigWaiters.erase(peer.actor);
+            if (peer.actor == room.fusionServer) {
+                for (const auto& [nr, a] : room.actors)
+                    if (nr != peer.actor) SendFusionMessage(room, nr, buffer);
+            } else if (room.fusionServer) {
+                SendFusionMessage(room, room.fusionServer, buffer);
+            }
+            return true;
+        case PnFusion::MSG_HOST_MIGRATION:
+        case PnFusion::MSG_CHANGE_MASTER_CLIENT:
+            if (room.fusionServer && peer.actor != room.fusionServer) {
+                SendFusionMessage(room, room.fusionServer, buffer);
+            } else {
+                for (const auto& [nr, a] : room.actors)
+                    if (nr != peer.actor) SendFusionMessage(room, nr, buffer);
+            }
+            return true;
+        case PnFusion::MSG_DUMMY_TRAFFIC_SYNC:
+            if (room.fusionDisableNatPunch) return true;
+            if (room.fusionServer && peer.actor != room.fusionServer) {
+                SendFusionMessage(room, room.fusionServer, buffer);
+            } else {
+                for (const auto& [nr, a] : room.actors)
+                    if (nr != peer.actor) SendFusionMessage(room, nr, buffer);
+            }
+            return true;
         default:
             return false;
     }
@@ -752,7 +780,13 @@ bool Emulator::HandleFusionJoin(Peer& peer, Room& room, const std::string& buffe
         HandleFusionSharedJoin(peer, room, header, join);
         return true;
     }
-    if (join.peerMode == PnFusion::PEER_SERVER) room.fusionServer = peer.actor;
+    if (join.peerMode == PnFusion::PEER_SERVER) {
+        room.fusionServer = peer.actor;
+        room.fusionDisableNatPunch = (join.joinRequests & PnFusion::JOIN_REQUEST_DISABLE_NAT_PUNCH) != 0;
+    }
+    if ((join.joinRequests & PnFusion::JOIN_REQUEST_DISABLE_NAT_PUNCH) != 0) {
+        room.fusionDisableNatPunch = true;
+    }
     join.type = PnFusion::JOIN_CONFIRMATION;
     join.playerRef = peer.actor;
     if (join.uniqueId.bytes.size() != PnFusion::UNIQUE_ID_SIZE) join.uniqueId = { true, FusionUniqueId(peer) };
@@ -901,10 +935,10 @@ std::string Emulator::FusionUniqueId(const Peer& peer) const {
 // The client handles Start asynchronously and waits only ~100 ms for it to finish when a ReflexiveInfo arrives
 // (it then fails with StartGameException), so the message is held back for a moment instead of following Start.
 void Emulator::ScheduleServerReflexiveInfo(Room& room, int32_t actor, const PnFusion::Header& header) {
-    constexpr uint32_t kReflexiveInfoDelayMs = 1500;
+    const uint32_t delayMs = room.fusionDisableNatPunch ? 600 : 1500;
     PnFusion::ReflexiveInfo info;
     info.actorId = (uint32_t)room.fusionServer;
-    room.fusionRelayInfo[actor] = { m_nowMs + kReflexiveInfoDelayMs, PnFusion::BuildReflexiveInfo(header, info) };
+    room.fusionRelayInfo[actor] = { m_nowMs + delayMs, PnFusion::BuildReflexiveInfo(header, info) };
 
     // The server maps the UniqueId in a client's connect request to that client's actor from the client's own
     // ReflexiveInfo, which these clients never send, so the plugin sends it on their behalf (no addresses).
@@ -1212,9 +1246,11 @@ void Emulator::LeaveRoom(uint64_t key, bool sendResponse) {
         m_env.roomHosted(name, false);
         return;
     }
-    if (room.master == actor) SetMaster(room, room.actors.begin()->first);
+    const bool masterChanged = (room.master == actor);
+    if (masterChanged) SetMaster(room, room.actors.begin()->first);
     if (room.flags & RF_SUPPRESS_ROOM_EVENTS) return;
-    Params ev = { { P_ACTOR_NR, Int(actor) }, { P_MASTER_CLIENT, Int(room.master) }, { P_IS_INACTIVE, Bool(false) } };
+    Params ev = { { P_ACTOR_NR, Int(actor) }, { P_IS_INACTIVE, Bool(false) } };
+    if (masterChanged) ev[P_MASTER_CLIENT] = Int(room.master);
     for (const auto& [nr, a] : room.actors) SendEvent(room, nr, EV_LEAVE, ev, true, 0);
 }
 

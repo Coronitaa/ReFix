@@ -382,8 +382,24 @@ EOS_DECLARE_FUNC(void) EOS_Lobby_JoinLobby(EOS_HLobby Handle, const EOS_Lobby_Jo
         g_pendingJoins.push_back(pending);
     }
 
-    // A host that never answers must not leave the title waiting forever.
+    // Retry via Steam if direct LAN UDP join gets no reply within 2.5 s.
+    LobbyRecord targetCopy = details->Record;
     std::string lobbyId = pending.LobbyId;
+    if (targetCopy.DiscoveredViaLan && (targetCopy.OwnerSteamId || targetCopy.SteamLobbyId)) {
+        Dispatcher::Get().PostAfter(2500, [targetCopy, self]() {
+            bool stillPending = false;
+            {
+                std::lock_guard<std::mutex> lock(g_joinMutex);
+                for (const auto& p : g_pendingJoins) {
+                    if (!p.Done && p.LobbyId == targetCopy.LobbyId) { stillPending = true; break; }
+                }
+            }
+            if (stillPending && SteamBackend::Get().Available()) {
+                RFLOG(Lobby, "UDP join for %s timed out after 2500 ms; retrying via Steam", targetCopy.LobbyId.c_str());
+                LobbyDirectory::Get().JoinViaSteam(targetCopy, self);
+            }
+        });
+    }
     Dispatcher::Get().PostAfter(8000, [lobbyId]() { CompleteJoin(lobbyId, ER::EOS_TimedOut); });
 }
 

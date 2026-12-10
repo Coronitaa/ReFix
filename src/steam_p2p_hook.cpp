@@ -1452,8 +1452,10 @@ static int WSAAPI Hook_bind(SOCKET s, const struct sockaddr* name, int namelen)
         int res = g_orig_bind(s, name, namelen);
         if (res != 0) {
             int err = WSAGetLastError();
-            // Port Virtualization on WSAEADDRINUSE (10048) for game ports
-            if (err == WSAEADDRINUSE && (service == SocketServiceType::Game || IsGamePort(requestedPort))) {
+            // Port Virtualization on WSAEADDRINUSE (10048) for Game and Voice ports
+            const bool isVoice = (service == SocketServiceType::Voice || IsVoicePort(requestedPort));
+            const bool isGame  = (service == SocketServiceType::Game || IsGamePort(requestedPort));
+            if (err == WSAEADDRINUSE && (isGame || isVoice)) {
                 int slot = UnrealSteamEmu::GetInstanceSlot();
                 uint16_t basePort = (slot >= 1) ? (uint16_t)(requestedPort + slot * 10) : (uint16_t)(requestedPort + 1);
                 sockaddr_storage retryAddr;
@@ -1467,18 +1469,19 @@ static int WSAAPI Hook_bind(SOCKET s, const struct sockaddr* name, int namelen)
                             std::lock_guard<std::recursive_mutex> lg(g_peerMutex);
                             g_portRemap[requestedPort] = newPort;
                         }
-                        g_virtualizedGamePort.store(newPort);
-                        SteamP2PHook::Log("[PortVirtualization] Port %u collision (WSAEADDRINUSE) in slot %d -> virtualized to %u",
-                            requestedPort, slot, newPort);
-
-                        ReFix_OnGamePortVirtualized(newPort);
+                        if (!isVoice) {
+                            g_virtualizedGamePort.store(newPort);
+                            ReFix_OnGamePortVirtualized(newPort);
+                        }
+                        SteamP2PHook::Log("[PortVirtualization] %s port %u collision (WSAEADDRINUSE) in slot %d -> virtualized to %u",
+                            isVoice ? "Voice" : "Game", requestedPort, slot, newPort);
 
                         std::lock_guard<std::recursive_mutex> lg(g_socketMutex);
                         auto& ctx = g_socketContexts[s];
                         ctx.socket = s;
                         ctx.localPort = newPort;
                         ctx.virtualPort = newPort;
-                        ctx.serviceType = SocketServiceType::Game;
+                        ctx.serviceType = isVoice ? SocketServiceType::Voice : SocketServiceType::Game;
                         ctx.lastActivity = GetTickCount();
                         return 0; // Success!
                     }

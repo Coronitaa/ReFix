@@ -19,8 +19,9 @@ constexpr uint8_t P_FUSION_DATA = 245;
 // Message ids (ProtocolSerializer registration order): 1 Join, 2 NetworkConfigSync, 3 ReflexiveInfo,
 // 4 Disconnect, 5 Start, 6 Snapshot, 7 HostMigration, 8 PlayerRefMapping, 9 ChangeMasterClient,
 // 10 DummyTrafficSync.
-constexpr uint8_t MSG_JOIN = 1, MSG_NETWORK_CONFIG_SYNC = 2, MSG_REFLEXIVE_INFO = 3, MSG_START = 5,
-                  MSG_SNAPSHOT = 6, MSG_PLAYER_REF_MAPPING = 8;
+constexpr uint8_t MSG_JOIN = 1, MSG_NETWORK_CONFIG_SYNC = 2, MSG_REFLEXIVE_INFO = 3, MSG_DISCONNECT = 4,
+                  MSG_START = 5, MSG_SNAPSHOT = 6, MSG_HOST_MIGRATION = 7, MSG_PLAYER_REF_MAPPING = 8,
+                  MSG_CHANGE_MASTER_CLIENT = 9, MSG_DUMMY_TRAFFIC_SYNC = 10;
 constexpr uint8_t SNAPSHOT_DATA = 1, SNAPSHOT_CONFIRMATION = 2; // Snapshot.SnapshotType
 constexpr uint8_t SYNC_REQUEST = 1, SYNC_RESPONSE = 2, SYNC_OVERRIDE = 3; // NetworkConfigSync.SyncType
 constexpr int32_t JOIN_REQUEST_NETWORK_CONFIG = 2, JOIN_REQUEST_REFLEXIVE_INFO = 4,

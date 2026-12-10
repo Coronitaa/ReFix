@@ -62,7 +62,7 @@ std::string Narrow(PCWSTR w) {
 
 int WSAAPI Hooked_getaddrinfo(PCSTR node, PCSTR service, const ADDRINFOA* hints, PADDRINFOA* result) {
     if (node) {
-        if (refix::playfab::http::IsActive() && refix::playfab::http::IsPlayFabHost(node)) {
+        if (refix::playfab::http::IsHttpsReady() && refix::playfab::http::IsPlayFabHost(node)) {
             LogOnce("PlayFab-DNS", node, refix::playfab::http::VirtualIpString());
             node = refix::playfab::http::VirtualIpString();
         } else if (Matches(node)) {
@@ -75,7 +75,7 @@ int WSAAPI Hooked_getaddrinfo(PCSTR node, PCSTR service, const ADDRINFOA* hints,
 int WSAAPI Hooked_GetAddrInfoW(PCWSTR node, PCWSTR service, const ADDRINFOW* hints, PADDRINFOW* result) {
     if (node) {
         std::string n = Narrow(node);
-        if (refix::playfab::http::IsActive() && refix::playfab::http::IsPlayFabHost(n.c_str())) {
+        if (refix::playfab::http::IsHttpsReady() && refix::playfab::http::IsPlayFabHost(n.c_str())) {
             LogOnce("PlayFab-DNS", n, refix::playfab::http::VirtualIpString());
             node = refix::playfab::http::VirtualIpWideString();
         } else if (Matches(n)) {
@@ -91,7 +91,7 @@ int WSAAPI Hooked_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName, DWORD dwName
                                  LPHANDLE lpHandle) {
     if (pName) {
         std::string n = Narrow(pName);
-        if (refix::playfab::http::IsActive() && refix::playfab::http::IsPlayFabHost(n.c_str())) {
+        if (refix::playfab::http::IsHttpsReady() && refix::playfab::http::IsPlayFabHost(n.c_str())) {
             LogOnce("PlayFab-DNS", n, refix::playfab::http::VirtualIpString());
             pName = refix::playfab::http::VirtualIpWideString();
         } else if (Matches(n)) {
@@ -104,7 +104,7 @@ int WSAAPI Hooked_GetAddrInfoExW(PCWSTR pName, PCWSTR pServiceName, DWORD dwName
 
 hostent* WSAAPI Hooked_gethostbyname(const char* name) {
     if (name) {
-        if (refix::playfab::http::IsActive() && refix::playfab::http::IsPlayFabHost(name)) {
+        if (refix::playfab::http::IsHttpsReady() && refix::playfab::http::IsPlayFabHost(name)) {
             LogOnce("PlayFab-DNS", name, refix::playfab::http::VirtualIpString());
             return (hostent*)refix::playfab::http::PlayFabHostEnt();
         }

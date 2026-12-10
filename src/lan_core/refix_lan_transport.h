@@ -224,6 +224,8 @@ private:
     uint16_t m_discoveryPort = 47584;
     PeerId m_localPeerId;
     LanEndpoint m_localDataEndpoint;
+    uint8_t m_localPrefixLen = 24;
+    std::vector<uint32_t> m_interfaceBroadcasts;
     std::atomic<ILanTransportListener*> m_listener{nullptr};
     std::function<bool(const PeerId&)> m_admissionFilter;
     std::function<bool(const PeerId&, const LanEndpoint&)> m_endpointValidator;

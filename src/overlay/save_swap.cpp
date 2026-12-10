@@ -929,11 +929,36 @@ struct SaveRedirectRule {
 static std::vector<SaveRedirectRule> g_redirectRules;
 static std::recursive_mutex g_redirectMutex;
 static bool g_hooksInstalled = false;
+static bool g_regHooksActive = false;
 static HANDLE g_profileGateEvent = nullptr;
 static std::atomic<bool> g_gateActive{ false };
 static std::atomic<DWORD> g_gateOwnerThreadId{ 0 };
 static std::wstring g_activeProfileId;
 static thread_local int t_bypassCount = 0;
+
+std::string FindReFixIniPathForSaves() {
+    auto dirOf = [](HMODULE mod) -> std::string {
+        char buf[MAX_PATH] = {};
+        if (!GetModuleFileNameA(mod, buf, MAX_PATH)) return {};
+        std::string s(buf);
+        const size_t slash = s.find_last_of("\\/");
+        return slash != std::string::npos ? s.substr(0, slash + 1) : std::string();
+    };
+    const std::string exeDir = dirOf(nullptr);
+    HMODULE selfMod = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&FindReFixIniPathForSaves), &selfMod);
+    const std::string dllDir = dirOf(selfMod);
+    if (!dllDir.empty() && GetFileAttributesA((dllDir + "ReFix.ini").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return dllDir + "ReFix.ini";
+    }
+    std::string up;
+    for (int i = 0; i < 6 && !exeDir.empty(); ++i, up += "..\\") {
+        const std::string cand = exeDir + up + "ReFix.ini";
+        if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    }
+    return exeDir + "ReFix.ini";
+}
 
 std::wstring NormalizePath(const wchar_t* in) {
     if (!in || !*in) return L"";
@@ -1780,15 +1805,17 @@ static void HookExport(const char* name, void* hookFn, void** trueFn) {
     }
 }
 
-static void HookRegDualExport(const char* name, void* hookKb, void** trueKb, void* hookAdv, void** trueAdv) {
+static bool HookRegDualExport(const char* name, void* hookKb, void** trueKb, void* hookAdv, void** trueAdv) {
     HMODULE hKBase = GetModuleHandleW(L"kernelbase.dll");
     HMODULE hAdv = LoadLibraryW(L"advapi32.dll");
     void* pKb = hKBase ? (void*)GetProcAddress(hKBase, name) : nullptr;
     void* pAdv = hAdv ? (void*)GetProcAddress(hAdv, name) : nullptr;
+    bool hookedAny = false;
     if (pKb && hookKb && trueKb) {
         MH_STATUS st = MH_CreateHook(pKb, hookKb, trueKb);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
             MH_EnableHook(pKb);
+            hookedAny = true;
         } else {
             ReFixLog("[Saves] HookRegDualExport kb %s failed (st=%d)", name, (int)st);
         }
@@ -1797,10 +1824,12 @@ static void HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
         MH_STATUS st = MH_CreateHook(pAdv, hookAdv, trueAdv);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
             MH_EnableHook(pAdv);
+            hookedAny = true;
         } else {
             ReFixLog("[Saves] HookRegDualExport adv %s failed (st=%d)", name, (int)st);
         }
     }
+    return hookedAny;
 }
 
 static std::recursive_mutex g_regMutex;
@@ -2444,7 +2473,7 @@ void InstallFileSystemHooks() {
 #undef HOOK_API
 
 #define HOOK_REG(fn) HookRegDualExport(#fn, (void*)Hook##fn<0>, (void**)&True##fn[0], (void*)Hook##fn<1>, (void**)&True##fn[1])
-    HOOK_REG(RegOpenKeyExW);
+    const bool regOpenOk = HOOK_REG(RegOpenKeyExW);
     HOOK_REG(RegOpenKeyExA);
     HOOK_REG(RegCreateKeyExW);
     HOOK_REG(RegCreateKeyExA);
@@ -2458,7 +2487,7 @@ void InstallFileSystemHooks() {
     HOOK_REG(RegDeleteKeyExA);
     HOOK_REG(RegGetValueW);
     HOOK_REG(RegGetValueA);
-    HOOK_REG(RegSetValueExW);
+    const bool regSetOk = HOOK_REG(RegSetValueExW);
     HOOK_REG(RegSetValueExA);
     HOOK_REG(RegDeleteValueW);
     HOOK_REG(RegDeleteValueA);
@@ -2466,6 +2495,7 @@ void InstallFileSystemHooks() {
     HOOK_REG(RegCloseKey);
 #undef HOOK_REG
 
+    g_regHooksActive = regOpenOk && regSetOk;
     g_hooksInstalled = true;
     ReFixLog("[Saves] Multi-instance filesystem redirection hooks installed successfully");
 }
@@ -2475,7 +2505,29 @@ ScopedBypass::~ScopedBypass() {
     if (t_bypassCount > 0) --t_bypassCount;
 }
 
+bool IsIsolateSavesEnabled() {
+    static const bool enabled = []() {
+        const std::string ini = FindReFixIniPathForSaves();
+        char val[16] = {};
+        GetPrivateProfileStringA("Overlay", "IsolateSaves", "true", val, sizeof(val), ini.c_str());
+        return _stricmp(val, "false") != 0 && strcmp(val, "0") != 0 && _stricmp(val, "no") != 0 && _stricmp(val, "off") != 0;
+    }();
+    return enabled;
+}
+
+bool IsUnityRegistryRedirectActive() {
+    InitUnityRegistryTarget();
+    return IsIsolateSavesEnabled() && g_hooksInstalled && g_regHooksActive && g_regTarget.valid;
+}
+
 void InitEarly() {
+    if (!IsIsolateSavesEnabled()) {
+        static std::atomic<bool> logged{ false };
+        if (!logged.exchange(true)) {
+            ReFixLog("[Saves] IsolateSaves=false in ReFix.ini; skipping early filesystem and registry hooks");
+        }
+        return;
+    }
     if (!g_profileGateEvent) {
         g_profileGateEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
@@ -2518,6 +2570,10 @@ void SyncUnityRegistryAfterPull(const std::wstring& profileId) {
 void SwitchTo(const Profile& active, const std::vector<Profile>& all) {
     (void)all;
     g_activeProfileId = active.id;
+    if (!IsIsolateSavesEnabled()) {
+        SignalProfileGate();
+        return;
+    }
     const std::vector<Location> locations = DetectLocations();
     EnableMultiInstanceRedirection(locations, active);
     SignalProfileGate();
@@ -2573,6 +2629,7 @@ std::vector<Location> OwnedBy(const std::wstring& profileId) {
 }
 
 std::wstring GetActiveSaveDir(const std::wstring& label) {
+    if (!IsIsolateSavesEnabled()) return L"";
     std::wstring targetLabel = label;
     std::wstring livePath;
     std::vector<std::wstring> keepList;
@@ -2623,6 +2680,7 @@ static std::wstring UnityPrefRegValueName(const char* utf8Key) {
 }
 
 static std::wstring ActiveUnityRegPrefix() {
+    if (!IsIsolateSavesEnabled()) return L"";
     InitUnityRegistryTarget();
     if (!g_regTarget.valid) return L"";
     if (g_gateActive && !g_regReady.load(std::memory_order_acquire)) {

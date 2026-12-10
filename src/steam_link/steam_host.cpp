@@ -965,6 +965,10 @@ bool InitAsBridgeApp() {
     g_user = user;
     g_self = g_api.GetSteamID(user);
     g_initialAccountId = (uint32_t)(g_self & 0xFFFFFFFFULL);
+    if (IsWine()) {
+        Log("Wine/Proton SteamLink initialized: steamId=%llu bridgeApp=%u",
+            (unsigned long long)g_self, g_bridgeAppId ? g_bridgeAppId : 480);
+    }
     g_utils = g_api.UtilsIface();
     g_apps = g_api.AppsIface ? g_api.AppsIface() : nullptr;
     g_matchmaking = g_api.MatchmakingIface ? g_api.MatchmakingIface() : nullptr;
@@ -1461,7 +1465,7 @@ int RunProbe(const wchar_t* csvAppIds) {
     }
     if (!pipe || !user) {
         FreeLibrary(h);
-        if (regSignedIn || activeUser != 0) {
+        if (activeUser != 0) {
             return emitFallbackSignedIn(76561197960265728ULL + (uint64_t)activeUser);
         }
         WriteStdout("NOT_SIGNED_IN\n");

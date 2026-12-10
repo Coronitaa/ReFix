@@ -390,6 +390,13 @@ bool CreateLoopbackPlayFabCert() {
         nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
         nullptr, &cred, nullptr, nullptr, &g_serverCred, &exp);
     if (st != SEC_E_OK) {
+        // Retry without explicit protocol mask for Wine/Proton Schannel compatibility.
+        cred.grbitEnabledProtocols = 0;
+        st = g_sec.AcquireCredentialsHandleW(
+            nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
+            nullptr, &cred, nullptr, nullptr, &g_serverCred, &exp);
+    }
+    if (st != SEC_E_OK) {
         ReFixLog("[PlayFab-HTTP] AcquireCredentialsHandleW failed (0x%08lx)", (unsigned long)st);
         return false;
     }
@@ -1023,6 +1030,12 @@ void Shutdown() {
 
 bool IsActive() {
     return g_active.load(std::memory_order_acquire);
+}
+
+bool IsHttpsReady() {
+    return g_active.load(std::memory_order_acquire) &&
+           g_certReady.load(std::memory_order_acquire) &&
+           g_httpsPort.load(std::memory_order_acquire) != 0;
 }
 
 bool IsPlayFabHost(const char* host) {

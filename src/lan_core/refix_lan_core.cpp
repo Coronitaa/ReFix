@@ -159,12 +159,9 @@ public:
             m_byEndpoint[info.endpoint] = info.peerId;
         }
 
-        // Multiple instances can share the same Steam tunnel account on one PC or LAN;
-        // keep each peer's SteamID intact and keep the first-registered peer in m_bySteamId.
+        auto now = std::chrono::steady_clock::now();
         if (info.externalId.numericId != 0) {
-            if (m_bySteamId.find(info.externalId.numericId) == m_bySteamId.end()) {
-                m_bySteamId[info.externalId.numericId] = info.peerId;
-            }
+            UpdateSteamMappingLocked(info.externalId.numericId, info, now);
         }
 
         // Collision resolution for new PUID: if another peer held it, disassociate it
@@ -181,7 +178,7 @@ public:
 
         auto& p = m_peers[info.peerId];
         p = info;
-        p.lastSeen = std::chrono::steady_clock::now();
+        p.lastSeen = now;
     }
 
     void TouchPeer(const PeerId& peerId) override {
@@ -214,10 +211,11 @@ public:
             }
         }
 
+        auto now = std::chrono::steady_clock::now();
         if (extId.numericId != 0) {
-            if (m_bySteamId.find(extId.numericId) == m_bySteamId.end()) {
-                m_bySteamId[extId.numericId] = peerId;
-            }
+            PeerInfo incoming = it->second;
+            incoming.externalId = extId;
+            UpdateSteamMappingLocked(extId.numericId, incoming, now);
         }
 
         // Collision handling for PUID
@@ -233,7 +231,7 @@ public:
         }
 
         it->second.externalId = extId;
-        it->second.lastSeen = std::chrono::steady_clock::now();
+        it->second.lastSeen = now;
     }
 
     std::optional<PeerInfo> FindByPeerId(const PeerId& peerId) const override {
@@ -343,6 +341,32 @@ public:
     }
 
 private:
+    static bool IsLoopbackIp(uint32_t ipv4) {
+        return ipv4 != 0 && (ipv4 >> 24) == 127;
+    }
+
+    // Replace stale or restarted remote peers while preserving active local multi-instance mappings.
+    void UpdateSteamMappingLocked(uint64_t steamId, const PeerInfo& incoming,
+                                  std::chrono::steady_clock::time_point now) {
+        auto sIt = m_bySteamId.find(steamId);
+        if (sIt == m_bySteamId.end()) {
+            m_bySteamId[steamId] = incoming.peerId;
+            return;
+        }
+        if (sIt->second == incoming.peerId) return;
+        auto oldIt = m_peers.find(sIt->second);
+        const bool replace =
+            (oldIt == m_peers.end()) ||
+            (oldIt->second.state == PeerTransportState::Stale) ||
+            (oldIt->second.state == PeerTransportState::Unreachable) ||
+            ((now - oldIt->second.lastSeen) > std::chrono::seconds(8)) ||
+            (!oldIt->second.endpoint.IsValid() && incoming.endpoint.IsValid()) ||
+            (oldIt->second.endpoint.IsValid() && incoming.endpoint.IsValid() &&
+             oldIt->second.endpoint != incoming.endpoint &&
+             !IsLoopbackIp(oldIt->second.endpoint.ipv4) && !IsLoopbackIp(incoming.endpoint.ipv4));
+        if (replace) sIt->second = incoming.peerId;
+    }
+
     mutable std::mutex m_mutex;
     std::unordered_map<PeerId, PeerInfo> m_peers;
     std::unordered_map<LanEndpoint, PeerId> m_byEndpoint;

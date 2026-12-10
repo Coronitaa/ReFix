@@ -148,16 +148,48 @@ uint64_t ActiveLobbyID() {
 bool SendMessage(uint64_t steamID, const void* data, uint32_t size, int channel, bool reliable) {
     if (!data || !size || !EnsureAttached()) return false;
     auto& core = refix::lan::ILanCore::Get();
-    auto peerId = core.Peers().FindBySteamId(steamID);
+    refix::lan::ExternalId extId;
+    extId.platform = refix::lan::ExternalPlatform::Steam;
+    extId.numericId = steamID;
+    auto peerId = core.Peers().FindByExternalId(extId);
+    if (!peerId) peerId = core.Peers().FindBySteamId(steamID);
+
+    std::optional<refix::lan::PeerInfo> peer;
+    if (peerId) {
+        peer = core.Peers().FindByPeerId(*peerId);
+        if (!peer || !peer->endpoint.IsValid()) {
+            peerId.reset();
+            peer.reset();
+        } else {
+            std::lock_guard<std::mutex> lock(g_idCacheMutex);
+            g_peerToSteam[*peerId] = steamID;
+            g_steamToPeer[steamID] = *peerId;
+        }
+    }
     if (!peerId) {
-        std::lock_guard<std::mutex> lock(g_idCacheMutex);
-        auto it = g_steamToPeer.find(steamID);
-        if (it != g_steamToPeer.end()) peerId = it->second;
+        std::optional<refix::lan::PeerId> cached;
+        {
+            std::lock_guard<std::mutex> lock(g_idCacheMutex);
+            auto it = g_steamToPeer.find(steamID);
+            if (it != g_steamToPeer.end()) cached = it->second;
+        }
+        if (cached) {
+            auto info = core.Peers().FindByPeerId(*cached);
+            if (info && info->endpoint.IsValid() && info->externalId.numericId == steamID) {
+                peerId = cached;
+                peer = info;
+            } else {
+                std::lock_guard<std::mutex> lock(g_idCacheMutex);
+                g_steamToPeer.erase(steamID);
+                g_peerToSteam.erase(*cached);
+            }
+        }
     }
     if (!peerId) {
         for (const auto& p : core.Peers().GetAllPeers()) {
-            if (p.externalId.numericId == steamID) {
+            if (p.externalId.numericId == steamID && p.endpoint.IsValid()) {
                 peerId = p.peerId;
+                peer = p;
                 std::lock_guard<std::mutex> lock(g_idCacheMutex);
                 g_peerToSteam[p.peerId] = steamID;
                 g_steamToPeer[steamID] = p.peerId;
@@ -165,9 +197,7 @@ bool SendMessage(uint64_t steamID, const void* data, uint32_t size, int channel,
             }
         }
     }
-    if (!peerId) return false;
-    auto peer = core.Peers().FindByPeerId(*peerId);
-    if (!peer || !peer->endpoint.IsValid()) return false;
+    if (!peerId || !peer || !peer->endpoint.IsValid()) return false;
     std::vector<uint8_t> tagged;
     uint8_t lanChannel = kPhotonLanChannel;
     if (channel != kPhotonSteamChannel) {

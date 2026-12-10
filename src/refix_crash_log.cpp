@@ -19,6 +19,9 @@ constexpr int kMaxFrames = 24;
 std::atomic<int> g_logged{ 0 };
 HMODULE g_self = nullptr;
 bool g_logForeign = true;
+wchar_t g_il2cppProbePath[MAX_PATH] = {};
+wchar_t g_il2cppFallbackPath[MAX_PATH] = {};
+std::atomic<bool> g_il2cppProbeArmed{ false };
 
 bool IsFatal(DWORD code) {
     switch (code) {
@@ -77,11 +80,38 @@ bool ReadText(const char* p, char* out, size_t cap) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+bool IsUnityRuntimeModule(const void* address) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(address), &mod) || !mod)
+        return false;
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(mod, path, MAX_PATH);
+    const char* name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    return _stricmp(name, "GameAssembly.dll") == 0 || _stricmp(name, "UnityPlayer.dll") == 0;
+}
+
+void MaybePromoteIl2CppFallback(const void* faultAddr) {
+    if (!g_il2cppProbeArmed.load(std::memory_order_acquire)) return;
+    if (!g_il2cppProbePath[0] || !g_il2cppFallbackPath[0]) return;
+    if (!IsUnityRuntimeModule(faultAddr)) return;
+    if (GetFileAttributesW(g_il2cppProbePath) == INVALID_FILE_ATTRIBUTES) return;
+    HANDLE h = CreateFileW(g_il2cppFallbackPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        const char msg[] = "fallback=1\r\n";
+        DWORD written = 0;
+        WriteFile(h, msg, sizeof(msg) - 1, &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
 LONG CALLBACK OnException(PEXCEPTION_POINTERS ep) {
     const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
     // Probing the stack faults by design (guarded by __try); the vectored handler sees those first.
     static thread_local bool inHandler = false;
     if (inHandler || !IsFatal(rec->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
+    MaybePromoteIl2CppFallback(rec->ExceptionAddress);
     if (!g_logForeign && !InSelf(rec->ExceptionAddress)) return EXCEPTION_CONTINUE_SEARCH;
     if (g_logged.fetch_add(1) >= kMaxLoggedCrashes) return EXCEPTION_CONTINUE_SEARCH;
     inHandler = true;
@@ -128,4 +158,16 @@ void ReFix_InstallCrashLog() {
     char flag[8] = {};
     g_logForeign = GetEnvironmentVariableA("REFIX_CRASH_ALL", flag, sizeof(flag)) > 0 && flag[0] == '1';
     AddVectoredExceptionHandler(1, OnException);
+}
+
+void ReFix_SetIl2CppProbePaths(const wchar_t* activeProbePath, const wchar_t* fallbackFlagPath) {
+    g_il2cppProbeArmed.store(false, std::memory_order_release);
+    if (!activeProbePath || !activeProbePath[0] || !fallbackFlagPath || !fallbackFlagPath[0]) {
+        g_il2cppProbePath[0] = L'\0';
+        g_il2cppFallbackPath[0] = L'\0';
+        return;
+    }
+    wcsncpy_s(g_il2cppProbePath, activeProbePath, _TRUNCATE);
+    wcsncpy_s(g_il2cppFallbackPath, fallbackFlagPath, _TRUNCATE);
+    g_il2cppProbeArmed.store(true, std::memory_order_release);
 }

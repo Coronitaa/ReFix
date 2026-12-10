@@ -8,6 +8,7 @@
 #include "overlay_i18n.h"
 #include "overlay_sound.h"
 #include "overlay_text.h"
+#include "../refix_wine.h"
 #include "profile_store.h"
 #include "save_swap.h"
 #include "steam_overlay_block.h"
@@ -284,9 +285,50 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
     std::optional<Profile> steamProfile;
 #if REFIX_STEAM_LINK
     std::wstring steamErr;
-    const std::optional<SteamSession> session = profiles::ReadSteamSession(steamErr);
+    std::optional<SteamSession> session = profiles::ReadSteamSession(steamErr);
     bool enableSteamLink = false;
-    if (refix::steamlink::SteamInstalled()) {
+    bool steamLinkStarted = false;
+    auto startSteamLinkOnce = [&]() {
+        if (!steamLinkStarted) {
+            steamLinkStarted = true;
+            StartSteamLinkWithBridge(appId, g_cfg.blockSteamOverlay);
+        }
+    };
+    const bool steamInstalled = refix::steamlink::SteamInstalled();
+    if (!session && ReFixIsWine() && WantSteamOnline(true)) {
+        // Under Proton the registry ActiveUser is often empty until SteamLink IPC connects.
+        refix::steamlink::LicenseProbe probe;
+        if (refix::steamlink::ProbeLicensesSync(appId, 0, probe) &&
+            probe.steamSignedIn && probe.steamId > 76561197960265728ULL) {
+            SteamSession s;
+            s.steamId = probe.steamId;
+            s.name = probe.steamName.empty()
+                ? (L"Steam " + std::to_wstring(probe.steamId))
+                : FromUtf8(probe.steamName);
+            session = std::move(s);
+            ReFixLog("[SteamLink] Wine/Proton probe resolved SteamID %llu early",
+                     (unsigned long long)session->steamId);
+        } else if (steamInstalled) {
+            enableSteamLink = true;
+            startSteamLinkOnce();
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            while (GetTickCount64() < deadline) {
+                auto st = refix::steamlink::GetState();
+                if (st != refix::steamlink::State::Starting &&
+                    st != refix::steamlink::State::Off) {
+                    break;
+                }
+                if (refix::steamlink::LocalSteamId() != 0) break;
+                Sleep(50);
+            }
+            if (auto synced = profiles::ReadSteamSession(steamErr)) {
+                session = std::move(synced);
+                ReFixLog("[SteamLink] Wine/Proton bridge resolved SteamID %llu before profile selection",
+                         (unsigned long long)session->steamId);
+            }
+        }
+    }
+    if (steamInstalled) {
         // Every Steam account of this PC is a profile; the signed-in one is the default while Steam is on.
         std::optional<Profile> signedIn;
         for (const SteamSession& acc : profiles::ReadSteamAccounts()) {
@@ -338,7 +380,7 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
             }
             saves::SignalProfileGate();
 #if REFIX_STEAM_LINK
-            if (enableSteamLink) StartSteamLinkWithBridge(appId, g_cfg.blockSteamOverlay);
+            if (enableSteamLink) startSteamLinkOnce();
 #endif
             return false;
         } else {
@@ -359,7 +401,7 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
         }
         saves::SignalProfileGate();
 #if REFIX_STEAM_LINK
-        if (enableSteamLink) StartSteamLinkWithBridge(appId, g_cfg.blockSteamOverlay);
+        if (enableSteamLink) startSteamLinkOnce();
 #endif
         return false;
     }
@@ -383,7 +425,7 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
     }
 
 #if REFIX_STEAM_LINK
-    if (enableSteamLink) StartSteamLinkWithBridge(appId, g_cfg.blockSteamOverlay);
+    if (enableSteamLink) startSteamLinkOnce();
 #endif
     {
         std::lock_guard<std::mutex> lock(g_mu);

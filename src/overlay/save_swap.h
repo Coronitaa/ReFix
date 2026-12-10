@@ -39,6 +39,8 @@ bool OtherInstanceRunning();
 void EnableMultiInstanceRedirection(const std::vector<Location>& locations, const Profile& active);
 
 // Early initialization & profile gate synchronization
+bool IsIsolateSavesEnabled();
+bool IsUnityRegistryRedirectActive();
 void InitEarly();
 void WaitForProfileGate();
 void SignalProfileGate();

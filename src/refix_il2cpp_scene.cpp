@@ -206,6 +206,24 @@ bool SafeReadPtr(const void* addr, void** out) {
     return true;
 }
 
+bool SafeReadInt32(const void* addr, int32_t* out) {
+    __try {
+        *out = *reinterpret_cast<const int32_t*>(addr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool SafeCopyUtf16(const wchar_t* src, wchar_t* dst, size_t charCount) {
+    __try {
+        std::memcpy(dst, src, charCount * sizeof(wchar_t));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
 // --- Typed call helpers ---
 
 void* FindClass(const Api* api, const char* ns, const char* name) {
@@ -254,12 +272,20 @@ bool CallSetter(const Api* api, void* obj, const char* name, T value) {
 std::string ToUtf8(void* il2cppString) {
     if (!il2cppString) return "<null>";
     const uint8_t* base = reinterpret_cast<const uint8_t*>(il2cppString);
-    int32_t len = *reinterpret_cast<const int32_t*>(base + kStringLengthOffset);
+    int32_t len = 0;
+    if (!SafeReadInt32(base + kStringLengthOffset, &len)) return "<invalid>";
     if (len <= 0) return "";
-    const wchar_t* chars = reinterpret_cast<const wchar_t*>(base + kStringCharsOffset);
-    int bytes = WideCharToMultiByte(CP_UTF8, 0, chars, len, nullptr, 0, nullptr, nullptr);
+    // Cap length defensively to avoid huge allocations on corrupted headers.
+    constexpr int32_t kMaxStringChars = 1 << 20;
+    if (len > kMaxStringChars) return "<invalid>";
+    std::vector<wchar_t> wbuf(static_cast<size_t>(len));
+    if (!SafeCopyUtf16(reinterpret_cast<const wchar_t*>(base + kStringCharsOffset), wbuf.data(), static_cast<size_t>(len))) {
+        return "<invalid>";
+    }
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), len, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return "";
     std::string out(static_cast<size_t>(bytes), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, chars, len, out.data(), bytes, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), len, out.data(), bytes, nullptr, nullptr);
     return out;
 }
 

@@ -62,6 +62,8 @@ struct LobbyRecord {
     Endpoint     HostAddress;                // where LAN join requests go
     uint64_t     OwnerSteamId = 0;           // host's SteamID, for the WAN path
     uint64_t     SteamLobbyId = 0;           // local only: the Steam lobby carrying this record
+    bool         DiscoveredViaLan = false;   // local only: heard over LAN UDP
+    bool         DiscoveredViaSteam = false; // local only: mirrored/received over Steam
     uint64_t     LastSeenMs = 0;             // for expiring stale advertisements
     uint32_t     Revision = 0;               // increases on every host-side change
 

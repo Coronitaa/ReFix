@@ -1,10 +1,12 @@
 #include "refix_il2cpp.h"
 #include "refix_il2cpp_scene.h"
+#include "refix_crash_log.h"
 #include "refix_pa_offline.h"
 #include "refix_il2cpp_logfwd.h"
 #include "refix_pa_backend.h"
 #include "refix_pa_relay.h"
 #include "minhook/MinHook.h"
+#include "minhook/hde/hde64.h"
 #include "overlay/overlay_settings.h"
 #include "overlay/overlay_text.h"
 #include "overlay/save_swap.h"
@@ -15,6 +17,7 @@
 #include <atomic>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 
 extern void ReFixLog(const char* fmt, ...);
@@ -123,9 +126,6 @@ static fn_WallBreaker_Awake_t g_orig_WallBreaker_Awake = nullptr;
 typedef void* (*fn_Application_get_persistentDataPath_t)(void* method);
 static fn_Application_get_persistentDataPath_t g_orig_Application_get_persistentDataPath = nullptr;
 
-typedef void (*fn_Application_get_persistentDataPath_Injected_t)(void** outString);
-static fn_Application_get_persistentDataPath_Injected_t g_orig_Application_get_persistentDataPath_Injected = nullptr;
-
 typedef void* (*fn_Application_get_persistentDataPath_icall_t)();
 static fn_Application_get_persistentDataPath_icall_t g_orig_Application_get_persistentDataPath_icall = nullptr;
 
@@ -174,17 +174,6 @@ static void* Hooked_Application_get_persistentDataPath(void* method) {
         return g_pfn_string_new(path.c_str());
     }
     return g_orig_Application_get_persistentDataPath ? g_orig_Application_get_persistentDataPath(method) : nullptr;
-}
-
-static void Hooked_Application_get_persistentDataPath_Injected(void** outString) {
-    std::string path = GetIsolatedPathUtf8();
-    if (!path.empty() && g_pfn_string_new && outString) {
-        *outString = g_pfn_string_new(path.c_str());
-        return;
-    }
-    if (g_orig_Application_get_persistentDataPath_Injected) {
-        g_orig_Application_get_persistentDataPath_Injected(outString);
-    }
 }
 
 static void* Hooked_Application_get_persistentDataPath_icall() {
@@ -408,6 +397,82 @@ static void* ResolveRealCodePointer(void* pCode) {
         }
     }
     return pCode;
+}
+
+static std::unordered_set<void*> g_hookedIl2CppAddrs;
+static std::mutex g_hookedIl2CppMutex;
+static std::wstring g_il2cppProbeFile;
+static std::wstring g_il2cppFallbackFile;
+
+static bool IsSafeHookPrologue(void* pCode) {
+    if (!pCode) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(pCode, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) return false;
+    const DWORD execMask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & execMask) == 0 || (mbi.Protect & PAGE_GUARD) != 0) return false;
+
+    const uint8_t* code = reinterpret_cast<const uint8_t*>(pCode);
+    __try {
+        unsigned int offset = 0;
+        while (offset < 5) {
+            hde64s hs{};
+            const unsigned int len = hde64_disasm(code + offset, &hs);
+            if (len == 0 || (hs.flags & F_ERROR) != 0) return false;
+            // Reject functions whose body terminates before MinHook's 5-byte jump fits.
+            if (hs.opcode == 0xC3 || hs.opcode == 0xC2 || hs.opcode == 0xCB || hs.opcode == 0xCA ||
+                hs.opcode == 0xCC || hs.opcode == 0xF4) {
+                return false;
+            }
+            offset += len;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+static bool IsCodeUniqueInClass(void* klass, void* targetMethod, void* targetCode) {
+    if (!klass || !targetCode || !g_pfn_class_get_methods) return true;
+    void* iter = nullptr;
+    void* m = nullptr;
+    while ((m = g_pfn_class_get_methods(klass, &iter)) != nullptr) {
+        if (m == targetMethod) continue;
+        void* raw = *reinterpret_cast<void**>(m);
+        if (!raw) continue;
+        if (ResolveRealCodePointer(raw) == targetCode) return false;
+    }
+    return true;
+}
+
+static bool TryQueueIl2CppCodeHook(void* klass, void* method, void* pCode, void* detour, void** orig,
+                                   const char* logTag, bool checkIcf) {
+    if (!pCode || !detour || !orig) return false;
+    if (!IsSafeHookPrologue(pCode)) {
+        ReFixLog("[IL2CPP] Skipping unsafe/short prologue for %s at %p", logTag, pCode);
+        return false;
+    }
+    if (checkIcf && klass && method && !IsCodeUniqueInClass(klass, method, pCode)) {
+        ReFixLog("[IL2CPP] Skipping ICF-folded method %s at %p", logTag, pCode);
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_hookedIl2CppMutex);
+    if (g_hookedIl2CppAddrs.count(pCode) != 0) {
+        ReFixLog("[IL2CPP] Skipping duplicate hook target for %s at %p", logTag, pCode);
+        return false;
+    }
+    if (MH_CreateHook(pCode, detour, orig) != MH_OK) return false;
+    MH_QueueEnableHook(pCode);
+    g_hookedIl2CppAddrs.insert(pCode);
+    return true;
+}
+
+static bool TryQueueIl2CppHook(void* klass, const char* methodName, int argCount,
+                               void* detour, void** orig, const char* logTag, bool checkIcf = true) {
+    if (!klass || !methodName || !g_pfn_class_get_method_from_name) return false;
+    void* method = g_pfn_class_get_method_from_name(klass, methodName, argCount);
+    if (!method) return false;
+    void* pCode = ResolveRealCodePointer(*reinterpret_cast<void**>(method));
+    return TryQueueIl2CppCodeHook(klass, method, pCode, detour, orig, logTag, checkIcf);
 }
 
 static void* ResolveConcreteMethod(void* obj, void* intfMethod, void* fallbackKlass, const char* methodName) {
@@ -1493,15 +1558,41 @@ static void Hooked_SelectServer_OnCellViewSelect(void* self, void* cellView, int
 }
 
 
+static std::string ResolveReFixIniPath() {
+    auto dirOf = [](HMODULE mod) -> std::string {
+        char buf[MAX_PATH] = {};
+        if (!GetModuleFileNameA(mod, buf, MAX_PATH)) return {};
+        std::string s(buf);
+        size_t pos = s.find_last_of("\\/");
+        return pos != std::string::npos ? s.substr(0, pos + 1) : std::string();
+    };
+    const std::string exeDir = dirOf(nullptr);
+    HMODULE selfMod = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&ResolveReFixIniPath), &selfMod);
+    const std::string dllDir = dirOf(selfMod);
+    if (!dllDir.empty() && GetFileAttributesA((dllDir + "ReFix.ini").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return dllDir + "ReFix.ini";
+    }
+    std::string up;
+    for (int i = 0; i < 6 && !exeDir.empty(); ++i, up += "..\\") {
+        const std::string cand = exeDir + up + "ReFix.ini";
+        if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    }
+    return (!exeDir.empty() ? exeDir : ".\\") + std::string("ReFix.ini");
+}
+
+static std::string ReadIniString(const char* section, const char* key, const char* defaultValue) {
+    const std::string ini = ResolveReFixIniPath();
+    char val[128] = { 0 };
+    GetPrivateProfileStringA(section, key, defaultValue ? defaultValue : "", val, sizeof(val), ini.c_str());
+    return std::string(val);
+}
+
 static bool ReadIniBool(const char* section, const char* key, bool defaultValue) {
-    char buf[MAX_PATH] = { 0 };
-    GetModuleFileNameA(NULL, buf, MAX_PATH);
-    std::string p(buf);
-    size_t pos = p.find_last_of("\\/");
-    std::string ini = (pos != std::string::npos ? p.substr(0, pos + 1) : ".\\") + "ReFix.ini";
-    char val[32] = { 0 };
-    GetPrivateProfileStringA(section, key, defaultValue ? "true" : "false", val, sizeof(val), ini.c_str());
-    return (_stricmp(val, "true") == 0 || strcmp(val, "1") == 0 || _stricmp(val, "yes") == 0);
+    std::string val = ReadIniString(section, key, defaultValue ? "true" : "false");
+    return (_stricmp(val.c_str(), "true") == 0 || val == "1" || _stricmp(val.c_str(), "yes") == 0 ||
+            _stricmp(val.c_str(), "on") == 0);
 }
 
 // If the server-selection modal stays unattended, transition automatically so automated tests /
@@ -1581,13 +1672,25 @@ static void ForceIl2cppPhotonAppSettingsUdp(void* appSettings, const char* sourc
             changed = true;
         }
     }
-    if (void* fFallback = g_pfn_class_get_field_from_name(klass, "EnableProtocolFallback")) {
-        uint8_t fb = 1;
-        g_pfn_field_set_value(appSettings, fFallback, &fb);
+    void* fFallback = g_pfn_class_get_field_from_name(klass, "EnableProtocolFallback");
+    void* fProxy = g_pfn_class_get_field_from_name(klass, "ProxyServer");
+    void* curProxy = nullptr;
+    if (fProxy) {
+        g_pfn_field_get_value(appSettings, fProxy, &curProxy);
     }
-    if (void* fProxy = g_pfn_class_get_field_from_name(klass, "ProxyServer")) {
-        void* nullPtr = nullptr;
-        g_pfn_field_set_value(appSettings, fProxy, &nullPtr);
+    const bool needsUdpRewrite = changed || origProto == 4u || origProto == 5u || origAuth == 2 ||
+                                 origPort == 19093u || origPort == 9093u || origPort == 443u || origPort == 80u ||
+                                 curProxy != nullptr;
+    if (needsUdpRewrite) {
+        if (fFallback) {
+            uint8_t fb = 1;
+            g_pfn_field_set_value(appSettings, fFallback, &fb);
+        }
+        if (fProxy && curProxy != nullptr) {
+            // Reference-type fields take the object pointer itself (nullptr), never &ptr.
+            g_pfn_field_set_value(appSettings, fProxy, nullptr);
+            changed = true;
+        }
     }
     ReFixLog("[IL2CPP-Photon] %s: AppSettings(proto=%u, auth=%d, port=%u) changed=%d",
              sourceTag, origProto, origAuth, origPort, changed ? 1 : 0);
@@ -1674,55 +1777,32 @@ static void PatchPhotonClientClass(const char* className,
                                    fn_IL2CPP_ConnectNoArg_t* outNsOrig, void* hookNs) {
     void* klass = FindClassAcrossImages("Photon.Realtime", className);
     if (!klass) return;
-    if (outConnOrig && hookConn) {
-        if (void* mConn = g_pfn_class_get_method_from_name(klass, "ConnectUsingSettings", 1)) {
-            void* pCode = ResolveRealCodePointer(*(void**)mConn);
-            if (pCode && MH_CreateHook(pCode, hookConn, (void**)outConnOrig) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectUsingSettings at %p", className, pCode);
-            }
+    const bool patchAll = ReadIniBool("Photon", "PatchIl2CppConnectAll", true);
+    if (outConnOrig && hookConn &&
+        TryQueueIl2CppHook(klass, "ConnectUsingSettings", 1, hookConn, (void**)outConnOrig, "Photon.ConnectUsingSettings")) {
+        ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectUsingSettings", className);
+    }
+    if (patchAll && outCallOrig && hookCall &&
+        TryQueueIl2CppHook(klass, "CallConnect", 1, hookCall, (void**)outCallOrig, "Photon.CallConnect(1)")) {
+        ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect", className);
+    }
+    if (patchAll && strcmp(className, "LoadBalancingClient") == 0) {
+        if (TryQueueIl2CppHook(klass, "CallConnect", 0, (void*)Hooked_Il2cppLbcCallConnect0,
+                               (void**)&g_orig_Il2cppLbcCallConnect0, "Photon.CallConnect(0)")) {
+            ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect()", className);
+        }
+        if (TryQueueIl2CppHook(klass, "ConnectToMasterServer", 0, (void*)Hooked_Il2cppLbcConnectToMasterServer,
+                               (void**)&g_orig_Il2cppLbcConnectToMasterServer, "Photon.ConnectToMasterServer")) {
+            ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToMasterServer", className);
+        }
+        if (TryQueueIl2CppHook(klass, "ConnectToRegionMaster", 1, (void*)Hooked_Il2cppLbcConnectToRegionMaster,
+                               (void**)&g_orig_Il2cppLbcConnectToRegionMaster, "Photon.ConnectToRegionMaster")) {
+            ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToRegionMaster", className);
         }
     }
-    if (outCallOrig && hookCall) {
-        if (void* mCall = g_pfn_class_get_method_from_name(klass, "CallConnect", 1)) {
-            void* pCode = ResolveRealCodePointer(*(void**)mCall);
-            if (pCode && MH_CreateHook(pCode, hookCall, (void**)outCallOrig) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect at %p", className, pCode);
-            }
-        }
-    }
-    if (strcmp(className, "LoadBalancingClient") == 0) {
-        if (void* mCall0 = g_pfn_class_get_method_from_name(klass, "CallConnect", 0)) {
-            void* pCode = ResolveRealCodePointer(*(void**)mCall0);
-            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Il2cppLbcCallConnect0, (void**)&g_orig_Il2cppLbcCallConnect0) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect() at %p", className, pCode);
-            }
-        }
-        if (void* mMs = g_pfn_class_get_method_from_name(klass, "ConnectToMasterServer", 0)) {
-            void* pCode = ResolveRealCodePointer(*(void**)mMs);
-            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Il2cppLbcConnectToMasterServer, (void**)&g_orig_Il2cppLbcConnectToMasterServer) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToMasterServer at %p", className, pCode);
-            }
-        }
-        if (void* mRm = g_pfn_class_get_method_from_name(klass, "ConnectToRegionMaster", 1)) {
-            void* pCode = ResolveRealCodePointer(*(void**)mRm);
-            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Il2cppLbcConnectToRegionMaster, (void**)&g_orig_Il2cppLbcConnectToRegionMaster) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToRegionMaster at %p", className, pCode);
-            }
-        }
-    }
-    if (outNsOrig && hookNs) {
-        if (void* mNs = g_pfn_class_get_method_from_name(klass, "ConnectToNameServer", 0)) {
-            void* pCode = ResolveRealCodePointer(*(void**)mNs);
-            if (pCode && MH_CreateHook(pCode, hookNs, (void**)outNsOrig) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToNameServer at %p", className, pCode);
-            }
-        }
+    if (patchAll && outNsOrig && hookNs &&
+        TryQueueIl2CppHook(klass, "ConnectToNameServer", 0, hookNs, (void**)outNsOrig, "Photon.ConnectToNameServer")) {
+        ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToNameServer", className);
     }
 }
 
@@ -1835,11 +1915,7 @@ static void HookUnityPlayerPrefs() {
     if (!klassPP) return;
     int hooked = 0;
     auto tryHook = [&](const char* name, int args, void* detour, void** orig) -> bool {
-        void* m = g_pfn_class_get_method_from_name(klassPP, name, args);
-        if (!m) return false;
-        void* pCode = ResolveRealCodePointer(*(void**)m);
-        if (pCode && MH_CreateHook(pCode, detour, orig) == MH_OK) {
-            MH_EnableHook(pCode);
+        if (TryQueueIl2CppHook(klassPP, name, args, detour, orig, name)) {
             ++hooked;
             return true;
         }
@@ -1855,8 +1931,7 @@ static void HookUnityPlayerPrefs() {
                     tryHook("SetInt", 2, (void*)Hooked_PP_SetInt, (void**)&g_orig_PP_SetInt);
     const bool sf = tryHook("TrySetFloat", 2, (void*)Hooked_PP_TrySetFloat, (void**)&g_orig_PP_TrySetFloat) ||
                     tryHook("SetFloat", 2, (void*)Hooked_PP_SetFloat, (void**)&g_orig_PP_SetFloat);
-    const bool ss = tryHook("TrySetSetString", 2, (void*)Hooked_PP_TrySetString, (void**)&g_orig_PP_TrySetString) ||
-                    tryHook("TrySetString", 2, (void*)Hooked_PP_TrySetString, (void**)&g_orig_PP_TrySetString) ||
+    const bool ss = tryHook("TrySetString", 2, (void*)Hooked_PP_TrySetString, (void**)&g_orig_PP_TrySetString) ||
                     tryHook("SetString", 2, (void*)Hooked_PP_SetString, (void**)&g_orig_PP_SetString);
     const bool hk = tryHook("HasKey", 1, (void*)Hooked_PP_HasKey, (void**)&g_orig_PP_HasKey);
     tryHook("DeleteKey", 1, (void*)Hooked_PP_DeleteKey, (void**)&g_orig_PP_DeleteKey);
@@ -1866,6 +1941,30 @@ static void HookUnityPlayerPrefs() {
         ReFixLog("[IL2CPP-PlayerPrefs] Hooked %d PlayerPrefs methods (gi=%d/%d gf=%d/%d gs=%d/%d set=%d/%d/%d has=%d)",
                  hooked, gi2, gi1, gf2, gf1, gs2, gs1, si, sf, ss, hk);
     }
+}
+
+static bool PrepareIl2CppCrashFallback(bool& outFallbackActive) {
+    outFallbackActive = false;
+    const uint32_t appId = UnrealSteamEmu::GetAppID();
+    if (appId == 0) return false;
+    wchar_t appData[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) == 0) return false;
+    std::wstring base = std::wstring(appData) + L"\\ReFix";
+    CreateDirectoryW(base.c_str(), nullptr);
+    g_il2cppProbeFile = base + L"\\il2cpp_probe_" + std::to_wstring(appId) + L".tmp";
+    g_il2cppFallbackFile = base + L"\\il2cpp_fallback_" + std::to_wstring(appId) + L".flag";
+    const bool ignore = ReadIniBool("P2P", "IgnoreIl2CppCrashFallback", false);
+    if (!ignore && GetFileAttributesW(g_il2cppFallbackFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        outFallbackActive = true;
+        ReFixLog("[IL2CPP] Per-AppID crash fallback active for AppID %u; skipping optional generic IL2CPP hooks", appId);
+        return true;
+    }
+    HANDLE h = CreateFileW(g_il2cppProbeFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        ReFix_SetIl2CppProbePaths(g_il2cppProbeFile.c_str(), g_il2cppFallbackFile.c_str());
+    }
+    return true;
 }
 
 static DWORD WINAPI WatcherThreadProc(LPVOID) {
@@ -1960,55 +2059,56 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     // 1. Immediately activate native P2P mode at startup
     ActivateP2PModeInternal();
 
-    // Hook UnityEngine.Application.get_persistentDataPath for save data isolation
-    void* klassApp = FindClassAcrossImages("UnityEngine", "Application");
-    if (klassApp) {
-        void* methodPDP = g_pfn_class_get_method_from_name(klassApp, "get_persistentDataPath", 0);
-        if (methodPDP) {
-            void* pCode = ResolveRealCodePointer(*(void**)methodPDP);
-            if (pCode && MH_CreateHook(pCode, (void*)Hooked_Application_get_persistentDataPath, (void**)&g_orig_Application_get_persistentDataPath) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP] Hooked UnityEngine.Application.get_persistentDataPath at %p", pCode);
-            }
-        }
-    }
+    bool il2cppCrashFallback = false;
+    PrepareIl2CppCrashFallback(il2cppCrashFallback);
 
-    typedef void* (*fn_il2cpp_resolve_icall)(const char* name);
-    auto pfn_resolve_icall = (fn_il2cpp_resolve_icall)GetProcAddress(hGA, "il2cpp_resolve_icall");
-    if (pfn_resolve_icall) {
-        void* pIcallInjected = pfn_resolve_icall("UnityEngine.Application::get_persistentDataPath_Injected");
-        if (pIcallInjected) {
-            void* pReal = ResolveRealCodePointer(pIcallInjected);
-            if (pReal && MH_CreateHook(pReal, (void*)Hooked_Application_get_persistentDataPath_Injected, (void**)&g_orig_Application_get_persistentDataPath_Injected) == MH_OK) {
-                MH_EnableHook(pReal);
-                ReFixLog("[IL2CPP] Hooked icall get_persistentDataPath_Injected at %p", pReal);
-            }
+    const bool isolateSaves = refix::overlay::saves::IsIsolateSavesEnabled();
+    if (isolateSaves && !il2cppCrashFallback) {
+        // Hook UnityEngine.Application.get_persistentDataPath for save data isolation
+        void* klassApp = FindClassAcrossImages("UnityEngine", "Application");
+        if (klassApp && TryQueueIl2CppHook(klassApp, "get_persistentDataPath", 0,
+                                           (void*)Hooked_Application_get_persistentDataPath,
+                                           (void**)&g_orig_Application_get_persistentDataPath,
+                                           "Application.get_persistentDataPath", false)) {
+            ReFixLog("[IL2CPP] Hooked UnityEngine.Application.get_persistentDataPath");
         }
-        void* pIcall = pfn_resolve_icall("UnityEngine.Application::get_persistentDataPath");
-        if (pIcall) {
-            void* pReal = ResolveRealCodePointer(pIcall);
-            if (pReal && MH_CreateHook(pReal, (void*)Hooked_Application_get_persistentDataPath_icall, (void**)&g_orig_Application_get_persistentDataPath_icall) == MH_OK) {
-                MH_EnableHook(pReal);
-                ReFixLog("[IL2CPP] Hooked icall get_persistentDataPath at %p", pReal);
-            }
-        }
-    }
 
-    // Hook UnityEngine.PlayerPrefs for per-profile HKCU isolation even when steam_api64 loads after UnityMain
-    HookUnityPlayerPrefs();
-
-    // Hook GenericLocalStorageSystem for Dumb Ways to Build save isolation
-    void* klassGenSave = FindClassAcrossImages("Unity.PlatformToolkit", "GenericLocalStorageSystem");
-    if (!klassGenSave) klassGenSave = FindClassAcrossImages("", "GenericLocalStorageSystem");
-    if (klassGenSave) {
-        void* mGetPath = g_pfn_class_get_method_from_name(klassGenSave, "GetPathForSave", 1);
-        if (mGetPath) {
-            void* pCode = ResolveRealCodePointer(*(void**)mGetPath);
-            if (pCode && MH_CreateHook(pCode, (void*)Hooked_GenericLocalStorageSystem_GetPathForSave, (void**)&g_orig_GetPathForSave) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP] Hooked GenericLocalStorageSystem.GetPathForSave at %p", pCode);
+        typedef void* (*fn_il2cpp_resolve_icall)(const char* name);
+        auto pfn_resolve_icall = (fn_il2cpp_resolve_icall)GetProcAddress(hGA, "il2cpp_resolve_icall");
+        if (pfn_resolve_icall) {
+            void* pIcall = pfn_resolve_icall("UnityEngine.Application::get_persistentDataPath");
+            if (pIcall) {
+                void* pReal = ResolveRealCodePointer(pIcall);
+                if (TryQueueIl2CppCodeHook(nullptr, nullptr, pReal,
+                                           (void*)Hooked_Application_get_persistentDataPath_icall,
+                                           (void**)&g_orig_Application_get_persistentDataPath_icall,
+                                           "icall.get_persistentDataPath", false)) {
+                    ReFixLog("[IL2CPP] Hooked icall get_persistentDataPath at %p", pReal);
+                }
             }
         }
+
+        const std::string ppMode = ReadIniString("Saves", "Il2CppPlayerPrefsHook", "auto");
+        const bool regRedirectActive = refix::overlay::saves::IsUnityRegistryRedirectActive();
+        if (_stricmp(ppMode.c_str(), "false") == 0 || ppMode == "0" || _stricmp(ppMode.c_str(), "off") == 0) {
+            ReFixLog("[IL2CPP-PlayerPrefs] Disabled by [Saves] Il2CppPlayerPrefsHook=%s", ppMode.c_str());
+        } else if (_stricmp(ppMode.c_str(), "auto") == 0 && regRedirectActive) {
+            ReFixLog("[IL2CPP-PlayerPrefs] Periphery Win32 HKCU registry redirection active; skipping IL2CPP PlayerPrefs hooks");
+        } else {
+            HookUnityPlayerPrefs();
+        }
+
+        // Hook GenericLocalStorageSystem for Dumb Ways to Build save isolation
+        void* klassGenSave = FindClassAcrossImages("Unity.PlatformToolkit", "GenericLocalStorageSystem");
+        if (!klassGenSave) klassGenSave = FindClassAcrossImages("", "GenericLocalStorageSystem");
+        if (klassGenSave && TryQueueIl2CppHook(klassGenSave, "GetPathForSave", 1,
+                                               (void*)Hooked_GenericLocalStorageSystem_GetPathForSave,
+                                               (void**)&g_orig_GetPathForSave,
+                                               "GenericLocalStorageSystem.GetPathForSave")) {
+            ReFixLog("[IL2CPP] Hooked GenericLocalStorageSystem.GetPathForSave");
+        }
+    } else if (!isolateSaves) {
+        ReFixLog("[IL2CPP] IsolateSaves=false; skipping IL2CPP persistentDataPath and PlayerPrefs hooks");
     }
 
     // Hook PlayerReportingService for PlaySide / generic ban check bypass
@@ -2395,7 +2495,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     ReFixPARelay::Initialize();
 
     // Generic Photon Realtime / PUN2 WSS->UDP patch for IL2CPP titles when emulator is active
-    if (ReFixPhotonP2P::IsActive()) {
+    if (ReFixPhotonP2P::IsActive() && !il2cppCrashFallback) {
         PatchPhotonClientClass("LoadBalancingClient",
                                &g_orig_Il2cppLbcConnectUsingSettings, (void*)Hooked_Il2cppLbcConnectUsingSettings,
                                &g_orig_Il2cppLbcCallConnect, (void*)Hooked_Il2cppLbcCallConnect,
@@ -2406,6 +2506,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
                                nullptr, nullptr);
     }
 
+    MH_ApplyQueued();
     g_initialized.store(true);
     ReFixLog("[IL2CPP] Initialization and hook installation completed successfully.");
 
@@ -2473,6 +2574,10 @@ void Initialize() {
 
 void Shutdown() {
     g_watcherRunning.store(false);
+    ReFix_SetIl2CppProbePaths(nullptr, nullptr);
+    if (!g_il2cppProbeFile.empty()) {
+        DeleteFileW(g_il2cppProbeFile.c_str());
+    }
     if (g_hWatcherThread) {
         WaitForSingleObject(g_hWatcherThread, 1000);
         CloseHandle(g_hWatcherThread);
