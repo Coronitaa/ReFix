@@ -119,7 +119,7 @@ if (-not $GameName.EndsWith("[ReFix]") -and -not $GameName.EndsWith("[ʀᴇꜰɪ
 
 if (-not $ExePath) {
     $exeCandidates = Get-ChildItem -Path $currDir -Filter "*.exe" -File -Recurse -ErrorAction SilentlyContinue | 
-        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|Install|unins|generate_interfaces|Configure_LAN_Firewall|Configurar_Firewall|helper|updater)" } |
+        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|Install|unins|Steamless|generate_interfaces|Configure_LAN_Firewall|Configurar_Firewall|helper|updater)" } |
         Sort-Object Length -Descending
     if ($exeCandidates) { $ExePath = $exeCandidates[0].FullName }
 }

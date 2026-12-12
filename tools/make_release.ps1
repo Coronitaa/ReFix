@@ -8,7 +8,7 @@
 
 param(
     [string]$OutDir = "",
-    [string]$Version = "2.7.1"
+    [string]$Version = "2.7.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,7 +41,7 @@ function Copy-Into([string]$relative) {
 }
 
 # Entry points
-foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "DLC_Unlocker.bat", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "ReFix.ini", "LICENSE") { Copy-Into $f }
+foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "DLC_Unlocker.bat", "ReFix.ini", "LICENSE") { Copy-Into $f }
 
 # Game mods AutoDeploy installs from the catalog without downloading them
 Get-ChildItem -LiteralPath (Join-Path $repo "refix_mods") -File | Where-Object { $_.Extension -in ".tsv", ".rfmod" } |
@@ -105,9 +105,6 @@ ReFix LAN
 
 Game mods: when refix_mods\catalog.tsv has a mod for the game, AutoDeploy installs it into the
 game's refix_mods folder (CS:GO 1.37 has one). The uninstaller removes it again.
-
-DLC Unlocker: run DLC_Unlocker.bat AFTER AutoDeploy.bat (downloads the latest SmokeAPI release on demand
-and configures it compatibly alongside ReFix, or standalone if ReFix is not used).
 
 Uninstall_ReFix.bat (Windows) or Uninstall_ReFix.sh (Linux) restores the game's original files and gives the game this PC's own saves back.
 ReFix LAN profiles (and the saves each one keeps) stay in %APPDATA%\ReFix: every ReFix game of the PC

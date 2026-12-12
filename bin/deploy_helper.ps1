@@ -637,9 +637,74 @@ EnableConsole = false
 }
 
 # ============================================================
+# ------------------------------------------------------------
+# Helper: SteamStub DRM Detector & Automatic Unpacker
+# ------------------------------------------------------------
+function Unpack-SteamStubIfProtected {
+    param(
+        [string]$TargetFolder,
+        [string]$ToolsBinDir
+    )
+
+    $steamlessCli = Join-Path $ToolsBinDir "tools\Steamless\Steamless.CLI.exe"
+    if (-not (Test-Path $steamlessCli)) {
+        return
+    }
+
+    $exeFiles = Get-ChildItem -Path $TargetFolder -Filter "*.exe" -File -Recurse -ErrorAction SilentlyContinue | 
+        Where-Object { 
+            $_.Name -notlike "*crashpad*" -and 
+            $_.Name -notlike "*UnityCrashHandler*" -and 
+            $_.Name -notlike "*.unpacked.exe" -and 
+            $_.Name -notlike "*.steamstub.exe" -and 
+            $_.Name -notlike "*.original.exe" 
+        }
+
+    foreach ($exe in $exeFiles) {
+        try {
+            $bytes = [System.IO.File]::ReadAllBytes($exe.FullName)
+            if ($bytes.Length -lt 2048) { continue }
+            
+            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+            if ($text -match "\.bind" -or $text -match "SteamDRMP\.dll") {
+                Write-Host "  [SteamStub DRM] Detected Valve SteamStub protection on: $($exe.Name)" -ForegroundColor Yellow
+                Write-Host "  [SteamStub DRM] Automatically unpacking with Steamless..." -ForegroundColor Cyan
+                
+                $backupPath = Join-Path $exe.DirectoryName "$($exe.BaseName).steamstub$($exe.Extension)"
+                if (-not (Test-Path $backupPath)) {
+                    Copy-Item -Path $exe.FullName -Destination $backupPath -Force
+                    Write-Host "  [OK] Preserved original protected binary -> $($exe.BaseName).steamstub$($exe.Extension)" -ForegroundColor Green
+                }
+
+                $proc = Start-Process -FilePath $steamlessCli -ArgumentList "`"$($exe.FullName)`"" -WorkingDirectory $exe.DirectoryName -NoNewWindow -Wait -PassThru
+                
+                $unpackedFile = Join-Path $exe.DirectoryName "$($exe.Name).unpacked.exe"
+                if (Test-Path $unpackedFile) {
+                    Copy-Item -Path $unpackedFile -Destination $exe.FullName -Force
+                    Remove-Item -Path $unpackedFile -Force
+                    Write-Host "  [SUCCESS] Unpacked $($exe.Name) - SteamStub DRM removed successfully!" -ForegroundColor Green
+                } else {
+                    Write-Host "  [NOTICE] Binary is not packed with SteamStub DRM or is a custom engine wrapper." -ForegroundColor Yellow
+                    if (Test-Path $backupPath) {
+                        Remove-Item -Path $backupPath -Force
+                    }
+                }
+            }
+        } catch {
+            Write-Host "  [DEBUG] Error checking SteamStub on $($exe.Name): $_"
+        }
+    }
+}
+
+# ============================================================
+# Step 1: Scan and automatically unpack SteamStub DRM if present
+# ============================================================
+Write-Host "[1/6] Inspecting executables for SteamStub DRM..." -ForegroundColor Cyan
+Unpack-SteamStubIfProtected -TargetFolder $TargetDir -ToolsBinDir $BinDir
+
 # Step 2: Handle steam_api64.dll (x64) and steam_api.dll (x86) according to selected mode
 # ============================================================
-Write-Host "[1/4] Processing steam_api DLL instances (x64 + x86) & UNAE Network Topology..." -ForegroundColor Cyan
+Write-Host "[2/6] Processing steam_api DLL instances (x64 + x86) & UNAE Network Topology..." -ForegroundColor Cyan
 
 # Detect Network Topology via UNAE Engine Classifier
 $unaeTopology = Detect-UNAE-Topology -TargetDir $TargetDir
@@ -1388,7 +1453,7 @@ if ($OnlineMode -in @("goldberg", "offline", "lan", "mixed")) {
     # ------------------------------------------------------------
     # Mode 2: ReFix LAN sin Steam - Full Configuration Sync
     # ------------------------------------------------------------
-    Write-Host "[2/4] Synchronizing ReFix LAN Configuration & Identity..." -ForegroundColor Cyan
+    Write-Host "[3/6] Synchronizing ReFix LAN Configuration & Identity..." -ForegroundColor Cyan
 
     $reFixIniPath = Join-Path $ExeDir "ReFix.ini"
     $identity = Get-Or-Generate-Identity -ConfigPath $reFixIniPath -InputName $UserName -BasePath $TargetDir -InputSteamId $SteamId
@@ -1676,7 +1741,7 @@ unlock_all=$unlockAllDlcStr
 # Step 4: Engine-specific deployment & patches (All Modes)
 # ============================================================
 if ($EngineType -eq "Unity") {
-    Write-Host "[3/4] Processing Unity deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Processing Unity deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
 
     $reFixIni = Join-Path $ExeDir "ReFix.ini"
     $targetAppId = "480"
@@ -2264,7 +2329,7 @@ FixedRegion=$effectiveRegion
     }
 
 } elseif ($EngineType -eq "Godot") {
-    Write-Host "[3/4] Processing Godot deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Processing Godot deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
 
     $reFixIni = Join-Path $ExeDir "ReFix.ini"
     $targetAppId = "480"
@@ -2310,7 +2375,7 @@ FixedRegion=$effectiveRegion
     Write-Host "  [OK] Godot adapter ready (GodotSteam & SteamMultiplayerPeer supported)" -ForegroundColor Green
 
 } elseif ($EngineType -eq "Unreal") {
-    Write-Host "[3/4] Processing Unreal Engine deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Processing Unreal Engine deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
     
     $reFixIni = Join-Path $ExeDir "ReFix.ini"
     $targetAppId = "480"
@@ -2360,7 +2425,7 @@ FixedRegion=$effectiveRegion
         }
     }
 } elseif ($EngineType -eq "Source") {
-    Write-Host "[3/4] Processing Source Engine deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Processing Source Engine deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
     
     $reFixIni = Join-Path $ExeDir "ReFix.ini"
     $targetAppId = "480"
@@ -2396,7 +2461,7 @@ FixedRegion=$effectiveRegion
         exit 1
     }
 } elseif ($EngineType -eq "Mono" -or $EngineType -eq "DotNet") {
-    Write-Host "[3/4] Processing Mono/.NET deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Processing Mono/.NET deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
     $exeAppIdPath = Join-Path $ExeDir "steam_appid.txt"
     $targetAppId = if ($OnlineMode -eq "valve") { $MaskAppId } else { $finalRealAppId }
     if (-not $targetAppId -or $targetAppId -eq "0") { $targetAppId = "480" }
@@ -2413,7 +2478,7 @@ FixedRegion=$effectiveRegion
         exit 1
     }
 } else {
-    Write-Host "[3/4] Processing Native/Custom deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Processing Native/Custom deployment (mode: $OnlineMode)..." -ForegroundColor Cyan
     $exeAppIdPath = Join-Path $ExeDir "steam_appid.txt"
     $targetAppId = if ($OnlineMode -eq "valve") { $MaskAppId } else { $finalRealAppId }
     if (-not $targetAppId -or $targetAppId -eq "0") { $targetAppId = "480" }
@@ -2448,7 +2513,7 @@ if ($OnlineMode -eq "valve") {
 # Step 5: Universal Epic Online Services (EOS) & Redpoint Deployment
 # (Applies to all engines: Unity, Unreal, Godot, Custom)
 # ============================================================
-Write-Host "[4/4] Checking for Epic Online Services (EOS / Redbone)..." -ForegroundColor Cyan
+Write-Host "[5/6] Checking for Epic Online Services (EOS / Redbone)..." -ForegroundColor Cyan
 
 $eosProxyPath = Join-Path $ProductBinDir "EOSSDK-Win64-Shipping.dll"
 $redboneProxyPath = Join-Path $ProductBinDir "RedboneEOS.dll"
@@ -2514,7 +2579,7 @@ if ($eosDirs.Count -gt 0 -and (Test-Path -LiteralPath $eosProxyPath)) {
 # ============================================================
 # Step 5b: Universal EasyAntiCheat (EAC) & winhttp.dll Proxy Deployment
 # ============================================================
-Write-Host "[4b/4] Checking for EasyAntiCheat (EAC) / Anti-Cheat protection..." -ForegroundColor Cyan
+Write-Host "[5b/6] Checking for EasyAntiCheat (EAC) / Anti-Cheat protection..." -ForegroundColor Cyan
 
 $eacDirs = Get-ChildItem -LiteralPath $TargetDir -Filter "*EasyAntiCheat*" -Recurse -Directory -ErrorAction SilentlyContinue
 $eacFiles = Get-ChildItem -LiteralPath $TargetDir -Filter "*EasyAntiCheat*" -Recurse -File -ErrorAction SilentlyContinue
