@@ -220,9 +220,17 @@ struct Deferred {
     bool        Joined = false;
 };
 
+struct PendingSteamInvite {
+    uint64_t SteamLobby = 0;
+    uint64_t FromSteamId = 0;
+    bool     IsAccept = false;
+    uint64_t CreatedMs = 0;
+};
+
 struct State {
     std::mutex                              Mutex;
     std::vector<Deferred>                   Queue;
+    std::vector<PendingSteamInvite>         PendingInvites;
     std::map<std::string, HostedLobby>      Hosted;      // by EOS lobby id
     std::map<std::string, LobbyRecord>      Discovered;  // by EOS lobby id
     std::map<uint64_t, std::string>         SteamToLobby;
@@ -273,6 +281,35 @@ std::string SteamBackend::LocalPersonaName() const {
     if (!m_available || !g_api.GetPersonaName) return {};
     const char* n = g_api.GetPersonaName(g_api.FriendsIface);
     return n ? std::string(n) : std::string();
+}
+
+std::string ResolveEosLobbyIdForSteam(uint64_t steamLobby, uint64_t peerSteamId) {
+    if (!steamLobby) return {};
+    std::string lobbyId = LobbyString(steamLobby, kKeyLobbyId);
+    if (lobbyId.empty()) lobbyId = LobbyString(steamLobby, "EOSSESSIONID_s");
+    if (lobbyId.empty()) lobbyId = LobbyString(steamLobby, "EOSSESSIONID");
+    if (!lobbyId.empty()) return lobbyId;
+
+    uint64_t owner = peerSteamId;
+    if (!owner && g_api.GetLobbyOwner) owner = g_api.GetLobbyOwner(g_api.Matchmaking, steamLobby);
+    const std::string steamLobStr = std::to_string(steamLobby);
+
+    std::lock_guard<std::mutex> lock(S().Mutex);
+    auto it = S().SteamToLobby.find(steamLobby);
+    if (it != S().SteamToLobby.end()) return it->second;
+
+    auto matchAttrs = [&](const LobbyRecord& rec) {
+        const Attribute* a1 = rec.FindAttribute("NATIVESESSIONID");
+        const Attribute* a2 = rec.FindAttribute("NATIVESESSIONID_s");
+        return (a1 && a1->Value.AsUtf8 == steamLobStr) || (a2 && a2->Value.AsUtf8 == steamLobStr);
+    };
+    for (const auto& kv : S().Hosted)     if (matchAttrs(kv.second.Pending)) return kv.first;
+    for (const auto& kv : S().Discovered) if (matchAttrs(kv.second)) return kv.first;
+    if (owner != 0) {
+        for (const auto& kv : S().Discovered) if (kv.second.OwnerSteamId == owner) return kv.first;
+        for (const auto& kv : S().Hosted)     if (kv.second.Pending.OwnerSteamId == owner) return kv.first;
+    }
+    return {};
 }
 
 bool SteamBackend::Start() {
@@ -414,20 +451,37 @@ bool SteamBackend::Start() {
 
     OnCallback<LobbyInvite_t>([this](void* p) {
         auto* inv = (LobbyInvite_t*)p;
-        std::string lobbyId = LobbyString(inv->m_ulSteamIDLobby, kKeyLobbyId);
-        RFLOG(Net, "SteamBackend: invite from %llu to lobby %llu",
-              (unsigned long long)inv->m_ulSteamIDUser, (unsigned long long)inv->m_ulSteamIDLobby);
-        if (OnInviteReceived) OnInviteReceived(lobbyId, inv->m_ulSteamIDUser);
+        std::string lobbyId = ResolveEosLobbyIdForSteam(inv->m_ulSteamIDLobby, inv->m_ulSteamIDUser);
+        if (lobbyId.empty()) {
+            std::lock_guard<std::mutex> lock(S().Mutex);
+            S().PendingInvites.push_back({ inv->m_ulSteamIDLobby, inv->m_ulSteamIDUser, false, NowMs() });
+        }
+        RFLOG(Net, "SteamBackend: invite from %llu to lobby %llu (resolved eos='%s')",
+              (unsigned long long)inv->m_ulSteamIDUser, (unsigned long long)inv->m_ulSteamIDLobby, lobbyId.c_str());
+        if (lobbyId.empty()) {
+            if (g_api.RequestLobbyData) g_api.RequestLobbyData(g_api.Matchmaking, inv->m_ulSteamIDLobby);
+            RequestList();
+        } else if (OnInviteReceived) {
+            OnInviteReceived(lobbyId, inv->m_ulSteamIDUser);
+        }
     });
 
     OnCallback<GameLobbyJoinRequested_t>([this](void* p) {
         auto* req = (GameLobbyJoinRequested_t*)p;
         const uint64_t lobby = req->m_steamIDLobby.ConvertToUint64();
+        const uint64_t friendId = req->m_steamIDFriend.ConvertToUint64();
         RFLOG(Net, "SteamBackend: the player accepted an invite to Steam lobby %llu",
               (unsigned long long)lobby);
         JoinSteamLobby(lobby);
-        if (OnJoinRequested) OnJoinRequested(LobbyString(lobby, kKeyLobbyId),
-                                             req->m_steamIDFriend.ConvertToUint64());
+        std::string lobbyId = ResolveEosLobbyIdForSteam(lobby, friendId);
+        if (lobbyId.empty()) {
+            std::lock_guard<std::mutex> lock(S().Mutex);
+            S().PendingInvites.push_back({ lobby, friendId, true, NowMs() });
+            if (g_api.RequestLobbyData) g_api.RequestLobbyData(g_api.Matchmaking, lobby);
+            RequestList();
+        } else if (OnJoinRequested) {
+            OnJoinRequested(lobbyId, friendId);
+        }
     });
 
     // Lobby creation and lobby-list results are documented as call results, but
@@ -714,6 +768,30 @@ bool SteamBackend::SendTo(uint64_t steamId, const void* data, size_t len) {
 void SteamBackend::Pump() {
     if (!m_available) return;
     DrainDeferred();
+    {
+        std::vector<PendingSteamInvite> pending;
+        {
+            std::lock_guard<std::mutex> lock(S().Mutex);
+            pending.swap(S().PendingInvites);
+        }
+        const uint64_t nowMs = NowMs();
+        std::vector<PendingSteamInvite> retry;
+        for (const auto& p : pending) {
+            std::string eosId = ResolveEosLobbyIdForSteam(p.SteamLobby, p.FromSteamId);
+            if (!eosId.empty()) {
+                RFLOG(Net, "SteamBackend: deferred %s for Steam lobby %llu resolved to %s",
+                      p.IsAccept ? "accept" : "invite", (unsigned long long)p.SteamLobby, eosId.c_str());
+                if (p.IsAccept) { if (OnJoinRequested) OnJoinRequested(eosId, p.FromSteamId); }
+                else            { if (OnInviteReceived) OnInviteReceived(eosId, p.FromSteamId); }
+            } else if (nowMs - p.CreatedMs < 2500) {
+                retry.push_back(p);
+            }
+        }
+        if (!retry.empty()) {
+            std::lock_guard<std::mutex> lock(S().Mutex);
+            S().PendingInvites.insert(S().PendingInvites.end(), retry.begin(), retry.end());
+        }
+    }
 
     // Steam's lobby list is asked for one AppID-key spelling at a time, so keep
     // asking in the background: by the time the title runs a search the results

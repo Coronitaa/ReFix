@@ -99,6 +99,14 @@ public:
     bool        Get(const std::string& lobbyId, LobbyRecord& out) const;
     bool        IsHosting(const std::string& lobbyId) const;
 
+    // --- invites and overlay UI events ------------------------------------
+    void           RememberInvite(const std::string& inviteId, const std::string& lobbyId);
+    void           ForgetInvite(const std::string& inviteId);
+    bool           GetInviteLobbyId(const std::string& inviteId, std::string& outLobbyId) const;
+    std::vector<std::string> KnownInviteIds() const;
+    EOS_UI_EventId AllocateUiEvent(const std::string& lobbyId);
+    bool           GetUiEventLobbyId(EOS_UI_EventId evId, std::string& outLobbyId) const;
+
     // --- peer addressing --------------------------------------------------
     PeerRef     AddressOf(const std::string& puid) const;
     void        RememberAddress(const std::string& puid, const PeerRef& peer);
@@ -122,6 +130,7 @@ private:
     void Announce(const LobbyRecord& record, const PeerRef* to = nullptr);
     void PublishUpdate(const LobbyRecord& record);
     void BeginMessage(Writer& w, uint8_t type) const;
+    void SyncOverlayLobby() const;
 
     mutable std::mutex                     m_mutex;
     std::string                            m_scope;
@@ -131,6 +140,9 @@ private:
     std::map<std::string, LobbyRecord>     m_hosted;
     std::map<std::string, LobbyRecord>     m_known;
     std::map<std::string, PeerRef>         m_addresses;
+    std::map<std::string, std::string>     m_inviteToLobby;
+    std::map<EOS_UI_EventId, std::string>  m_uiEventToLobby;
+    EOS_UI_EventId                         m_nextUiEventId = 1;
     DirectoryEvents                        m_events;
     std::atomic<bool>                      m_running{false};
     std::thread                            m_maintenance;

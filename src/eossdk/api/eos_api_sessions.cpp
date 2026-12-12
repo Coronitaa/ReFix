@@ -546,6 +546,57 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_IsUserInSession(EOS_HSessions Handle,
     return record.FindMember(PuidString(Options->TargetUserId)) ? ER::EOS_Success : ER::EOS_NotFound;
 }
 
+static EOS_EResult BuildSessionDetailsHandle(const std::string& lobbyId, EOS_HSessionDetails* OutSessionHandle) {
+    if (!OutSessionHandle) return ER::EOS_InvalidParameters;
+    *OutSessionHandle = nullptr;
+    if (lobbyId.empty()) return ER::EOS_NotFound;
+    LobbyRecord record;
+    if (!LobbyDirectory::Get().Get(lobbyId, record)) return ER::EOS_NotFound;
+
+    auto* details = new EOS_SessionDetailsHandle();
+    details->Magic  = kMagicSessionDetails;
+    details->Record = std::move(record);
+    *OutSessionHandle = (EOS_HSessionDetails)details;
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopySessionHandleByInviteId(EOS_HSessions Handle, const EOS_Sessions_CopySessionHandleByInviteIdOptions* Options, EOS_HSessionDetails* OutSessionHandle) {
+    if (!Options || !OutSessionHandle || !Options->InviteId || !*Options->InviteId) return ER::EOS_InvalidParameters;
+    *OutSessionHandle = nullptr;
+    std::string lobbyId;
+    if (!LobbyDirectory::Get().GetInviteLobbyId(Options->InviteId, lobbyId)) {
+        RFLOG(Session, "EOS_Sessions_CopySessionHandleByInviteId('%s') -> NotFound", Options->InviteId);
+        return ER::EOS_NotFound;
+    }
+    EOS_EResult r = BuildSessionDetailsHandle(lobbyId, OutSessionHandle);
+    RFLOG(Session, "EOS_Sessions_CopySessionHandleByInviteId('%s' -> %s) -> %d", Options->InviteId, lobbyId.c_str(), (int)r);
+    return r;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopySessionHandleByUiEventId(EOS_HSessions Handle, const EOS_Sessions_CopySessionHandleByUiEventIdOptions* Options, EOS_HSessionDetails* OutSessionHandle) {
+    if (!Options || !OutSessionHandle || Options->UiEventId == EOS_UI_EVENTID_INVALID) return ER::EOS_InvalidParameters;
+    *OutSessionHandle = nullptr;
+    std::string lobbyId;
+    if (!LobbyDirectory::Get().GetUiEventLobbyId(Options->UiEventId, lobbyId)) {
+        RFLOG(Session, "EOS_Sessions_CopySessionHandleByUiEventId(%llu) -> NotFound", (unsigned long long)Options->UiEventId);
+        return ER::EOS_NotFound;
+    }
+    EOS_EResult r = BuildSessionDetailsHandle(lobbyId, OutSessionHandle);
+    RFLOG(Session, "EOS_Sessions_CopySessionHandleByUiEventId(%llu -> %s) -> %d", (unsigned long long)Options->UiEventId, lobbyId.c_str(), (int)r);
+    return r;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopySessionHandleForPresence(EOS_HSessions Handle, const EOS_Sessions_CopySessionHandleForPresenceOptions* Options, EOS_HSessionDetails* OutSessionHandle) {
+    if (!Options || !OutSessionHandle) return ER::EOS_InvalidParameters;
+    *OutSessionHandle = nullptr;
+    std::string lobbyId;
+    {
+        std::lock_guard<std::mutex> lock(g_sessionsMutex);
+        if (!g_sessions.empty()) lobbyId = g_sessions.begin()->second.LobbyId;
+    }
+    return BuildSessionDetailsHandle(lobbyId, OutSessionHandle);
+}
+
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Sessions_CopyActiveSessionHandle(EOS_HSessions Handle, const EOS_Sessions_CopyActiveSessionHandleOptions* Options, EOS_HActiveSession* OutSessionHandle) {
     if (!Options || !OutSessionHandle || !Options->SessionName) return ER::EOS_InvalidParameters;
     *OutSessionHandle = nullptr;
@@ -913,6 +964,9 @@ void RegisterSessionsApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_Sessions_RegisterPlayers);
     REFIX_BIND(reg, EOS_Sessions_UnregisterPlayers);
     REFIX_BIND(reg, EOS_Sessions_IsUserInSession);
+    REFIX_BIND(reg, EOS_Sessions_CopySessionHandleByInviteId);
+    REFIX_BIND(reg, EOS_Sessions_CopySessionHandleByUiEventId);
+    REFIX_BIND(reg, EOS_Sessions_CopySessionHandleForPresence);
     REFIX_BIND(reg, EOS_Sessions_CopyActiveSessionHandle);
     REFIX_BIND(reg, EOS_Sessions_CreateSessionSearch);
     REFIX_BIND(reg, EOS_Sessions_SendInvite);

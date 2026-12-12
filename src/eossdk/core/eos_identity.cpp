@@ -292,4 +292,14 @@ const UserRecord* Identity::FindByPuid(const std::string& puid) const {
     return it == m_peers.end() ? nullptr : &it->second;
 }
 
+const UserRecord* Identity::FindByEaid(const std::string& eaid) const {
+    if (eaid.empty()) return nullptr;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_resolved && m_local.Eaid == eaid) return &m_local;
+    for (const auto& kv : m_peers) {
+        if (kv.second.Eaid == eaid) return &kv.second;
+    }
+    return nullptr;
+}
+
 } // namespace refix

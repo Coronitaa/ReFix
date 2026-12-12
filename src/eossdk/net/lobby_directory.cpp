@@ -48,9 +48,64 @@ std::string NewLobbyId(const std::string& ownerPuid) {
     return "rfx" + DerivedId(buf, 12);
 }
 
+uint64_t DeterministicOverlayLobbyId(const std::string& lobbyId) {
+    if (lobbyId.empty()) return 0;
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (char c : lobbyId) {
+        h ^= static_cast<uint8_t>(c);
+        h *= 0x100000001B3ULL;
+    }
+    h ^= (h >> 33); h *= 0xFF51AFD7ED558CCDULL;
+    h ^= (h >> 33); h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= (h >> 33);
+    uint32_t accountId = static_cast<uint32_t>(h ^ (h >> 32));
+    if (accountId == 0) accountId = 1;
+    return (1ULL << 56) | (8ULL << 52) | (0x40000ULL << 32) | static_cast<uint64_t>(accountId);
+}
+
+void PushExternalOverlayLobbyState(uint64_t lobbyId, uint32_t members, uint32_t maxMembers, bool joinable) {
+    typedef void (*fn_SetExternalLobbyState)(uint64_t, uint32_t, uint32_t, bool);
+    static fn_SetExternalLobbyState pfn = nullptr;
+    if (!pfn) {
+        HMODULE mod = GetModuleHandleA("steam_api64.dll");
+        if (!mod) mod = GetModuleHandleA("steam_api.dll");
+        if (mod) pfn = (fn_SetExternalLobbyState)GetProcAddress(mod, "ReFix_SetExternalLobbyState");
+    }
+    if (pfn) pfn(lobbyId, members, maxMembers, joinable);
+}
+
 } // namespace
 
 LobbyDirectory& LobbyDirectory::Get() { static LobbyDirectory d; return d; }
+
+void LobbyDirectory::SyncOverlayLobby() const {
+    uint64_t lobbyId = 0;
+    uint32_t members = 0;
+    uint32_t maxMembers = 0;
+    bool joinable = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const LobbyRecord* active = nullptr;
+        if (!m_hosted.empty()) {
+            active = &m_hosted.begin()->second;
+        } else if (!m_localPuid.empty()) {
+            for (const auto& kv : m_known) {
+                if (kv.second.FindMember(m_localPuid) != nullptr) {
+                    active = &kv.second;
+                    break;
+                }
+            }
+        }
+        if (active && !active->LobbyId.empty()) {
+            lobbyId = DeterministicOverlayLobbyId(active->LobbyId);
+            members = (uint32_t)(std::max<size_t>)(1, active->Members.size());
+            maxMembers = active->MaxMembers;
+            joinable = active->Permission != EOS_ELobbyPermissionLevel::EOS_LPL_INVITEONLY &&
+                       (active->MaxMembers == 0 || active->AvailableSlots() > 0);
+        }
+    }
+    PushExternalOverlayLobbyState(lobbyId, members, maxMembers, joinable);
+}
 
 void LobbyDirectory::BeginMessage(Writer& w, uint8_t type) const {
     w.U32(kMagic);
@@ -227,18 +282,31 @@ void LobbyDirectory::InstallSteamEvents() {
         }
         RFLOG(Lobby, "%s %s lobby %s over Steam", who.c_str(), joined ? "joined" : "left", lobbyId.c_str());
         PublishUpdate(updated);
+        SyncOverlayLobby();
         if (m_events.OnMemberChanged)
             m_events.OnMemberChanged(updated, who, joined ? MemberChange::Joined : MemberChange::Left);
     };
 
     steam.OnInviteReceived = [this](const std::string& lobbyId, uint64_t fromSteamId) {
-        if (m_events.OnInviteReceived)
-            m_events.OnInviteReceived(lobbyId, std::to_string(fromSteamId), "steam");
+        std::string fromId = std::to_string(fromSteamId);
+        std::string fromPuid = fromSteamId
+            ? Identity::Get().RememberExternalAccount(fromId, EAT::EOS_EAT_STEAM,
+                                                      SteamBackend::Get().PersonaNameFor(fromSteamId)).Puid
+            : std::string();
+        std::string invId = "steam:" + (lobbyId.empty() ? std::string("unknown") : lobbyId) + ":" + fromId;
+        if (!lobbyId.empty()) RememberInvite(invId, lobbyId);
+        if (m_events.OnInviteReceived && !lobbyId.empty())
+            m_events.OnInviteReceived(lobbyId, fromPuid, invId);
     };
 
     steam.OnJoinRequested = [this](const std::string& lobbyId, uint64_t fromSteamId) {
-        if (m_events.OnInviteAccepted)
-            m_events.OnInviteAccepted(lobbyId, std::to_string(fromSteamId));
+        std::string fromId = std::to_string(fromSteamId);
+        std::string fromPuid = fromSteamId
+            ? Identity::Get().RememberExternalAccount(fromId, EAT::EOS_EAT_STEAM,
+                                                      SteamBackend::Get().PersonaNameFor(fromSteamId)).Puid
+            : std::string();
+        if (m_events.OnInviteAccepted && !lobbyId.empty())
+            m_events.OnInviteAccepted(lobbyId, fromPuid);
     };
 }
 
@@ -282,6 +350,7 @@ void LobbyDirectory::Stop() {
     m_running = false;
     if (m_maintenance.joinable()) m_maintenance.join();
     Transport::Get().Stop();
+    PushExternalOverlayLobbyState(0, 0, 0, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +375,7 @@ std::string LobbyDirectory::CreateLobby(LobbyRecord record) {
           record.MaxMembers, record.Members.size());
     Announce(record);
     SteamBackend::Get().PublishLobby(record);
+    SyncOverlayLobby();
     return record.LobbyId;
 }
 
@@ -323,6 +393,7 @@ bool LobbyDirectory::UpdateLobby(const LobbyRecord& record) {
     }
     PublishUpdate(updated);
     SteamBackend::Get().PublishLobby(updated);
+    SyncOverlayLobby();
     return true;
 }
 
@@ -337,6 +408,7 @@ bool LobbyDirectory::DestroyLobby(const std::string& lobbyId) {
     w.Str(lobbyId);
     Transport::Get().SendToGroup(w.Data().data(), w.Size());
     SteamBackend::Get().WithdrawLobby(lobbyId);
+    SyncOverlayLobby();
     RFLOG(Lobby, "destroyed lobby %s", lobbyId.c_str());
     return true;
 }
@@ -474,6 +546,7 @@ bool LobbyDirectory::Leave(const std::string& lobbyId, const std::string& puid) 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_known.erase(lobbyId);
     }
+    SyncOverlayLobby();
     return true;
 }
 
@@ -534,6 +607,53 @@ bool LobbyDirectory::Get(const std::string& lobbyId, LobbyRecord& out) const {
 bool LobbyDirectory::IsHosting(const std::string& lobbyId) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_hosted.count(lobbyId) != 0;
+}
+
+void LobbyDirectory::RememberInvite(const std::string& inviteId, const std::string& lobbyId) {
+    if (inviteId.empty() || lobbyId.empty()) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_inviteToLobby[inviteId] = lobbyId;
+}
+
+void LobbyDirectory::ForgetInvite(const std::string& inviteId) {
+    if (inviteId.empty()) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_inviteToLobby.erase(inviteId);
+}
+
+bool LobbyDirectory::GetInviteLobbyId(const std::string& inviteId, std::string& outLobbyId) const {
+    if (inviteId.empty()) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_inviteToLobby.find(inviteId);
+    if (it == m_inviteToLobby.end()) return false;
+    outLobbyId = it->second;
+    return true;
+}
+
+std::vector<std::string> LobbyDirectory::KnownInviteIds() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::vector<std::string> out;
+    out.reserve(m_inviteToLobby.size());
+    for (const auto& kv : m_inviteToLobby) out.push_back(kv.first);
+    return out;
+}
+
+EOS_UI_EventId LobbyDirectory::AllocateUiEvent(const std::string& lobbyId) {
+    if (lobbyId.empty()) return EOS_UI_EVENTID_INVALID;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    EOS_UI_EventId id = m_nextUiEventId++;
+    if (id == EOS_UI_EVENTID_INVALID) id = m_nextUiEventId++;
+    m_uiEventToLobby[id] = lobbyId;
+    return id;
+}
+
+bool LobbyDirectory::GetUiEventLobbyId(EOS_UI_EventId evId, std::string& outLobbyId) const {
+    if (evId == EOS_UI_EVENTID_INVALID) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_uiEventToLobby.find(evId);
+    if (it == m_uiEventToLobby.end()) return false;
+    outLobbyId = it->second;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -708,6 +828,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             m_known[record.LobbyId] = record;
         }
         if (type == MSG_UPDATE && m_events.OnLobbyUpdated) m_events.OnLobbyUpdated(record);
+        SyncOverlayLobby();
         break;
     }
 
@@ -721,6 +842,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             auto it = m_known.find(lobbyId);
             if (it != m_known.end()) { gone = it->second; had = true; m_known.erase(it); }
         }
+        if (had) SyncOverlayLobby();
         if (had && m_events.OnMemberChanged)
             m_events.OnMemberChanged(gone, gone.OwnerPuid, MemberChange::Closed);
         break;
@@ -824,6 +946,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
 
         if (isNew) {
             PublishUpdate(updated);
+            SyncOverlayLobby();
             if (m_events.OnMemberChanged)
                 m_events.OnMemberChanged(updated, joiner.Puid, MemberChange::Joined);
         }
@@ -855,6 +978,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             m_known[record.LobbyId] = record;
         }
         RFLOG(Lobby, "join response for %s -> result=%d", lobbyId.c_str(), (int)result);
+        if (result == ER::EOS_Success) SyncOverlayLobby();
         if (m_events.OnLobbyUpdated && result == ER::EOS_Success) m_events.OnLobbyUpdated(record);
         break;
     }
@@ -879,6 +1003,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
         }
         RFLOG(Lobby, "%s left %s", puid.c_str(), lobbyId.c_str());
         PublishUpdate(updated);
+        SyncOverlayLobby();
         if (m_events.OnMemberChanged) m_events.OnMemberChanged(updated, puid, MemberChange::Left);
         break;
     }
@@ -893,6 +1018,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             std::lock_guard<std::mutex> lock(m_mutex);
             m_known.erase(lobbyId);
         }
+        if (had) SyncOverlayLobby();
         if (had && m_events.OnMemberChanged)
             m_events.OnMemberChanged(record, puid, MemberChange::Kicked);
         break;
@@ -919,6 +1045,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             if (owner.Valid()) MergePeer(m_addresses[record.OwnerPuid], owner);
         }
         RFLOG(Lobby, "invite %s to %s from %s", inviteId.c_str(), lobbyId.c_str(), fromPuid.c_str());
+        RememberInvite(inviteId, lobbyId);
         if (m_events.OnInviteReceived) m_events.OnInviteReceived(lobbyId, fromPuid, inviteId);
         break;
     }

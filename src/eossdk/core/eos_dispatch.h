@@ -29,7 +29,7 @@ enum class NotifyKind {
     P2PIncomingPacketQueueFull,
     ConnectLoginStatusChanged, ConnectAuthExpiration,
     AuthLoginStatusChanged,
-    PresenceChanged, FriendsUpdate, BlockedUsersUpdate,
+    PresenceChanged, PresenceJoinGameAccepted, FriendsUpdate, BlockedUsersUpdate,
     IntegratedPlatformUserLoginStatusChanged,
     UiDisplaySettingsUpdated,
     AchievementsUnlocked,

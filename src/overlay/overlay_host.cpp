@@ -681,6 +681,23 @@ void ApplyMode(Mode m, const GameWindow& gw) {
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             placedTopmost = wantTopmost;
         }
+        // Keep the overlay glued immediately above its game window and behind the
+        // newly focused foreign window; HWND_NOTOPMOST alone places it at the top
+        // of the non-topmost band, floating over another game instance.
+        if (!wantTopmost && fg && !fgOurs) {
+            const HWND prevGame = gw.hwnd ? GetWindow(gw.hwnd, GW_HWNDPREV) : nullptr;
+            if (prevGame != g_hwnd) {
+                HWND insertAfter = nullptr;
+                if (prevGame && (GetWindowLongPtrW(prevGame, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                    insertAfter = prevGame;
+                } else if ((GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                    insertAfter = fg;
+                }
+                if (insertAfter && GetWindow(g_hwnd, GW_HWNDPREV) != insertAfter) {
+                    SetWindowPos(g_hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
     }
 
     if (m == Mode::Hidden) return;
@@ -697,7 +714,19 @@ void ApplyMode(Mode m, const GameWindow& gw) {
     if (!EqualRect(&r, &placed) || placedMode != m || placedChildOf != g_childOf || !IsWindowVisible(g_hwnd)) {
         justShown = !IsWindowVisible(g_hwnd);
         const bool gameTopmost = gw.hwnd && (GetWindowLongPtrW(gw.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-        const HWND zAfter = g_childOf ? HWND_TOP : ((fgOurs || gameTopmost || m == Mode::Toast) ? HWND_TOPMOST : HWND_NOTOPMOST);
+        HWND zAfter = HWND_NOTOPMOST;
+        if (g_childOf) {
+            zAfter = HWND_TOP;
+        } else if (fgOurs || gameTopmost || m == Mode::Toast) {
+            zAfter = HWND_TOPMOST;
+        } else if (gw.hwnd) {
+            HWND prevGame = GetWindow(gw.hwnd, GW_HWNDPREV);
+            if (prevGame && prevGame != g_hwnd && (GetWindowLongPtrW(prevGame, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                zAfter = prevGame;
+            } else if (fg && (GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                zAfter = fg;
+            }
+        }
         const bool noActivate = (m == Mode::Toast) || !fgOurs;
         const UINT flags = SWP_FRAMECHANGED | (noActivate ? SWP_NOACTIVATE : 0) | SWP_SHOWWINDOW;
         SetWindowPos(g_hwnd, zAfter, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);

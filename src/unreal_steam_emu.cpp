@@ -2041,6 +2041,7 @@ namespace UnrealSteamEmu {
         None,
         Connecting_WaitingDiscovery,
         Connecting_HandshakeSent,
+        Connecting_PendingAccept,
         Connected,
         Closed
     };
@@ -2702,7 +2703,8 @@ namespace UnrealSteamEmu {
                     conn.hostNonce = hostNonce;
                     conn.virtualPort = hs->virtualPort;
                     conn.m_hListenSocket = matchingListen;
-                    conn.substate = ReFixConnSubstate::Connecting_WaitingDiscovery;
+                    // Incoming connections await local AcceptConnection() and must never transmit outbound 0x01 handshakes.
+                    conn.substate = ReFixConnSubstate::Connecting_PendingAccept;
 
                     snap.handle = hConn;
                     snap.hListenSocket = matchingListen;
@@ -7678,10 +7680,14 @@ namespace UnrealSteamEmu {
             if (it == g_connections.end()) {
                 return -1;
             }
+            if (it->second.state == k_ESteamNetworkingConnectionState_None ||
+                it->second.state == k_ESteamNetworkingConnectionState_Dead) {
+                return -1;
+            }
             if (it->second.state != k_ESteamNetworkingConnectionState_Connected &&
                 it->second.state != k_ESteamNetworkingConnectionState_ClosedByPeer &&
                 it->second.state != k_ESteamNetworkingConnectionState_ProblemDetectedLocally) {
-                return -1;
+                return 0;
             }
             
             int count = 0;
@@ -10017,10 +10023,25 @@ namespace UnrealSteamEmu {
     const char* GetPersonaName() { return g_personaName.c_str(); }
 
     // ---- ReFix LAN overlay bridge (refix_overlay.h); called from the overlay thread ----
+    static OverlayLobbyInfo g_externalLobbyState;
+    static std::mutex g_externalLobbyMutex;
+
+    void SetExternalLobbyState(uint64_t lobbyId, uint32_t members, uint32_t maxMembers, bool joinable) {
+        std::lock_guard<std::mutex> lock(g_externalLobbyMutex);
+        g_externalLobbyState.lobbyId = lobbyId;
+        g_externalLobbyState.members = members;
+        g_externalLobbyState.maxMembers = maxMembers;
+        g_externalLobbyState.joinable = joinable;
+    }
+
     OverlayLobbyInfo Overlay_LocalLobby() {
         OverlayLobbyInfo info;
         info.lobbyId = g_activeLobbyID.load();
-        if (!info.lobbyId) return info;
+        if (!info.lobbyId) {
+            std::lock_guard<std::mutex> lock(g_externalLobbyMutex);
+            if (g_externalLobbyState.lobbyId != 0) return g_externalLobbyState;
+            return info;
+        }
         const CSteamID lobby(info.lobbyId);
         info.members = (uint32_t)(std::max)(1, g_steamMatchmakingInstance.GetNumLobbyMembers(lobby));
         bool joinable = true;

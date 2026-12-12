@@ -234,5 +234,6 @@ namespace UnrealSteamEmu {
     // Call tracking to certify Online / LAN isolation
     uint64_t GetCallCount();
     void ResetCallCount();
+    void SetExternalLobbyState(uint64_t lobbyId, uint32_t members, uint32_t maxMembers, bool joinable);
 }
 
