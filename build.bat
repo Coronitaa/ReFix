@@ -191,7 +191,7 @@ if %ERRORLEVEL% neq 0 ( echo [!] Error building test_ue_lobby_and_rfxs.exe & exi
 bin\test_ue_lobby_and_rfxs.exe build\steam_api64.dll
 if %ERRORLEVEL% neq 0 ( echo [!] test_ue_lobby_and_rfxs failed & exit /b 1 )
 echo [*] Building test_issue50_live_fixes.exe ^(Godot RFXS ManualDispatch, ShellExecute URI, EOSSDK Presence & Invites^)...
-cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Isrc\include /Isrc\include\steam /Fobuild\ tests\test_issue50_live_fixes.cpp shell32.lib ws2_32.lib /Febin\test_issue50_live_fixes.exe
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Isrc\include /Isrc\include\steam /Fobuild\ tests\test_issue50_live_fixes.cpp user32.lib shell32.lib ws2_32.lib /Febin\test_issue50_live_fixes.exe
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_issue50_live_fixes.exe & exit /b 1 )
 bin\test_issue50_live_fixes.exe build\steam_api64.dll build\EOSSDK-Win64-Shipping.dll
 if %ERRORLEVEL% neq 0 ( echo [!] test_issue50_live_fixes failed & exit /b 1 )

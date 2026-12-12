@@ -552,6 +552,7 @@ static EOS_EResult BuildSessionDetailsHandle(const std::string& lobbyId, EOS_HSe
     if (lobbyId.empty()) return ER::EOS_NotFound;
     LobbyRecord record;
     if (!LobbyDirectory::Get().Get(lobbyId, record)) return ER::EOS_NotFound;
+    if (!IsSessionRecord(record)) return ER::EOS_NotFound;
 
     auto* details = new EOS_SessionDetailsHandle();
     details->Magic  = kMagicSessionDetails;

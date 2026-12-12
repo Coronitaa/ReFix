@@ -17,6 +17,7 @@
 #include "../core/refix_config.h"
 #include "../core/eos_handles.h"
 #include "../core/lobby_handles.h"
+#include "../core/session_handles.h"
 #include "../core/eos_platform.h"
 #include "../core/eos_ids.h"
 #include "../core/eos_identity.h"
@@ -224,37 +225,56 @@ void InstallDirectoryEvents() {
                              const std::string& inviteId) {
         EOS_ProductUserId local = Identity::Get().LocalPuid();
         EOS_ProductUserId from  = IdRegistry::Get().Puid(fromPuid);
-        Dispatcher::Get().Broadcast<EOS_Lobby_LobbyInviteReceivedCallbackInfo>(
-            NotifyKind::LobbyInviteReceived, [inviteId, local, from](void* clientData) {
-                EOS_Lobby_LobbyInviteReceivedCallbackInfo info{};
-                info.ClientData   = clientData;
-                info.InviteId     = inviteId.c_str();
-                info.LocalUserId  = local;
-                info.TargetUserId = from;
-                return info;
-            });
+        LobbyRecord rec;
+        const bool isSession = LobbyDirectory::Get().Get(lobbyId, rec) && IsSessionLobbyRecord(rec);
+        if (isSession) {
+            Dispatcher::Get().Broadcast<EOS_Sessions_SessionInviteReceivedCallbackInfo>(
+                NotifyKind::SessionInviteReceived, [inviteId, local, from](void* clientData) {
+                    EOS_Sessions_SessionInviteReceivedCallbackInfo info{};
+                    info.ClientData   = clientData;
+                    info.InviteId     = inviteId.c_str();
+                    info.LocalUserId  = local;
+                    info.TargetUserId = from;
+                    return info;
+                });
+        } else {
+            Dispatcher::Get().Broadcast<EOS_Lobby_LobbyInviteReceivedCallbackInfo>(
+                NotifyKind::LobbyInviteReceived, [inviteId, local, from](void* clientData) {
+                    EOS_Lobby_LobbyInviteReceivedCallbackInfo info{};
+                    info.ClientData   = clientData;
+                    info.InviteId     = inviteId.c_str();
+                    info.LocalUserId  = local;
+                    info.TargetUserId = from;
+                    return info;
+                });
+        }
     };
-    // The player accepted an invite from the Steam overlay. Both the lobby and
-    // the session interface are told: a title may be listening on either.
+    // Route accepted invites only to the matching EOS surface (Lobby vs Session),
+    // never broadcasting both simultaneously for the same UiEventId.
     ev.OnInviteAccepted = [](const std::string& lobbyId, const std::string& fromPuid) {
         EOS_ProductUserId local = Identity::Get().LocalPuid();
         EOS_UI_EventId evId = LobbyDirectory::Get().AllocateUiEvent(lobbyId);
-        Dispatcher::Get().Broadcast<EOS_Lobby_JoinLobbyAcceptedCallbackInfo>(
-            NotifyKind::JoinLobbyAccepted, [local, evId](void* clientData) {
-                EOS_Lobby_JoinLobbyAcceptedCallbackInfo info{};
-                info.ClientData   = clientData;
-                info.LocalUserId  = local;
-                info.UiEventId    = evId;
-                return info;
-            });
-        Dispatcher::Get().Broadcast<EOS_Sessions_JoinSessionAcceptedCallbackInfo>(
-            NotifyKind::JoinSessionAccepted, [local, evId](void* clientData) {
-                EOS_Sessions_JoinSessionAcceptedCallbackInfo info{};
-                info.ClientData  = clientData;
-                info.LocalUserId = local;
-                info.UiEventId   = evId;
-                return info;
-            });
+        LobbyRecord rec;
+        const bool isSession = LobbyDirectory::Get().Get(lobbyId, rec) && IsSessionLobbyRecord(rec);
+        if (isSession) {
+            Dispatcher::Get().Broadcast<EOS_Sessions_JoinSessionAcceptedCallbackInfo>(
+                NotifyKind::JoinSessionAccepted, [local, evId](void* clientData) {
+                    EOS_Sessions_JoinSessionAcceptedCallbackInfo info{};
+                    info.ClientData  = clientData;
+                    info.LocalUserId = local;
+                    info.UiEventId   = evId;
+                    return info;
+                });
+        } else {
+            Dispatcher::Get().Broadcast<EOS_Lobby_JoinLobbyAcceptedCallbackInfo>(
+                NotifyKind::JoinLobbyAccepted, [local, evId](void* clientData) {
+                    EOS_Lobby_JoinLobbyAcceptedCallbackInfo info{};
+                    info.ClientData   = clientData;
+                    info.LocalUserId  = local;
+                    info.UiEventId    = evId;
+                    return info;
+                });
+        }
         EOS_EpicAccountId localEaid = Identity::Get().LocalEaid();
         EOS_EpicAccountId targetEaid = IdRegistry::Get().Eaid(
             Identity::Get().FindByPuid(fromPuid) ? Identity::Get().FindByPuid(fromPuid)->Eaid : "");
@@ -268,8 +288,8 @@ void InstallDirectoryEvents() {
                 info.UiEventId    = evId;
                 return info;
             });
-        RFLOG(Lobby, "invite accepted through Steam for lobby %s (from %s, uiEvent=%llu)",
-              lobbyId.c_str(), fromPuid.c_str(), (unsigned long long)evId);
+        RFLOG(Lobby, "invite accepted through Steam for %s %s (from %s, uiEvent=%llu)",
+              isSession ? "session" : "lobby", lobbyId.c_str(), fromPuid.c_str(), (unsigned long long)evId);
     };
 
     LobbyDirectory::Get().SetEvents(std::move(ev));
@@ -613,6 +633,7 @@ static EOS_EResult BuildLobbyDetailsHandle(const std::string& lobbyId, const std
     if (lobbyId.empty()) return ER::EOS_NotFound;
     LobbyRecord record;
     if (!LobbyDirectory::Get().Get(lobbyId, record)) return ER::EOS_NotFound;
+    if (IsSessionLobbyRecord(record)) return ER::EOS_NotFound;
 
     auto* details = new EOS_LobbyDetailsHandle();
     details->Magic     = kMagicLobbyDetails;

@@ -1143,6 +1143,7 @@ namespace UnrealSteamEmu {
         int maxMembers;
         bool joinable;
         bool isInvitePlaceholder = false;
+        bool isEosShadow = false;
         std::vector<uint64_t> members;
         std::map<std::string, std::string> data;
         std::map<uint64_t, std::map<std::string, std::string>> memberData;
@@ -1153,6 +1154,81 @@ namespace UnrealSteamEmu {
     };
 
     static std::map<uint64_t, LobbyInfo> g_lobbies;
+
+    static bool HasEosShadowMarker(const std::map<std::string, std::string>& attrs) {
+        return attrs.find("refix_eos_parts") != attrs.end() ||
+               attrs.find("refix_eos_id") != attrs.end() ||
+               attrs.find("refix_eos_0") != attrs.end();
+    }
+
+    static bool IsEosShadowLobbyLocked(uint64_t lobbyId) {
+        if (lobbyId == 0) return false;
+        auto it = g_lobbies.find(lobbyId);
+        if (it != g_lobbies.end()) {
+            if (it->second.isEosShadow || HasEosShadowMarker(it->second.data)) {
+                return true;
+            }
+        }
+        const std::string coreId = refix::steam::SteamLobbyRegistry::Get().GetCoreLobbyId(lobbyId);
+        if (!coreId.empty()) {
+            auto rec = refix::lan::ILanCore::Get().Lobby().GetLobby(coreId);
+            if (rec && (rec->attributes.find("refix_eos_parts") != rec->attributes.end() ||
+                        rec->attributes.find("refix_eos_id") != rec->attributes.end() ||
+                        rec->attributes.find("refix_eos_0") != rec->attributes.end())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool IsEosShadowLobby(uint64_t lobbyId) {
+        if (lobbyId == 0) return false;
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        return IsEosShadowLobbyLocked(lobbyId);
+    }
+
+    static uint64_t FindPreferredLobbyLocked(uint64_t excludeLobbyId = 0) {
+        uint64_t shadowFallback = 0;
+        for (const auto& kv : g_lobbies) {
+            if (kv.first == 0 || kv.first == excludeLobbyId || kv.second.isInvitePlaceholder) continue;
+            const bool isLocalMember =
+                kv.second.owner == g_localSteamID ||
+                std::find(kv.second.members.begin(), kv.second.members.end(), g_localSteamID) != kv.second.members.end();
+            if (!isLocalMember) continue;
+            if (!IsEosShadowLobbyLocked(kv.first)) {
+                return kv.first;
+            }
+            if (shadowFallback == 0) shadowFallback = kv.first;
+        }
+        return shadowFallback;
+    }
+
+    static uint64_t GetPreferredActiveLobbyID() {
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        const uint64_t cur = g_activeLobbyID.load();
+        if (cur != 0 && !IsEosShadowLobbyLocked(cur)) {
+            return cur;
+        }
+        const uint64_t preferred = FindPreferredLobbyLocked();
+        return preferred != 0 ? preferred : cur;
+    }
+
+    static void SetActiveLobbyPreferringNative(uint64_t candidateLobbyId) {
+        if (candidateLobbyId == 0) return;
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        const uint64_t cur = g_activeLobbyID.load();
+        if (cur != 0 && cur != candidateLobbyId && !IsEosShadowLobbyLocked(cur) && IsEosShadowLobbyLocked(candidateLobbyId)) {
+            return;
+        }
+        g_activeLobbyID.store(candidateLobbyId);
+    }
+
+    static void ClearActiveLobbyAndFallback(uint64_t leftLobbyId) {
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        if (g_activeLobbyID.load() == leftLobbyId) {
+            g_activeLobbyID.store(FindPreferredLobbyLocked(leftLobbyId));
+        }
+    }
 
     // Centralized 1:1 bidirectional lobby mapping is managed by refix::steam::SteamLobbyRegistry
 
@@ -1480,7 +1556,7 @@ namespace UnrealSteamEmu {
                         std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
                         for (const auto& snap : oc.snaps) ApplyOfficialLobbySnapshotLocked(snap);
                     }
-                    if (oc.createResult == k_EResultOK && oc.lobbyId != 0) g_activeLobbyID.store(oc.lobbyId);
+                    if (oc.createResult == k_EResultOK && oc.lobbyId != 0) SetActiveLobbyPreferringNative(oc.lobbyId);
                     LobbyCreated_t crResp = {};
                     crResp.m_eResult = (EResult)oc.createResult;
                     crResp.m_ulSteamIDLobby = oc.lobbyId;
@@ -1507,7 +1583,7 @@ namespace UnrealSteamEmu {
                         std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
                         for (const auto& snap : oc.snaps) ApplyOfficialLobbySnapshotLocked(snap);
                     }
-                    if (oc.enterResp == k_EChatRoomEnterResponseSuccess && oc.lobbyId != 0) g_activeLobbyID.store(oc.lobbyId);
+                    if (oc.enterResp == k_EChatRoomEnterResponseSuccess && oc.lobbyId != 0) SetActiveLobbyPreferringNative(oc.lobbyId);
                     LobbyEnter_t resp = {};
                     resp.m_ulSteamIDLobby = oc.lobbyId;
                     resp.m_rgfChatPermissions = oc.chatPerms;
@@ -1812,7 +1888,8 @@ namespace UnrealSteamEmu {
         int64_t  messageNumber;   // 8 bytes
         uint32_t nSendFlags;      // 4 bytes
         uint32_t payloadLen;      // 4 bytes
-        uint32_t virtualPort;     // 4 bytes
+        uint16_t virtualPort;     // 2 bytes
+        uint16_t idxLane;         // 2 bytes
     };
     static_assert(sizeof(RfxsSinglePayloadHeader) == 37, "RfxsSinglePayloadHeader must be 37 bytes");
 
@@ -2056,6 +2133,7 @@ namespace UnrealSteamEmu {
     struct ConnectingQueuedMsg {
         int64_t messageNumber;
         int flags;
+        uint16_t idxLane{ 0 };
         std::vector<uint8_t> data;
     };
 
@@ -2064,6 +2142,7 @@ namespace UnrealSteamEmu {
         uint32_t totalLen{ 0 };
         uint16_t fragmentCount{ 0 };
         uint16_t fragmentsReceived{ 0 };
+        uint16_t idxLane{ 0 };
         std::chrono::steady_clock::time_point startTime;
         std::vector<uint8_t> buffer;
         std::vector<bool> receivedMap;
@@ -2545,7 +2624,59 @@ namespace UnrealSteamEmu {
         return false;
     }
 
-    static void SendMessageInternal(HSteamNetConnection hConn, CSteamID remoteID, const void* pData, uint32 cbData, int nSendFlags, int64_t msgNumber) {
+    static bool SendRfxsMessagePayload(CSteamID remoteID, uint32_t sessionId, uint32_t clientNonce, uint32_t hostNonce,
+                                      const void* pData, uint32 cbData, int nSendFlags, int64_t msgNumber, uint16_t idxLane) {
+        const bool isReliable = ((nSendFlags & k_nSteamNetworkingSend_Reliable) != 0) || ((nSendFlags & 2) != 0);
+        if (isReliable || cbData <= (1150 - sizeof(RfxsSinglePayloadHeader))) {
+            std::vector<uint8_t> packetBuf(sizeof(RfxsSinglePayloadHeader) + cbData);
+            auto* hdr = (RfxsSinglePayloadHeader*)packetBuf.data();
+            hdr->magic = k_nRfxsMagic;
+            hdr->type = 0x06;
+            hdr->sessionId = sessionId;
+            hdr->clientNonce = clientNonce;
+            hdr->hostNonce = hostNonce;
+            hdr->messageNumber = msgNumber;
+            hdr->nSendFlags = (uint32_t)nSendFlags;
+            hdr->payloadLen = cbData;
+            hdr->virtualPort = 0;
+            hdr->idxLane = idxLane;
+            if (cbData > 0 && pData) {
+                memcpy(packetBuf.data() + sizeof(RfxsSinglePayloadHeader), pData, cbData);
+            }
+            return SendRfxsPacket(remoteID, packetBuf.data(), packetBuf.size(), isReliable);
+        }
+
+        constexpr size_t kMaxFragmentPayload = 1150 - sizeof(RfxsUnreliableFragmentHeader);
+        const uint16_t fragCount = (uint16_t)((cbData + kMaxFragmentPayload - 1) / kMaxFragmentPayload);
+        const uint8_t* pSrc = (const uint8_t*)pData;
+
+        for (uint16_t idx = 0; idx < fragCount; ++idx) {
+            const uint32_t offset = idx * (uint32_t)kMaxFragmentPayload;
+            const uint16_t fragLen = (uint16_t)(std::min)((size_t)kMaxFragmentPayload, (size_t)(cbData - offset));
+
+            std::vector<uint8_t> fragBuf(sizeof(RfxsUnreliableFragmentHeader) + fragLen);
+            auto* fhdr = (RfxsUnreliableFragmentHeader*)fragBuf.data();
+            fhdr->magic = k_nRfxsMagic;
+            fhdr->type = 0x07;
+            fhdr->clientNonce = clientNonce;
+            fhdr->hostNonce = hostNonce;
+            fhdr->messageNumber = msgNumber;
+            // Preserve caller lane in the high 16 bits without altering the 39-byte wire header.
+            fhdr->nSendFlags = ((uint32_t)nSendFlags & 0xFFFFu) | ((uint32_t)idxLane << 16);
+            fhdr->totalMessageLen = cbData;
+            fhdr->fragmentIndex = idx;
+            fhdr->fragmentCount = fragCount;
+            fhdr->fragmentOffset = offset;
+            fhdr->fragmentPayloadLen = fragLen;
+            if (fragLen > 0 && pSrc) {
+                memcpy(fragBuf.data() + sizeof(RfxsUnreliableFragmentHeader), pSrc + offset, fragLen);
+            }
+            SendRfxsPacket(remoteID, fragBuf.data(), fragBuf.size(), false);
+        }
+        return true;
+    }
+
+    static void SendMessageInternal(HSteamNetConnection hConn, CSteamID remoteID, const void* pData, uint32 cbData, int nSendFlags, int64_t msgNumber, uint16_t idxLane = 0) {
         uint32_t sessionId = 0;
         uint32_t clientNonce = 0;
         uint32_t hostNonce = 0;
@@ -2558,70 +2689,7 @@ namespace UnrealSteamEmu {
                 hostNonce = it->second.hostNonce;
             }
         }
-
-        bool isReliable = ((nSendFlags & k_nSteamNetworkingSend_Reliable) != 0) || ((nSendFlags & 2) != 0);
-        if (isReliable) {
-            std::vector<uint8_t> packetBuf(sizeof(RfxsSinglePayloadHeader) + cbData);
-            RfxsSinglePayloadHeader* hdr = (RfxsSinglePayloadHeader*)packetBuf.data();
-            hdr->magic = k_nRfxsMagic;
-            hdr->type = 0x06;
-            hdr->sessionId = sessionId;
-            hdr->clientNonce = clientNonce;
-            hdr->hostNonce = hostNonce;
-            hdr->messageNumber = msgNumber;
-            hdr->nSendFlags = (uint32_t)nSendFlags;
-            hdr->payloadLen = cbData;
-            hdr->virtualPort = 0;
-            if (cbData > 0) {
-                memcpy(packetBuf.data() + sizeof(RfxsSinglePayloadHeader), pData, cbData);
-            }
-            SendRfxsPacket(remoteID, packetBuf.data(), packetBuf.size(), true);
-        } else {
-            constexpr size_t kMaxSinglePayload = 1150 - sizeof(RfxsSinglePayloadHeader);
-            if (cbData <= kMaxSinglePayload) {
-                std::vector<uint8_t> packetBuf(sizeof(RfxsSinglePayloadHeader) + cbData);
-                RfxsSinglePayloadHeader* hdr = (RfxsSinglePayloadHeader*)packetBuf.data();
-                hdr->magic = k_nRfxsMagic;
-                hdr->type = 0x06;
-                hdr->sessionId = sessionId;
-                hdr->clientNonce = clientNonce;
-                hdr->hostNonce = hostNonce;
-                hdr->messageNumber = msgNumber;
-                hdr->nSendFlags = (uint32_t)nSendFlags;
-                hdr->payloadLen = cbData;
-                hdr->virtualPort = 0;
-                if (cbData > 0) {
-                    memcpy(packetBuf.data() + sizeof(RfxsSinglePayloadHeader), pData, cbData);
-                }
-                SendRfxsPacket(remoteID, packetBuf.data(), packetBuf.size(), false);
-            } else {
-                constexpr size_t kMaxFragmentPayload = 1150 - sizeof(RfxsUnreliableFragmentHeader);
-                uint16_t fragCount = (uint16_t)((cbData + kMaxFragmentPayload - 1) / kMaxFragmentPayload);
-                const uint8_t* pSrc = (const uint8_t*)pData;
-
-                for (uint16_t idx = 0; idx < fragCount; ++idx) {
-                    uint32_t offset = idx * (uint32_t)kMaxFragmentPayload;
-                    uint16_t fragLen = (uint16_t)(std::min)((size_t)kMaxFragmentPayload, (size_t)(cbData - offset));
-
-                    std::vector<uint8_t> fragBuf(sizeof(RfxsUnreliableFragmentHeader) + fragLen);
-                    RfxsUnreliableFragmentHeader* fhdr = (RfxsUnreliableFragmentHeader*)fragBuf.data();
-                    fhdr->magic = k_nRfxsMagic;
-                    fhdr->type = 0x07;
-                    fhdr->clientNonce = clientNonce;
-                    fhdr->hostNonce = hostNonce;
-                    fhdr->messageNumber = msgNumber;
-                    fhdr->nSendFlags = (uint32_t)nSendFlags;
-                    fhdr->totalMessageLen = cbData;
-                    fhdr->fragmentIndex = idx;
-                    fhdr->fragmentCount = fragCount;
-                    fhdr->fragmentOffset = offset;
-                    fhdr->fragmentPayloadLen = fragLen;
-                    memcpy(fragBuf.data() + sizeof(RfxsUnreliableFragmentHeader), pSrc + offset, fragLen);
-
-                    SendRfxsPacket(remoteID, fragBuf.data(), fragBuf.size(), false);
-                }
-            }
-        }
+        SendRfxsMessagePayload(remoteID, sessionId, clientNonce, hostNonce, pData, cbData, nSendFlags, msgNumber, idxLane);
     }
 
     static void ProcessRfxsPacket(uint64_t senderSteamId, const uint8_t* payload, size_t payloadLen) {
@@ -2761,7 +2829,7 @@ namespace UnrealSteamEmu {
                     ReFixLog("[Sockets] ConnectAccept: Transitioning conn %u to Connected (snap remote %llu)", hClientConn, snap.remoteSteamID.ConvertToUint64());
                     EnqueueSocketCallbackFromSnapshot(snap);
                     for (const auto& qMsg : msgsToFlush) {
-                        SendMessageInternal(hClientConn, remoteID, qMsg.data.data(), (uint32_t)qMsg.data.size(), qMsg.flags, qMsg.messageNumber);
+                        SendMessageInternal(hClientConn, remoteID, qMsg.data.data(), (uint32_t)qMsg.data.size(), qMsg.flags, qMsg.messageNumber, qMsg.idxLane);
                     }
                 } else {
                     ReFixLog("[Sockets] ConnectAccept: NO MATCHING CONNECTION FOUND! sessId=%u, clientNonce=%u", acc->sessionId, acc->clientNonce);
@@ -2875,7 +2943,7 @@ namespace UnrealSteamEmu {
                     std::chrono::steady_clock::now().time_since_epoch()).count();
                 msg->m_nMessageNumber = hdr->messageNumber;
                 msg->m_nFlags = ((hdr->nSendFlags & k_nSteamNetworkingSend_Reliable) != 0 || (hdr->nSendFlags & 2) != 0) ? k_nSteamNetworkingSend_Reliable : 0;
-                msg->m_idxLane = 0;
+                msg->m_idxLane = hdr->idxLane;
                 msg->m_nChannel = 0;
 
                 pConn->incomingMessages.push(msg);
@@ -2927,6 +2995,7 @@ namespace UnrealSteamEmu {
                     ctx.totalLen = fhdr->totalMessageLen;
                     ctx.fragmentCount = fhdr->fragmentCount;
                     ctx.fragmentsReceived = 0;
+                    ctx.idxLane = (uint16_t)(fhdr->nSendFlags >> 16);
                     ctx.startTime = now;
                     ctx.buffer.resize(fhdr->totalMessageLen, 0);
                     ctx.receivedMap.resize(fhdr->fragmentCount, false);
@@ -2958,7 +3027,7 @@ namespace UnrealSteamEmu {
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
                             msg->m_nMessageNumber = ctx.messageNumber;
                             msg->m_nFlags = 0;
-                            msg->m_idxLane = 0;
+                            msg->m_idxLane = ctx.idxLane;
                             msg->m_nChannel = 0;
 
                             pConn->incomingMessages.push(msg);
@@ -3161,7 +3230,7 @@ namespace UnrealSteamEmu {
                             }
                         }
                     } else if (hdr->msgType == 3) { // Lobby Query (FIND-06)
-                        uint64_t actLobby = g_activeLobbyID.load();
+                        uint64_t actLobby = GetPreferredActiveLobbyID();
                         if (actLobby != 0) {
                             std::string meta;
                             {
@@ -4676,7 +4745,9 @@ namespace UnrealSteamEmu {
                 pFriendGameInfo->m_usGamePort = peerPort;
                 pFriendGameInfo->m_usQueryPort = peerPort;
 
-                if (friendLobbyId == 0) {
+                if (friendLobbyId == 0 || IsEosShadowLobby(friendLobbyId)) {
+                    uint64_t shadowFallback = friendLobbyId;
+                    uint64_t nativeLobby = 0;
                     auto allLobbies = refix::lan::ILanCore::Get().Lobby().GetAllKnownLobbies();
                     for (const auto& l : allLobbies) {
                         auto pInfo = refix::lan::ILanCore::Get().Peers().FindByPeerId(l.ownerPeerId);
@@ -4693,13 +4764,21 @@ namespace UnrealSteamEmu {
                         if (isMember) {
                             uint64_t sId = EnsureSteamLobbyID(l.lobbyId);
                             if (sId == 0) sId = refix::steam::ComputeLobbySteamID(l.lobbyId);
-                            friendLobbyId = sId;
-                            break;
+                            const bool isShadow =
+                                l.attributes.find("refix_eos_parts") != l.attributes.end() ||
+                                l.attributes.find("refix_eos_id") != l.attributes.end() ||
+                                l.attributes.find("refix_eos_0") != l.attributes.end();
+                            if (!isShadow) {
+                                nativeLobby = sId;
+                                break;
+                            }
+                            if (shadowFallback == 0) shadowFallback = sId;
                         }
                     }
+                    friendLobbyId = (nativeLobby != 0) ? nativeLobby : shadowFallback;
                 }
                 if (friendLobbyId == 0 && friendSid == g_localSteamID) {
-                    friendLobbyId = g_activeLobbyID.load();
+                    friendLobbyId = GetPreferredActiveLobbyID();
                 }
 
                 pFriendGameInfo->m_steamIDLobby = CSteamID(friendLobbyId);
@@ -5573,16 +5652,18 @@ namespace UnrealSteamEmu {
                 return hCall;
             }
 
-            g_activeLobbyID.store(lID);
-
-            LobbyInfo lob = {};
-            lob.id = lID;
-            lob.owner = g_localSteamID;
-            lob.type = eLobbyType;
-            lob.maxMembers = cMaxMembers;
-            lob.joinable = true;
-            lob.members.push_back(g_localSteamID);
-            lob.lastSeen = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                LobbyInfo& lob = g_lobbies[lID];
+                lob.id = lID;
+                lob.owner = g_localSteamID;
+                lob.type = eLobbyType;
+                lob.maxMembers = cMaxMembers;
+                lob.joinable = true;
+                lob.members.push_back(g_localSteamID);
+                lob.lastSeen = std::chrono::steady_clock::now();
+            }
+            SetActiveLobbyPreferringNative(lID);
 
             // Pre-populate canonical network attributes in LAN Core and local cache
             auto localEp = refix::lan::ILanCore::Get().Transport().GetLocalDataEndpoint();
@@ -5601,11 +5682,6 @@ namespace UnrealSteamEmu {
                 if (gsSteamId != 0) {
                     refix::lan::ILanCore::Get().Lobby().SetLobbyData(coreLobbyId, "__refix_gs_steamid", refix::lan::AttributeValue(std::to_string(gsSteamId)));
                 }
-            }
-
-            {
-                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
-                g_lobbies[lID] = lob;
             }
 
             // Announce on LAN (legacy compatibility)
@@ -5702,7 +5778,7 @@ namespace UnrealSteamEmu {
             }
 
             if (isLocalHost) {
-                g_activeLobbyID.store(lID);
+                SetActiveLobbyPreferringNative(lID);
                 LobbyEnter_t resp = {};
                 resp.m_ulSteamIDLobby = lID;
                 resp.m_rgfChatPermissions = 0xFFFFFFFF;
@@ -5810,7 +5886,7 @@ namespace UnrealSteamEmu {
                         if (mIt != it->second.members.end()) it->second.members.erase(mIt);
                     }
                 }
-                if (g_activeLobbyID.load() == lID) g_activeLobbyID.store(0);
+                ClearActiveLobbyAndFallback(lID);
                 return;
             }
 #endif
@@ -5829,7 +5905,7 @@ namespace UnrealSteamEmu {
                     }
                 }
             }
-            if (g_activeLobbyID.load() == lID) g_activeLobbyID.store(0);
+            ClearActiveLobbyAndFallback(lID);
             ReFixLog("[UnrealSteam] LeaveLobby: Left Lobby %llu", lID);
         }
 
@@ -6009,6 +6085,15 @@ namespace UnrealSteamEmu {
                 lob.isInvitePlaceholder = false;
                 if (pchValue) lob.data[pchKey] = pchValue;
                 else lob.data.erase(pchKey);
+                if (HasEosShadowMarker(lob.data)) {
+                    lob.isEosShadow = true;
+                    if (g_activeLobbyID.load() == lID) {
+                        const uint64_t nativeLobby = FindPreferredLobbyLocked(lID);
+                        if (nativeLobby != 0 && !IsEosShadowLobbyLocked(nativeLobby)) {
+                            g_activeLobbyID.store(nativeLobby);
+                        }
+                    }
+                }
             }
 
             LobbyDataUpdate_t resp = {};
@@ -7509,9 +7594,9 @@ namespace UnrealSteamEmu {
         }
 
         // 12. SendMessageToConnection
-        virtual EResult SendMessageToConnection(HSteamNetConnection hConn, const void *pData, uint32 cbData, int nSendFlags, int64 *pOutMessageNumber) override {
+        EResult SendMessageToConnectionWithLane(HSteamNetConnection hConn, const void *pData, uint32 cbData, int nSendFlags, uint16_t idxLane, int64 *pOutMessageNumber) {
             if (!pData && cbData > 0) return k_EResultInvalidParam;
-            
+
             // Maximum message payload size
             if (cbData > 262107) {
                 return k_EResultInvalidParam;
@@ -7540,6 +7625,7 @@ namespace UnrealSteamEmu {
                     ConnectingQueuedMsg qm;
                     qm.messageNumber = msgNumber;
                     qm.flags = nSendFlags;
+                    qm.idxLane = idxLane;
                     if (cbData > 0 && pData) {
                         qm.data.assign((const uint8_t*)pData, (const uint8_t*)pData + cbData);
                     }
@@ -7562,76 +7648,12 @@ namespace UnrealSteamEmu {
 
             if (pOutMessageNumber) *pOutMessageNumber = msgNumber;
 
-            bool isReliable = ((nSendFlags & k_nSteamNetworkingSend_Reliable) != 0) || ((nSendFlags & 2) != 0);
-            if (isReliable) {
-                std::vector<uint8_t> packetBuf(sizeof(RfxsSinglePayloadHeader) + cbData);
-                RfxsSinglePayloadHeader* hdr = (RfxsSinglePayloadHeader*)packetBuf.data();
-                hdr->magic = k_nRfxsMagic;
-                hdr->type = 0x06;
-                hdr->sessionId = sessionId;
-                hdr->clientNonce = clientNonce;
-                hdr->hostNonce = hostNonce;
-                hdr->messageNumber = msgNumber;
-                hdr->nSendFlags = (uint32_t)nSendFlags;
-                hdr->payloadLen = cbData;
-                hdr->virtualPort = 0;
-                if (cbData > 0 && pData) {
-                    memcpy(packetBuf.data() + sizeof(RfxsSinglePayloadHeader), pData, cbData);
-                }
+            bool sent = SendRfxsMessagePayload(remoteID, sessionId, clientNonce, hostNonce, pData, cbData, nSendFlags, msgNumber, idxLane);
+            return sent ? k_EResultOK : k_EResultIgnored;
+        }
 
-                bool sent = SendRfxsPacket(remoteID, packetBuf.data(), packetBuf.size(), true /* reliable */);
-                return sent ? k_EResultOK : k_EResultIgnored;
-            } else {
-                constexpr size_t kMaxSinglePayload = 1150 - sizeof(RfxsSinglePayloadHeader);
-                if (cbData <= kMaxSinglePayload) {
-                    std::vector<uint8_t> packetBuf(sizeof(RfxsSinglePayloadHeader) + cbData);
-                    RfxsSinglePayloadHeader* hdr = (RfxsSinglePayloadHeader*)packetBuf.data();
-                    hdr->magic = k_nRfxsMagic;
-                    hdr->type = 0x06;
-                    hdr->sessionId = sessionId;
-                    hdr->clientNonce = clientNonce;
-                    hdr->hostNonce = hostNonce;
-                    hdr->messageNumber = msgNumber;
-                    hdr->nSendFlags = (uint32_t)nSendFlags;
-                    hdr->payloadLen = cbData;
-                    hdr->virtualPort = 0;
-                    if (cbData > 0 && pData) {
-                        memcpy(packetBuf.data() + sizeof(RfxsSinglePayloadHeader), pData, cbData);
-                    }
-
-                    bool sent = SendRfxsPacket(remoteID, packetBuf.data(), packetBuf.size(), false /* unreliable */);
-                    return sent ? k_EResultOK : k_EResultIgnored;
-                } else {
-                    constexpr size_t kMaxFragmentPayload = 1150 - sizeof(RfxsUnreliableFragmentHeader);
-                    uint16_t fragCount = (uint16_t)((cbData + kMaxFragmentPayload - 1) / kMaxFragmentPayload);
-                    const uint8_t* pSrc = (const uint8_t*)pData;
-
-                    for (uint16_t idx = 0; idx < fragCount; ++idx) {
-                        uint32_t offset = idx * (uint32_t)kMaxFragmentPayload;
-                        uint16_t fragLen = (uint16_t)(std::min)((size_t)kMaxFragmentPayload, (size_t)(cbData - offset));
-
-                        std::vector<uint8_t> fragBuf(sizeof(RfxsUnreliableFragmentHeader) + fragLen);
-                        RfxsUnreliableFragmentHeader* fhdr = (RfxsUnreliableFragmentHeader*)fragBuf.data();
-                        fhdr->magic = k_nRfxsMagic;
-                        fhdr->type = 0x07;
-                        fhdr->clientNonce = clientNonce;
-                        fhdr->hostNonce = hostNonce;
-                        fhdr->messageNumber = msgNumber;
-                        fhdr->nSendFlags = (uint32_t)nSendFlags;
-                        fhdr->totalMessageLen = cbData;
-                        fhdr->fragmentIndex = idx;
-                        fhdr->fragmentCount = fragCount;
-                        fhdr->fragmentOffset = offset;
-                        fhdr->fragmentPayloadLen = fragLen;
-                        if (fragLen > 0 && pSrc) {
-                            memcpy(fragBuf.data() + sizeof(RfxsUnreliableFragmentHeader), pSrc + offset, fragLen);
-                        }
-
-                        SendRfxsPacket(remoteID, fragBuf.data(), fragBuf.size(), false /* unreliable */);
-                    }
-                    return k_EResultOK;
-                }
-            }
+        virtual EResult SendMessageToConnection(HSteamNetConnection hConn, const void *pData, uint32 cbData, int nSendFlags, int64 *pOutMessageNumber) override {
+            return SendMessageToConnectionWithLane(hConn, pData, cbData, nSendFlags, 0, pOutMessageNumber);
         }
 
         // 13. SendMessages
@@ -7650,9 +7672,10 @@ namespace UnrealSteamEmu {
                 const void* pData = pMsg->m_pData;
                 uint32 cbSize = (uint32)pMsg->m_cbSize;
                 int nFlags = pMsg->m_nFlags;
+                uint16_t idxLane = (uint16_t)pMsg->m_idxLane;
 
                 int64 num = 0;
-                EResult res = SendMessageToConnection(conn, pData, cbSize, nFlags, &num);
+                EResult res = SendMessageToConnectionWithLane(conn, pData, cbSize, nFlags, idxLane, &num);
                 if (pOutMessageNumberOrResult) {
                     pOutMessageNumberOrResult[i] = (res == k_EResultOK) ? num : -res;
                 }
@@ -10036,7 +10059,7 @@ namespace UnrealSteamEmu {
 
     OverlayLobbyInfo Overlay_LocalLobby() {
         OverlayLobbyInfo info;
-        info.lobbyId = g_activeLobbyID.load();
+        info.lobbyId = GetPreferredActiveLobbyID();
         if (!info.lobbyId) {
             std::lock_guard<std::mutex> lock(g_externalLobbyMutex);
             if (g_externalLobbyState.lobbyId != 0) return g_externalLobbyState;
@@ -10759,7 +10782,7 @@ namespace UnrealSteamEmu {
                 std::lock_guard<std::recursive_mutex> elock(g_emuMutex);
                 g_lobbies.erase(sId);
                 if (g_activeLobbyID.load() == sId) {
-                    g_activeLobbyID.store(0);
+                    g_activeLobbyID.store(FindPreferredLobbyLocked(sId));
                 }
                 ReFixLog("[UnrealSteam] LanCore LobbyDestroyed: Unregistered mapping for coreId='%s', steamID=%llu",
                          coreId.c_str(), sId);
@@ -11008,7 +11031,7 @@ namespace UnrealSteamEmu {
 
             if (ev.success) {
                 resp.m_EChatRoomEnterResponse = k_EChatRoomEnterResponseSuccess;
-                g_activeLobbyID.store(steamLobbyId);
+                SetActiveLobbyPreferringNative(steamLobbyId);
                 {
                     std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
                     LobbyInfo& lob = g_lobbies[steamLobbyId];

@@ -20,6 +20,11 @@
 #define REFIX_SESSION_INVITES_KEY "__refix_invites_allowed"
 #define REFIX_SESSION_KIND_VALUE "session"
 
+inline bool IsSessionLobbyRecord(const refix::LobbyRecord& r) {
+    const refix::Attribute* kind = r.FindAttribute(REFIX_SESSION_KIND_KEY);
+    return kind && kind->Value.AsUtf8 == REFIX_SESSION_KIND_VALUE;
+}
+
 struct EOS_SessionDetailsHandle {
     uint32_t           Magic;
     refix::LobbyRecord Record;

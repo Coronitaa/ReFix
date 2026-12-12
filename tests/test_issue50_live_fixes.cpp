@@ -16,7 +16,9 @@
 #define STEAM_WIN32 1
 #define STEAM_API_NODLL 1
 #include "include/steam/steam_api.h"
+#include "include/steam/isteamuser.h"
 #include "include/steam/isteamfriends.h"
+#include "include/steam/isteammatchmaking.h"
 #include "include/steam/isteamnetworkingsockets.h"
 #include "include/steam/isteamnetworkingutils.h"
 
@@ -127,6 +129,10 @@ int RunGodotHost(const char* steamDllPath, const char* readyEvName, const char* 
         mod, "SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnConnection");
     auto pSend = Req<EResult(*)(void*, HSteamNetConnection, const void*, uint32_t, int, int64_t*)>(
         mod, "SteamAPI_ISteamNetworkingSockets_SendMessageToConnection");
+    auto pSendMsgs = Req<void(*)(void*, int, SteamNetworkingMessage_t* const*, int64_t*)>(
+        mod, "SteamAPI_ISteamNetworkingSockets_SendMessages");
+    auto pAllocMsg = Req<SteamNetworkingMessage_t*(*)(void*, int)>(
+        mod, "SteamAPI_ISteamNetworkingUtils_AllocateMessage");
     auto pClose = Req<bool(*)(void*, HSteamNetConnection, int, const char*, bool)>(
         mod, "SteamAPI_ISteamNetworkingSockets_CloseConnection");
 
@@ -149,6 +155,7 @@ int RunGodotHost(const char* steamDllPath, const char* readyEvName, const char* 
     HSteamNetConnection acceptedConn = k_HSteamNetConnection_Invalid;
     bool gotClientPayload = false;
     bool sentAck = false;
+    DWORD lastFragSendTick = 0;
     const DWORD deadline = GetTickCount() + 12000;
     while (GetTickCount() < deadline) {
         pMdRunFrame(pipe);
@@ -176,8 +183,35 @@ int RunGodotHost(const char* steamDllPath, const char* readyEvName, const char* 
                     const char ack[] = "dirt_town_pong";
                     int64_t msgNum = 0;
                     assert(pSend(socks, acceptedConn, ack, (uint32_t)sizeof(ack) - 1, k_nSteamNetworkingSend_Reliable, &msgNum) == k_EResultOK);
+
+                    // Dirt Town / GodotSteam regression: 48,780-byte reliable owners frame on lane 1.
+                    constexpr uint32_t kOwnersFrameSize = 48780;
+                    SteamNetworkingMessage_t* mLane1 = pAllocMsg(utils, (int)kOwnersFrameSize);
+                    assert(mLane1 != nullptr);
+                    mLane1->m_conn = acceptedConn;
+                    mLane1->m_idxLane = 1;
+                    mLane1->m_nFlags = k_nSteamNetworkingSend_Reliable;
+                    uint8_t* p1 = (uint8_t*)mLane1->m_pData;
+                    for (uint32_t b = 0; b < kOwnersFrameSize; b++) p1[b] = (uint8_t)((b * 31 + 7) & 0xFF);
+
+                    int64_t sendRes = 0;
+                    pSendMsgs(socks, 1, &mLane1, &sendRes);
+                    assert(sendRes > 0);
                     sentAck = true;
                 }
+            }
+            if (gotClientPayload && GetTickCount() - lastFragSendTick >= 80 && WaitForSingleObject(hDone, 0) != WAIT_OBJECT_0) {
+                lastFragSendTick = GetTickCount();
+                constexpr uint32_t kFragSize = 3500;
+                SteamNetworkingMessage_t* mLane2 = pAllocMsg(utils, (int)kFragSize);
+                assert(mLane2 != nullptr);
+                mLane2->m_conn = acceptedConn;
+                mLane2->m_idxLane = 2;
+                mLane2->m_nFlags = k_nSteamNetworkingSend_Unreliable;
+                uint8_t* p2 = (uint8_t*)mLane2->m_pData;
+                for (uint32_t b = 0; b < kFragSize; b++) p2[b] = (uint8_t)((b * 17 + 3) & 0xFF);
+                int64_t sendRes2 = 0;
+                pSendMsgs(socks, 1, &mLane2, &sendRes2);
             }
         }
         if (gotClientPayload && sentAck && WaitForSingleObject(hDone, 0) == WAIT_OBJECT_0) {
@@ -271,6 +305,13 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
         steamMod, "SteamAPI_ISteamNetworkingSockets_SendMessageToConnection");
     auto pClose = Req<bool(*)(void*, HSteamNetConnection, int, const char*, bool)>(
         steamMod, "SteamAPI_ISteamNetworkingSockets_CloseConnection");
+    auto pMmAccessor = Req<void*(*)()>(steamMod, "SteamAPI_SteamMatchmaking_v009");
+    auto pFriendsAccessor = Req<void*(*)()>(steamMod, "SteamAPI_SteamFriends_v017");
+    auto pUserAccessor = Req<void*(*)()>(steamMod, "SteamAPI_SteamUser_v021");
+    auto pGetSteamId = Req<uint64_t(*)(void*)>(steamMod, "SteamAPI_ISteamUser_GetSteamID");
+    auto pMmCreateLobby = Req<uint64_t(*)(void*, int, int)>(steamMod, "SteamAPI_ISteamMatchmaking_CreateLobby");
+    auto pMmSetLobbyData = Req<bool(*)(void*, uint64_t, const char*, const char*)>(steamMod, "SteamAPI_ISteamMatchmaking_SetLobbyData");
+    auto pGetFriendGamePlayed = Req<bool(*)(void*, uint64_t, FriendGameInfo_t*)>(steamMod, "SteamAPI_ISteamFriends_GetFriendGamePlayed");
 
     assert(pInit() == true);
     pMdInit();
@@ -302,6 +343,8 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
     bool connected = false;
     bool sentPing = false;
     bool gotPong = false;
+    bool gotLane1Large = false;
+    bool gotLane2Frag = false;
     const DWORD deadline = GetTickCount() + 12000;
     while (GetTickCount() < deadline) {
         pMdRunFrame(pipe);
@@ -322,16 +365,34 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
         int n = pRecv(socks, conn, msgPtrs, 32);
         assert(n >= 0);
         for (int i = 0; i < n; i++) {
-            std::string body((const char*)msgPtrs[i]->m_pData, msgPtrs[i]->m_cbSize);
+            const uint16_t lane = msgPtrs[i]->m_idxLane;
+            const uint32_t sz = (uint32_t)msgPtrs[i]->m_cbSize;
+            const uint8_t* ptr = (const uint8_t*)msgPtrs[i]->m_pData;
+            if (lane == 0 && sz == 14 && std::memcmp(ptr, "dirt_town_pong", 14) == 0) {
+                gotPong = true;
+            } else if (lane == 1 && sz == 48780) {
+                bool ok = true;
+                for (uint32_t b = 0; b < sz; b++) {
+                    if (ptr[b] != (uint8_t)((b * 31 + 7) & 0xFF)) { ok = false; break; }
+                }
+                assert(ok);
+                gotLane1Large = true;
+            } else if (lane == 2 && sz == 3500) {
+                bool ok = true;
+                for (uint32_t b = 0; b < sz; b++) {
+                    if (ptr[b] != (uint8_t)((b * 17 + 3) & 0xFF)) { ok = false; break; }
+                }
+                assert(ok);
+                gotLane2Frag = true;
+            }
             msgPtrs[i]->Release();
-            if (body == "dirt_town_pong") gotPong = true;
         }
-        if (connected && gotPong) break;
+        if (connected && gotPong && gotLane1Large && gotLane2Frag) break;
         Sleep(10);
     }
-    if (!connected || !gotPong) {
-        std::printf("[CLIENT DEBUG] connected=%d gotPong=%d rtState=%d statusEvents=%zu hostDir=%s clientDir=%s\n",
-                    (int)connected, (int)gotPong, (int)rt.m_eState, g_statusEvents.size(), hostDir.c_str(), clientDir.c_str());
+    if (!connected || !gotPong || !gotLane1Large || !gotLane2Frag) {
+        std::printf("[CLIENT DEBUG] connected=%d gotPong=%d gotLane1=%d gotLane2=%d rtState=%d statusEvents=%zu hostDir=%s clientDir=%s\n",
+                    (int)connected, (int)gotPong, (int)gotLane1Large, (int)gotLane2Frag, (int)rt.m_eState, g_statusEvents.size(), hostDir.c_str(), clientDir.c_str());
         SetEvent(hDone);
         WaitForSingleObject(pi.hProcess, 3000);
         auto dumpLog = [](const char* label, const std::string& p) {
@@ -346,7 +407,7 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
         dumpLog("HOST LOG", hostDir + "\\ReFix.log");
         dumpLog("CLIENT LOG", clientDir + "\\ReFix.log");
     }
-    assert(connected && gotPong);
+    assert(connected && gotPong && gotLane1Large && gotLane2Frag);
     SetEvent(hDone);
     pClose(socks, conn, 0, "done", false);
     assert(WaitForSingleObject(pi.hProcess, 8000) == WAIT_OBJECT_0);
@@ -356,8 +417,41 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 
-    // 2. Verify Dumpster Gang ShellExecuteW("steam://joinlobby/...") interception
+    // 2. Verify Dumpster Gang ShellExecuteW("steam://joinlobby/...") + native vs shadow lobby priority
+    uint64_t nativeLobbyId = 0;
     {
+        void* mm = pMmAccessor();
+        void* friends = pFriendsAccessor();
+        void* user = pUserAccessor();
+        assert(mm && friends && user);
+        const uint64_t selfSteamId = pGetSteamId(user);
+        TestCallback<LobbyCreated_t> createdCb(pReg, pUnreg);
+
+        pMmCreateLobby(mm, k_ELobbyTypePublic, 4);
+        for (int i = 0; i < 40 && createdCb.events.size() < 1; i++) {
+            pRunCallbacks();
+            Sleep(10);
+        }
+        assert(createdCb.events.size() >= 1);
+        nativeLobbyId = createdCb.events[0].m_ulSteamIDLobby;
+        assert(nativeLobbyId != 0);
+        assert(pMmSetLobbyData(mm, nativeLobbyId, "OWNINGID", "76561198226419036"));
+
+        pMmCreateLobby(mm, k_ELobbyTypePublic, 4);
+        for (int i = 0; i < 40 && createdCb.events.size() < 2; i++) {
+            pRunCallbacks();
+            Sleep(10);
+        }
+        assert(createdCb.events.size() >= 2);
+        const uint64_t shadowLobbyId = createdCb.events[1].m_ulSteamIDLobby;
+        assert(shadowLobbyId != 0 && shadowLobbyId != nativeLobbyId);
+        assert(pMmSetLobbyData(mm, shadowLobbyId, "refix_eos_parts", "1"));
+        assert(pMmSetLobbyData(mm, shadowLobbyId, "refix_eos_id", "rfxshadow0001"));
+
+        FriendGameInfo_t fgi{};
+        assert(pGetFriendGamePlayed(friends, selfSteamId, &fgi) == true);
+        assert(fgi.m_steamIDLobby.ConvertToUint64() == nativeLobbyId);
+
         TestCallback<GameLobbyJoinRequested_t> joinCb(pReg, pUnreg);
         HINSTANCE shRet = ShellExecuteW(nullptr, L"open",
             L"steam://joinlobby/2870790/109775244556677889/76561198226419036",
@@ -397,6 +491,10 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
         auto fnByInvite = Req<EOS_EResult(EOS_CALL*)(EOS_HLobby, const EOS_Lobby_CopyLobbyDetailsHandleByInviteIdOptions*, EOS_HLobbyDetails*)>(eosMod, "EOS_Lobby_CopyLobbyDetailsHandleByInviteId");
         auto fnByUi = Req<EOS_EResult(EOS_CALL*)(EOS_HLobby, const EOS_Lobby_CopyLobbyDetailsHandleByUiEventIdOptions*, EOS_HLobbyDetails*)>(eosMod, "EOS_Lobby_CopyLobbyDetailsHandleByUiEventId");
         auto fnSessByUi = Req<EOS_EResult(EOS_CALL*)(EOS_HSessions, const EOS_Sessions_CopySessionHandleByUiEventIdOptions*, EOS_HSessionDetails*)>(eosMod, "EOS_Sessions_CopySessionHandleByUiEventId");
+        auto fnLobbyCreate = Req<void(EOS_CALL*)(EOS_HLobby, const EOS_Lobby_CreateLobbyOptions*, void*, const EOS_Lobby_OnCreateLobbyCallback)>(eosMod, "EOS_Lobby_CreateLobby");
+        auto fnAddJoinLobbyAcc = Req<EOS_NotificationId(EOS_CALL*)(EOS_HLobby, const EOS_Lobby_AddNotifyJoinLobbyAcceptedOptions*, void*, const EOS_Lobby_OnJoinLobbyAcceptedCallback)>(eosMod, "EOS_Lobby_AddNotifyJoinLobbyAccepted");
+        auto fnAddJoinSessAcc = Req<EOS_NotificationId(EOS_CALL*)(EOS_HSessions, const EOS_Sessions_AddNotifyJoinSessionAcceptedOptions*, void*, const EOS_Sessions_OnJoinSessionAcceptedCallback)>(eosMod, "EOS_Sessions_AddNotifyJoinSessionAccepted");
+        auto fnLobbyDetRel = Req<void(EOS_CALL*)(EOS_HLobbyDetails)>(eosMod, "EOS_LobbyDetails_Release");
 
         EOS_InitializeOptions io{};
         io.ApiVersion = EOS_INITIALIZE_API_LATEST;
@@ -502,6 +600,65 @@ void TestClientAndEos(const char* steamDllSrc, const char* eosDllSrc, const char
         EOS_HSessionDetails sdet = nullptr;
         EOS_Sessions_CopySessionHandleByUiEventIdOptions suo{ EOS_SESSIONS_COPYSESSIONHANDLEBYUIEVENTID_API_LATEST, 999999ULL };
         assert(fnSessByUi(hSess, &suo, &sdet) == EOS_EResult::EOS_NotFound && sdet == nullptr);
+
+        // 4. Dumpster Gang & Backrooms EOS Lobby vs Session invite isolation:
+        //    Accepting an EOS Lobby invite via Steam must dispatch JoinLobbyAccepted ONLY
+        //    (never JoinSessionAccepted), and Sessions::CopySessionHandleByUiEventId must return EOS_NotFound.
+        static int joinLobbyAccCount = 0;
+        static int joinSessionAccCount = 0;
+        static EOS_UI_EventId lastJoinUiEvent = 0;
+        EOS_Lobby_AddNotifyJoinLobbyAcceptedOptions jlo{ EOS_LOBBY_ADDNOTIFYJOINLOBBYACCEPTED_API_LATEST };
+        fnAddJoinLobbyAcc(hLobby, &jlo, nullptr, [](const EOS_Lobby_JoinLobbyAcceptedCallbackInfo* d) {
+            if (d) { joinLobbyAccCount++; lastJoinUiEvent = d->UiEventId; }
+        });
+        EOS_Sessions_AddNotifyJoinSessionAcceptedOptions jso{ EOS_SESSIONS_ADDNOTIFYJOINSESSIONACCEPTED_API_LATEST };
+        fnAddJoinSessAcc(hSess, &jso, nullptr, [](const EOS_Sessions_JoinSessionAcceptedCallbackInfo*) {
+            joinSessionAccCount++;
+        });
+
+        static std::string createdEosLobbyId;
+        EOS_Lobby_CreateLobbyOptions lco{};
+        lco.ApiVersion = EOS_LOBBY_CREATELOBBY_API_LATEST;
+        lco.LocalUserId = localPuid;
+        lco.MaxLobbyMembers = 4;
+        lco.PermissionLevel = EOS_ELobbyPermissionLevel::EOS_LPL_PUBLICADVERTISED;
+        lco.bPresenceEnabled = EOS_TRUE;
+        lco.bAllowInvites = EOS_TRUE;
+        lco.BucketId = "BackroomsDumpsterTest";
+        fnLobbyCreate(hLobby, &lco, nullptr, [](const EOS_Lobby_CreateLobbyCallbackInfo* d) {
+            if (d && d->ResultCode == EOS_EResult::EOS_Success && d->LobbyId) createdEosLobbyId = d->LobbyId;
+        });
+        for (int i = 0; i < 40 && createdEosLobbyId.empty(); i++) {
+            fnTick(plat);
+            pRunCallbacks();
+            Sleep(10);
+        }
+        assert(!createdEosLobbyId.empty());
+
+        void* mm = pMmAccessor();
+        assert(pMmSetLobbyData(mm, nativeLobbyId, "EOSSESSIONID_s", createdEosLobbyId.c_str()));
+        wchar_t joinUri[256] = {};
+        swprintf_s(joinUri, L"steam://joinlobby/2141730/%llu/%llu",
+                   (unsigned long long)nativeLobbyId, (unsigned long long)kHostSteamId);
+        HINSTANCE uriRet = ShellExecuteW(nullptr, L"open", joinUri, nullptr, nullptr, SW_SHOWNORMAL);
+        assert((intptr_t)uriRet > 32);
+
+        for (int i = 0; i < 40 && joinLobbyAccCount == 0; i++) {
+            pRunCallbacks();
+            fnTick(plat);
+            Sleep(10);
+        }
+        assert(joinLobbyAccCount == 1 && lastJoinUiEvent != 0);
+        assert(joinSessionAccCount == 0);
+
+        EOS_Lobby_CopyLobbyDetailsHandleByUiEventIdOptions goodLobbyUi{ EOS_LOBBY_COPYLOBBYDETAILSHANDLEBYUIEVENTID_API_LATEST, lastJoinUiEvent };
+        EOS_HLobbyDetails goodDet = nullptr;
+        assert(fnByUi(hLobby, &goodLobbyUi, &goodDet) == EOS_EResult::EOS_Success && goodDet != nullptr);
+        fnLobbyDetRel(goodDet);
+
+        EOS_Sessions_CopySessionHandleByUiEventIdOptions badSessUi{ EOS_SESSIONS_COPYSESSIONHANDLEBYUIEVENTID_API_LATEST, lastJoinUiEvent };
+        EOS_HSessionDetails badSess = nullptr;
+        assert(fnSessByUi(hSess, &badSessUi, &badSess) == EOS_EResult::EOS_NotFound && badSess == nullptr);
     }
 
     pShutdown();
@@ -547,5 +704,52 @@ int main(int argc, char** argv) {
     CloseHandle(pi.hThread);
     DeleteFileA(runnerExe.c_str());
     RemoveDirectoryA(clientDir);
-    return (int)code;
+    if (code != 0) return (int)code;
+
+    // 5. Win32 Overlay Ownership & Non-Topmost Z-Order Verification:
+    //    Owned non-topmost overlay popup must stay strictly above game1 and strictly behind game2.
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"RefixZOrderTestWnd";
+        RegisterClassW(&wc);
+
+        HWND game1 = CreateWindowExW(0, wc.lpszClassName, L"Game1", WS_OVERLAPPEDWINDOW, 80, 80, 320, 240, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND game2 = CreateWindowExW(0, wc.lpszClassName, L"Game2", WS_OVERLAPPEDWINDOW, 120, 120, 320, 240, nullptr, nullptr, wc.hInstance, nullptr);
+        HWND overlay1 = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"Overlay1", WS_POPUP, 80, 80, 320, 240, nullptr, nullptr, wc.hInstance, nullptr);
+        assert(game1 && game2 && overlay1);
+        SetWindowLongPtrW(overlay1, GWLP_HWNDPARENT, (LONG_PTR)game1);
+
+        ShowWindow(game1, SW_SHOWNOACTIVATE);
+        ShowWindow(overlay1, SW_SHOWNOACTIVATE);
+        ShowWindow(game2, SW_SHOWNOACTIVATE);
+        SetWindowPos(game1, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(overlay1, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(game2, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+        MSG m{};
+        for (int i = 0; i < 10; i++) {
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            Sleep(5);
+        }
+
+        assert((GetWindowLongPtrW(overlay1, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0);
+        int idxGame2 = -1, idxOverlay1 = -1, idxGame1 = -1, idx = 0;
+        for (HWND w = GetTopWindow(nullptr); w != nullptr; w = GetWindow(w, GW_HWNDNEXT), idx++) {
+            if (w == game2) idxGame2 = idx;
+            else if (w == overlay1) idxOverlay1 = idx;
+            else if (w == game1) idxGame1 = idx;
+        }
+        assert(idxGame2 >= 0 && idxOverlay1 >= 0 && idxGame1 >= 0);
+        assert(idxGame2 < idxOverlay1 && idxOverlay1 < idxGame1);
+
+        DestroyWindow(overlay1);
+        DestroyWindow(game2);
+        DestroyWindow(game1);
+    }
+    return 0;
 }
