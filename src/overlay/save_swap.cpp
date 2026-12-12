@@ -1791,6 +1791,8 @@ static BOOL WINAPI HookReplaceFileA(LPCSTR lpReplacedFileName, LPCSTR lpReplacem
     return TrueReplaceFileA(replaced, replacement, backup, dwReplaceFlags, lpExclude, lpReserved);
 }
 
+static std::vector<void*> g_hookedTargets;
+
 static void HookExport(const char* name, void* hookFn, void** trueFn) {
     HMODULE hKBase = GetModuleHandleW(L"kernelbase.dll");
     HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
@@ -1801,6 +1803,7 @@ static void HookExport(const char* name, void* hookFn, void** trueFn) {
         MH_STATUS st = MH_CreateHook(target, hookFn, trueFn);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
             MH_EnableHook(target);
+            g_hookedTargets.push_back(target);
         }
     }
 }
@@ -1815,6 +1818,7 @@ static bool HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
         MH_STATUS st = MH_CreateHook(pKb, hookKb, trueKb);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
             MH_EnableHook(pKb);
+            g_hookedTargets.push_back(pKb);
             hookedAny = true;
         } else {
             ReFixLog("[Saves] HookRegDualExport kb %s failed (st=%d)", name, (int)st);
@@ -1824,6 +1828,7 @@ static bool HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
         MH_STATUS st = MH_CreateHook(pAdv, hookAdv, trueAdv);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
             MH_EnableHook(pAdv);
+            g_hookedTargets.push_back(pAdv);
             hookedAny = true;
         } else {
             ReFixLog("[Saves] HookRegDualExport adv %s failed (st=%d)", name, (int)st);
@@ -2498,6 +2503,19 @@ void InstallFileSystemHooks() {
     g_regHooksActive = regOpenOk && regSetOk;
     g_hooksInstalled = true;
     ReFixLog("[Saves] Multi-instance filesystem redirection hooks installed successfully");
+}
+
+void UninstallFileSystemHooks() {
+    if (!g_hooksInstalled) return;
+    g_hooksInstalled = false;
+    g_regHooksActive = false;
+    for (void* target : g_hookedTargets) {
+        if (target) {
+            MH_DisableHook(target);
+            MH_RemoveHook(target);
+        }
+    }
+    g_hookedTargets.clear();
 }
 
 ScopedBypass::ScopedBypass() { ++t_bypassCount; }

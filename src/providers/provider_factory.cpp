@@ -68,7 +68,8 @@ public:
     }
 
     bool IsSteamRunning() override {
-        return UnrealSteamEmu::IsInitialized();
+        // Autonomous LAN daemon is always present, even when queried before SteamAPI_Init().
+        return true;
     }
 
     void* GetNetworkingSockets() override {

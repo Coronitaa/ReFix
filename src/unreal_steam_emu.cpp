@@ -68,6 +68,7 @@
 #include "gc/gc_relay.h"
 #include "mods/mod_host.h"
 #include "unreal_detect.h"
+#include "network/network_mode.h"
 #include "network/fault_injector.h"
 #include "network/message_tracker.h"
 #include "lan_core/refix_lan_firewall.h"
@@ -900,6 +901,7 @@ namespace UnrealSteamEmu {
         std::chrono::steady_clock::time_point triggerTime;
         bool isGameServer;
         bool manualQueued = false; // already handed to the SteamAPI_ManualDispatch queue
+        bool fnDispatched = false;
     };
 
     struct QueuedCallResultItem {
@@ -1140,6 +1142,7 @@ namespace UnrealSteamEmu {
         ELobbyType type;
         int maxMembers;
         bool joinable;
+        bool isInvitePlaceholder = false;
         std::vector<uint64_t> members;
         std::map<std::string, std::string> data;
         std::map<uint64_t, std::map<std::string, std::string>> memberData;
@@ -1160,6 +1163,13 @@ namespace UnrealSteamEmu {
         std::chrono::steady_clock::time_point requestTime;
     };
     static std::unordered_map<std::string, PendingJoin> g_pendingJoins;
+
+    struct PendingLobbyDataRequest {
+        uint64_t lobbyId = 0;
+        std::chrono::steady_clock::time_point startTime;
+        std::chrono::steady_clock::time_point lastQueryTime;
+    };
+    static std::vector<PendingLobbyDataRequest> g_pendingLobbyDataRequests;
 
     struct PendingSearch {
         SteamAPICall_t callHandle = 0;
@@ -1536,15 +1546,10 @@ namespace UnrealSteamEmu {
                     lob.id = sId;
                     lob.maxMembers = (rec.maxMembers > 0 ? rec.maxMembers : 8);
                     lob.joinable = rec.joinable;
+                    lob.isInvitePlaceholder = false;
                     lob.lastSeen = now;
                     for (const auto& [k, v] : rec.attributes) {
-                        lob.data[k] = v.asString;
-                    }
-                    if (lob.data.find("id") == lob.data.end() || lob.data["id"].empty() || lob.data["id"] == "--") {
-                        lob.data["id"] = std::to_string(sId);
-                    }
-                    if (lob.data.find("member") == lob.data.end() || lob.data["member"].empty()) {
-                        lob.data["member"] = std::to_string(rec.members.size() > 0 ? rec.members.size() : 1);
+                        if (k.rfind("__", 0) != 0) lob.data[k] = v.asString;
                     }
                     matchingLobbyIDs.push_back(sId);
                 }
@@ -1564,6 +1569,127 @@ namespace UnrealSteamEmu {
                 ldu.m_bSuccess = 1;
                 PostCallback(LobbyDataUpdate_t::k_iCallback, &ldu, sizeof(ldu));
             }
+        }
+    }
+
+    static std::optional<refix::lan::LobbyRecord> FindLanCoreLobbyBySteamId(uint64_t steamLobbyId) {
+        std::string coreLobbyId = GetCoreLobbyId(steamLobbyId);
+        if (!coreLobbyId.empty()) {
+            auto rec = refix::lan::ILanCore::Get().Lobby().GetLobby(coreLobbyId);
+            if (rec) return rec;
+        }
+        for (const auto& lobRec : refix::lan::ILanCore::Get().Lobby().GetAllKnownLobbies()) {
+            if (ComputeLobbySteamID(lobRec.lobbyId) == steamLobbyId ||
+                refix::steam::SteamLobbyRegistry::Get().GetSteamLobbyId(lobRec.lobbyId) == steamLobbyId) {
+                return lobRec;
+            }
+        }
+        return std::nullopt;
+    }
+
+    static void ApplyLanCoreLobbyRecord(uint64_t steamLobbyId, const refix::lan::LobbyRecord& rec) {
+        EnsureSteamLobbyID(rec.lobbyId, steamLobbyId);
+        uint64_t ownerSteamId = 0;
+        if (rec.ownerPeerId == refix::lan::ILanCore::Get().Identity().GetLocalPeerId()) {
+            ownerSteamId = g_localSteamID;
+        } else {
+            auto pInfo = refix::lan::ILanCore::Get().Peers().FindByPeerId(rec.ownerPeerId);
+            if (pInfo && pInfo->externalId.numericId != 0) {
+                ownerSteamId = pInfo->externalId.numericId;
+            }
+            if (ownerSteamId == 0) {
+                auto itOwnerAttr = rec.attributes.find("__steam_owner");
+                if (itOwnerAttr != rec.attributes.end() && !itOwnerAttr->second.asString.empty()) {
+                    ownerSteamId = _strtoui64(itOwnerAttr->second.asString.c_str(), nullptr, 10);
+                }
+            }
+        }
+
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        LobbyInfo& lob = g_lobbies[steamLobbyId];
+        lob.id = steamLobbyId;
+        lob.maxMembers = rec.maxMembers;
+        lob.joinable = rec.joinable;
+        lob.isInvitePlaceholder = false;
+        lob.lastSeen = std::chrono::steady_clock::now();
+        for (const auto& [k, v] : rec.attributes) {
+            if (k.rfind("__", 0) != 0) lob.data[k] = v.asString;
+        }
+        if (ownerSteamId != 0) {
+            lob.owner = ownerSteamId;
+            if (std::find(lob.members.begin(), lob.members.end(), ownerSteamId) == lob.members.end()) {
+                lob.members.push_back(ownerSteamId);
+            }
+        }
+    }
+
+    static void DrainPendingLobbyDataRequests(bool forceFailAll = false) {
+        std::vector<PendingLobbyDataRequest> active;
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+            if (g_pendingLobbyDataRequests.empty()) return;
+            active.swap(g_pendingLobbyDataRequests);
+        }
+
+        auto now = std::chrono::steady_clock::now();
+        std::vector<PendingLobbyDataRequest> keep;
+        bool needQuery = false;
+
+        for (auto& req : active) {
+            auto rec = FindLanCoreLobbyBySteamId(req.lobbyId);
+            if (rec) {
+                ApplyLanCoreLobbyRecord(req.lobbyId, *rec);
+                LobbyDataUpdate_t resp = {};
+                resp.m_ulSteamIDLobby = req.lobbyId;
+                resp.m_ulSteamIDMember = req.lobbyId;
+                resp.m_bSuccess = 1;
+                PostCallback(LobbyDataUpdate_t::k_iCallback, &resp, sizeof(resp));
+                continue;
+            }
+
+            bool readyLegacy = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                auto it = g_lobbies.find(req.lobbyId);
+                if (it != g_lobbies.end() && !it->second.isInvitePlaceholder) {
+                    readyLegacy = true;
+                }
+            }
+            if (readyLegacy) {
+                LobbyDataUpdate_t resp = {};
+                resp.m_ulSteamIDLobby = req.lobbyId;
+                resp.m_ulSteamIDMember = req.lobbyId;
+                resp.m_bSuccess = 1;
+                PostCallback(LobbyDataUpdate_t::k_iCallback, &resp, sizeof(resp));
+                continue;
+            }
+
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - req.startTime).count();
+            if (forceFailAll || elapsedMs >= 1500) {
+                LobbyDataUpdate_t resp = {};
+                resp.m_ulSteamIDLobby = req.lobbyId;
+                resp.m_ulSteamIDMember = req.lobbyId;
+                resp.m_bSuccess = 0;
+                PostCallback(LobbyDataUpdate_t::k_iCallback, &resp, sizeof(resp));
+                ReFixLog("[UnrealSteam] RequestLobbyData: Timed out waiting for lobby %llu attributes", req.lobbyId);
+                continue;
+            }
+
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - req.lastQueryTime).count() >= 350) {
+                req.lastQueryTime = now;
+                needQuery = true;
+            }
+            keep.push_back(req);
+        }
+
+        if (needQuery && g_transportMode.load() == TransportMode::Canonical) {
+            refix::lan::ILanCore::Get().Matchmaking().RefreshLobbyList();
+            refix::lan::ILanCore::Get().Discovery().BroadcastQuery();
+        }
+
+        if (!keep.empty()) {
+            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+            g_pendingLobbyDataRequests.insert(g_pendingLobbyDataRequests.end(), keep.begin(), keep.end());
         }
     }
 
@@ -1951,6 +2077,8 @@ namespace UnrealSteamEmu {
         uint32_t hostNonce{ 0 };
         int32_t virtualPort{ 0 };
         CSteamID remoteSteamID;
+        SteamNetworkingIPAddr remoteAddr{};
+        bool hasRemoteAddr{ false };
         ESteamNetworkingConnectionState state;
         ReFixConnSubstate substate;
         int64 userData;
@@ -1988,6 +2116,9 @@ namespace UnrealSteamEmu {
     static HSteamNetConnection g_nextConnectionHandle = 1000;
     static std::map<uint32_t, HSteamNetConnection> g_sessionToConnection;
     static std::map<HSteamListenSocket, int> g_listenSockets;
+    static std::map<HSteamListenSocket, SteamNetworkingIPAddr> g_listenSocketAddrs;
+    static std::unordered_map<HSteamListenSocket, FnSteamNetConnectionStatusChanged> g_listenSocketCallbacks;
+    static std::unordered_map<HSteamNetConnection, FnSteamNetConnectionStatusChanged> g_connCallbacks;
     static HSteamListenSocket g_nextListenSocketHandle = 500;
     static size_t g_reassemblyBytesTracked = 0;
 
@@ -2035,6 +2166,8 @@ namespace UnrealSteamEmu {
         HSteamNetConnection handle;
         HSteamListenSocket hListenSocket{ k_HSteamListenSocket_Invalid };
         CSteamID remoteSteamID;
+        SteamNetworkingIPAddr remoteAddr{};
+        bool hasRemoteAddr{ false };
         int64 userData;
         char name[128];
         ESteamNetworkingConnectionState oldState;
@@ -2045,9 +2178,45 @@ namespace UnrealSteamEmu {
 
     static FnSteamNetConnectionStatusChanged g_pfnConnectionStatusChanged = nullptr;
 
+    struct ResolvedPeerTarget {
+        refix::lan::PeerId peerId = {};
+        refix::lan::LanEndpoint endpoint;
+        uint64_t actualUserSteamId = 0;
+        bool found = false;
+    };
+    static ResolvedPeerTarget ResolvePeerTargetFromSteamId(uint64_t targetSteamID);
+
+    static FnSteamNetConnectionStatusChanged ResolveStatusCallbackFor(const SteamNetConnectionStatusChangedCallback_t* pCb) {
+        if (!pCb) return nullptr;
+        std::lock_guard<std::mutex> lock(g_socketsMutex);
+        auto itConn = g_connCallbacks.find(pCb->m_hConn);
+        if (itConn != g_connCallbacks.end() && itConn->second) return itConn->second;
+        if (pCb->m_info.m_hListenSocket != k_HSteamListenSocket_Invalid) {
+            auto itListen = g_listenSocketCallbacks.find(pCb->m_info.m_hListenSocket);
+            if (itListen != g_listenSocketCallbacks.end() && itListen->second) return itListen->second;
+        }
+        return g_pfnConnectionStatusChanged;
+    }
+
+    static void ApplyConnectionOptions(ESteamNetworkingConfigScope defaultScope, intptr_t scopeObj, int nOptions, const SteamNetworkingConfigValue_t* pOptions) {
+        if (nOptions <= 0 || !pOptions) return;
+        std::lock_guard<std::mutex> lock(g_socketsMutex);
+        for (int i = 0; i < nOptions; ++i) {
+            if (pOptions[i].m_eValue != k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged) continue;
+            auto pfn = reinterpret_cast<FnSteamNetConnectionStatusChanged>(pOptions[i].m_val.m_ptr);
+            if (defaultScope == k_ESteamNetworkingConfig_ListenSocket && scopeObj != 0) {
+                g_listenSocketCallbacks[(HSteamListenSocket)scopeObj] = pfn;
+            } else if (defaultScope == k_ESteamNetworkingConfig_Connection && scopeObj != 0) {
+                g_connCallbacks[(HSteamNetConnection)scopeObj] = pfn;
+            } else {
+                g_pfnConnectionStatusChanged = pfn;
+            }
+        }
+    }
+
     void NotifyConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t* pCb) {
         if (!pCb) return;
-        FnSteamNetConnectionStatusChanged pfn = g_pfnConnectionStatusChanged;
+        FnSteamNetConnectionStatusChanged pfn = ResolveStatusCallbackFor(pCb);
         if (pfn) {
             pfn(pCb);
         }
@@ -2062,14 +2231,28 @@ namespace UnrealSteamEmu {
         cb.m_eOldState = snap.oldState;
         cb.m_info.m_hListenSocket = snap.hListenSocket;
         cb.m_info.m_eState = snap.newState;
-        cb.m_info.m_identityRemote.SetSteamID64(snap.remoteSteamID.ConvertToUint64());
+        if (snap.remoteSteamID.IsValid() && snap.remoteSteamID.ConvertToUint64() != 0) {
+            cb.m_info.m_identityRemote.SetSteamID64(snap.remoteSteamID.ConvertToUint64());
+        } else if (snap.hasRemoteAddr) {
+            cb.m_info.m_identityRemote.SetIPAddr(snap.remoteAddr);
+        }
+        if (snap.hasRemoteAddr) {
+            cb.m_info.m_addrRemote = snap.remoteAddr;
+        } else {
+            uint64_t sid = snap.remoteSteamID.ConvertToUint64();
+            auto target = sid ? ResolvePeerTargetFromSteamId(sid) : ResolvedPeerTarget{};
+            if (target.found && target.endpoint.IsValid()) {
+                cb.m_info.m_addrRemote.SetIPv4(target.endpoint.ipv4, target.endpoint.port ? target.endpoint.port : g_listenPort);
+            } else {
+                cb.m_info.m_addrRemote.SetIPv4(0x7F000001, g_listenPort);
+            }
+        }
         cb.m_info.m_nUserData = snap.userData;
         cb.m_info.m_eEndReason = snap.endReason;
         strncpy_s(cb.m_info.m_szEndDebug, sizeof(cb.m_info.m_szEndDebug), snap.debugMsg, _TRUNCATE);
         snprintf(cb.m_info.m_szConnectionDescription, sizeof(cb.m_info.m_szConnectionDescription), "steamid:%llu", (unsigned long long)snap.remoteSteamID.ConvertToUint64());
 
-        NotifyConnectionStatusChanged(&cb);
-
+        // Deliver via RunCallbacks() so ConnectP2P/ConnectByIPAddress returns its handle before callbacks fire.
         std::vector<uint8_t> cbData((uint8_t*)&cb, (uint8_t*)&cb + sizeof(cb));
         std::lock_guard<std::recursive_mutex> cbLock(g_emuMutex);
         g_callbackQueue.push_back({ SteamNetConnectionStatusChangedCallback_t::k_iCallback, cbData, std::chrono::steady_clock::now(), false });
@@ -2136,13 +2319,6 @@ namespace UnrealSteamEmu {
         g_sessionToConnection[sessionId] = handle;
         return handle;
     }
-
-    struct ResolvedPeerTarget {
-        refix::lan::PeerId peerId = {};
-        refix::lan::LanEndpoint endpoint;
-        uint64_t actualUserSteamId = 0;
-        bool found = false;
-    };
 
     static ResolvedPeerTarget FinalizeResolvedTarget(ResolvedPeerTarget res) {
         if (res.found && res.endpoint.IsValid()) {
@@ -2483,6 +2659,7 @@ namespace UnrealSteamEmu {
                     return;
                 }
 
+                bool alreadyExists = false;
                 bool alreadyConnected = false;
                 RfxsConnectAccept reAccept = {};
                 {
@@ -2491,6 +2668,7 @@ namespace UnrealSteamEmu {
                         if (!pair.second.isInitiator &&
                             pair.second.clientNonce == hs->clientNonce &&
                             pair.second.remoteSteamID.ConvertToUint64() == hs->clientSteamId) {
+                            alreadyExists = true;
                             if (pair.second.state == k_ESteamNetworkingConnectionState_Connected) {
                                 alreadyConnected = true;
                                 reAccept.magic = k_nRfxsMagic;
@@ -2505,8 +2683,10 @@ namespace UnrealSteamEmu {
                         }
                     }
                 }
-                if (alreadyConnected) {
-                    SendRfxsPacket(CSteamID(hs->clientSteamId), &reAccept, sizeof(reAccept), true);
+                if (alreadyExists) {
+                    if (alreadyConnected) {
+                        SendRfxsPacket(CSteamID(hs->clientSteamId), &reAccept, sizeof(reAccept), true);
+                    }
                     return;
                 }
 
@@ -2593,13 +2773,20 @@ namespace UnrealSteamEmu {
 
                 ConnectionSnapshot snap = {};
                 bool found = false;
+                auto now = std::chrono::steady_clock::now();
                 {
                     std::lock_guard<std::mutex> lock(g_socketsMutex);
                     for (auto& pair : g_connections) {
                         if (pair.second.isInitiator && pair.second.clientNonce == rej->clientNonce) {
+                            // Allow a short grace window for host listen-socket startup races; PumpRfxsConnections retries.
+                            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - pair.second.connectionStartTime).count() < 1500) {
+                                break;
+                            }
                             snap.handle = pair.first;
                             snap.hListenSocket = k_HSteamListenSocket_Invalid;
                             snap.remoteSteamID = pair.second.remoteSteamID;
+                            snap.remoteAddr = pair.second.remoteAddr;
+                            snap.hasRemoteAddr = pair.second.hasRemoteAddr;
                             snap.userData = pair.second.userData;
                             snap.oldState = pair.second.state;
                             snap.newState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally;
@@ -3239,15 +3426,29 @@ namespace UnrealSteamEmu {
                 }
             }
         }
+    }
 
-        // Retransmission Tick
+    // Decoupled from PollNetwork() so Canonical LanCore mode also drives Rfxs handshake retries and timeouts.
+    static void PumpRfxsConnections() {
+        static std::atomic<int64_t> s_lastPumpMs{ 0 };
+        const int64_t nowMs = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        const int64_t prevMs = s_lastPumpMs.load(std::memory_order_relaxed);
+        if (nowMs - prevMs < 15) return;
+        s_lastPumpMs.store(nowMs, std::memory_order_relaxed);
+
         struct PendingSend {
             CSteamID remoteSteamID;
             uint8_t msgType;
             std::vector<uint8_t> payload;
             ReFix::PacketDirection dir;
         };
+        struct PendingRfxsHandshake {
+            CSteamID remoteSteamID;
+            RfxsHandshake hs;
+        };
         std::vector<PendingSend> toSend;
+        std::vector<PendingRfxsHandshake> rfxsToSend;
         std::vector<ConnectionSnapshot> timeoutsToNotify;
         bool needDiscoveryBroadcast = false;
         std::string discoveryBroadcastPayload;
@@ -3262,7 +3463,15 @@ namespace UnrealSteamEmu {
                 }
             }
         }
+        if (g_transportMode.load() == TransportMode::Canonical) {
+            for (const auto& peer : refix::lan::ILanCore::Get().Peers().GetAllPeers()) {
+                if (peer.externalId.numericId != 0 && peer.endpoint.IsValid()) {
+                    resolvedPeersList.push_back(peer.externalId.numericId);
+                }
+            }
+        }
 
+        const bool legacyActive = IsLegacyFallbackActive();
         {
             auto now = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lock(g_socketsMutex);
@@ -3278,21 +3487,37 @@ namespace UnrealSteamEmu {
                                 break;
                             }
                         }
+                        if (!peerResolved && targetPeer != 0) {
+                            peerResolved = ResolvePeerTargetFromSteamId(targetPeer).found;
+                        }
 
                         if (peerResolved) {
                             conn.substate = ReFixConnSubstate::Connecting_HandshakeSent;
                             conn.lastHandshakeSendTime = now;
                             conn.handshakeRetries = 0;
 
-                            SocketsHandshake hs;
-                            hs.protocolVersion = 1;
-                            hs.sessionId = conn.sessionId;
-                            hs.connectionNonce = conn.connectionNonce;
-                            hs.capabilities = 0;
-                            hs.remotePeerId = conn.remoteSteamID.ConvertToUint64();
+                            if (legacyActive) {
+                                SocketsHandshake hs;
+                                hs.protocolVersion = 1;
+                                hs.sessionId = conn.sessionId;
+                                hs.connectionNonce = conn.connectionNonce;
+                                hs.capabilities = 0;
+                                hs.remotePeerId = conn.remoteSteamID.ConvertToUint64();
 
-                            std::vector<uint8_t> hsData((uint8_t*)&hs, (uint8_t*)&hs + sizeof(hs));
-                            toSend.push_back({ conn.remoteSteamID, 7, std::move(hsData), ReFix::PacketDirection::CLIENT_TO_HOST });
+                                std::vector<uint8_t> hsData((uint8_t*)&hs, (uint8_t*)&hs + sizeof(hs));
+                                toSend.push_back({ conn.remoteSteamID, 7, std::move(hsData), ReFix::PacketDirection::CLIENT_TO_HOST });
+                            } else {
+                                RfxsHandshake hs = {};
+                                hs.magic = k_nRfxsMagic;
+                                hs.type = 0x01;
+                                hs.protocolVersion = 1;
+                                hs.sessionId = conn.sessionId;
+                                hs.clientNonce = conn.clientNonce;
+                                hs.virtualPort = conn.virtualPort;
+                                hs.clientSteamId = g_localSteamID;
+                                hs.flags = 0;
+                                rfxsToSend.push_back({ conn.remoteSteamID, hs });
+                            }
                         } else {
                             if (std::chrono::duration_cast<std::chrono::milliseconds>(now - conn.lastHandshakeSendTime).count() > 100) {
                                 conn.lastHandshakeSendTime = now;
@@ -3308,6 +3533,8 @@ namespace UnrealSteamEmu {
                             ConnectionSnapshot snap = {};
                             snap.handle = conn.handle;
                             snap.remoteSteamID = conn.remoteSteamID;
+                            snap.remoteAddr = conn.remoteAddr;
+                            snap.hasRemoteAddr = conn.hasRemoteAddr;
                             snap.userData = conn.userData;
                             snap.oldState = k_ESteamNetworkingConnectionState_Connecting;
                             snap.newState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally;
@@ -3327,7 +3554,7 @@ namespace UnrealSteamEmu {
                             hs.virtualPort = conn.virtualPort;
                             hs.clientSteamId = g_localSteamID;
                             hs.flags = 0;
-                            SendRfxsPacket(conn.remoteSteamID, &hs, sizeof(hs), true);
+                            rfxsToSend.push_back({ conn.remoteSteamID, hs });
                         }
                     }
                 } else if (conn.state == k_ESteamNetworkingConnectionState_Connected) {
@@ -3344,6 +3571,8 @@ namespace UnrealSteamEmu {
                         ConnectionSnapshot snap = {};
                         snap.handle = conn.handle;
                         snap.remoteSteamID = conn.remoteSteamID;
+                        snap.remoteAddr = conn.remoteAddr;
+                        snap.hasRemoteAddr = conn.hasRemoteAddr;
                         snap.userData = conn.userData;
                         snap.oldState = k_ESteamNetworkingConnectionState_Connected;
                         snap.newState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally;
@@ -3379,7 +3608,7 @@ namespace UnrealSteamEmu {
 
         // Discovery broadcast OUTSIDE of any lock (No I/O under lock!)
         if (needDiscoveryBroadcast) {
-            if (IsLegacyFallbackActive()) {
+            if (legacyActive) {
                 BroadcastNetPacket(1, discoveryBroadcastPayload.c_str(), discoveryBroadcastPayload.size());
             } else if (g_transportMode.load() == TransportMode::Canonical) {
                 refix::lan::ILanCore::Get().Discovery().BroadcastQuery();
@@ -3391,7 +3620,12 @@ namespace UnrealSteamEmu {
             EnqueueSocketCallbackFromSnapshot(snap);
         }
 
-        // Send all retransmitted packets outside of g_socketsMutex lock with exact direction
+        // Send Rfxs handshakes outside lock
+        for (const auto& item : rfxsToSend) {
+            SendRfxsPacket(item.remoteSteamID, &item.hs, sizeof(item.hs), true);
+        }
+
+        // Send all legacy retransmitted packets outside of g_socketsMutex lock with exact direction
         for (const auto& item : toSend) {
             SendLanPacket(item.remoteSteamID, item.msgType, item.payload.data(), item.payload.size(), item.dir);
         }
@@ -3433,11 +3667,13 @@ namespace UnrealSteamEmu {
 
         TickLanCore();
         PollNetwork();
+        PumpRfxsConnections();
 
         auto now = std::chrono::steady_clock::now();
 
-        // 0a. Process pending async matchmaking searches (gathering window >= 50ms)
+        // 0a. Process pending async matchmaking searches and deferred invite lobby data requests
         DrainPendingSearches(false);
+        DrainPendingLobbyDataRequests(false);
 
         // 0b. Process pending join timeouts (> 5000ms)
         {
@@ -3492,6 +3728,7 @@ namespace UnrealSteamEmu {
             std::vector<uint8_t> data;
         };
         std::vector<CallbackDispatch> cbToDispatch;
+        std::vector<SteamNetConnectionStatusChangedCallback_t> statusFnToDispatch;
 
         {
             std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
@@ -3572,15 +3809,29 @@ namespace UnrealSteamEmu {
                         PushManualCallbackTo(g_manualServerCallbackQueue, *it);
                     }
                     it = g_callbackQueue.erase(it);
-                } else if (!it->isGameServer && now >= it->triggerTime &&
-                           g_clientCallbacks.count(it->iCallback) == 0 && now < it->triggerTime + kUnheardCallbackGrace) {
-                    if (!it->manualQueued) {
-                        it->manualQueued = true;
-                        PushManualCallback(*it);
-                    }
-                    ++it;
-                    continue;
                 } else if (!it->isGameServer && now >= it->triggerTime) {
+                    bool handledByStatusFn = false;
+                    if (it->iCallback == SteamNetConnectionStatusChangedCallback_t::k_iCallback &&
+                        !it->fnDispatched && it->data.size() >= sizeof(SteamNetConnectionStatusChangedCallback_t)) {
+                        it->fnDispatched = true;
+                        SteamNetConnectionStatusChangedCallback_t cbCopy = {};
+                        memcpy(&cbCopy, it->data.data(), sizeof(cbCopy));
+                        if (ResolveStatusCallbackFor(&cbCopy) != nullptr) {
+                            statusFnToDispatch.push_back(cbCopy);
+                            handledByStatusFn = true;
+                        }
+                    }
+
+                    if (g_clientCallbacks.count(it->iCallback) == 0 && !handledByStatusFn &&
+                        now < it->triggerTime + kUnheardCallbackGrace) {
+                        if (!it->manualQueued) {
+                            it->manualQueued = true;
+                            PushManualCallback(*it);
+                        }
+                        ++it;
+                        continue;
+                    }
+
                     auto range = g_clientCallbacks.equal_range(it->iCallback);
                     for (auto cbIt = range.first; cbIt != range.second; ++cbIt) {
                         if (cbIt->second) cbToDispatch.push_back({ cbIt->second, it->data });
@@ -3601,6 +3852,9 @@ namespace UnrealSteamEmu {
         }
         for (auto& item : ccToDispatch) {
             item.pCallback->Run(&item.cc);
+        }
+        for (auto& cb : statusFnToDispatch) {
+            NotifyConnectionStatusChanged(&cb);
         }
         for (auto& item : cbToDispatch) {
             item.pCallback->Run(item.data.data());
@@ -3712,6 +3966,24 @@ namespace UnrealSteamEmu {
     // FromSoftware's login servers, which LAN cannot reach. While Steam reports a signed-in user these games show the
     // online user agreement and then fail the server login; signed out, they start in their own offline mode.
     static bool GameHasServerOnlyMultiplayer() {
+        // Check Dantelion Seamless Co-op mods (Nightreign / Elden Ring) before gating Steam login.
+        static const char* kSeamlessDlls[] = { "nrsc.dll", "nrsc64.dll", "ersc.dll", "ersc64.dll" };
+        for (const char* dll : kSeamlessDlls) {
+            if (GetModuleHandleA(dll) != nullptr) return false;
+        }
+        char exePathBuf[MAX_PATH] = { 0 };
+        GetModuleFileNameA(nullptr, exePathBuf, MAX_PATH);
+        std::string exeDirStr(exePathBuf);
+        size_t sl = exeDirStr.find_last_of("\\/");
+        if (sl != std::string::npos) exeDirStr.resize(sl + 1);
+        else exeDirStr.clear();
+        for (const char* dll : kSeamlessDlls) {
+            if (GetFileAttributesA((exeDirStr + dll).c_str()) != INVALID_FILE_ATTRIBUTES ||
+                GetFileAttributesA((exeDirStr + "SeamlessCoop\\" + dll).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return false;
+            }
+        }
+
         static const bool s_serverOnly = [] {
             char exePath[MAX_PATH] = { 0 };
             GetModuleFileNameA(nullptr, exePath, MAX_PATH);
@@ -4350,27 +4622,50 @@ namespace UnrealSteamEmu {
 
         virtual bool GetFriendGamePlayed(CSteamID steamIDFriend, FriendGameInfo_t *pFriendGameInfo) override {
             if (!pFriendGameInfo) return false;
-            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
             uint64_t friendSid = steamIDFriend.ConvertToUint64();
-            auto it = g_peers.find(friendSid);
             uint32_t peerIp = 0;
             uint16_t peerPort = 27015;
+            uint64_t friendLobbyId = 0;
             bool foundPeer = false;
+            uint32_t overlayIpToReg = 0;
+            uint16_t overlayPortToReg = 0;
 
-            if (it != g_peers.end()) {
-                peerIp = it->second.ip;
-                peerPort = it->second.port != 0 ? it->second.port : 27015;
-                foundPeer = true;
-            } else if (g_transportMode.load() == TransportMode::Canonical) {
-                auto pid = refix::lan::ILanCore::Get().Peers().FindBySteamId(friendSid);
-                if (pid) {
-                    auto pinfo = refix::lan::ILanCore::Get().Peers().FindByPeerId(*pid);
-                    if (pinfo) {
-                        peerIp = pinfo->endpoint.ipv4;
-                        peerPort = pinfo->endpoint.port != 0 ? pinfo->endpoint.port : 27015;
-                        foundPeer = true;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                auto it = g_peers.find(friendSid);
+                if (it != g_peers.end()) {
+                    peerIp = it->second.ip;
+                    peerPort = it->second.port != 0 ? it->second.port : 27015;
+                    foundPeer = true;
+                } else if (g_transportMode.load() == TransportMode::Canonical) {
+                    auto pid = refix::lan::ILanCore::Get().Peers().FindBySteamId(friendSid);
+                    if (pid) {
+                        auto pinfo = refix::lan::ILanCore::Get().Peers().FindByPeerId(*pid);
+                        if (pinfo) {
+                            peerIp = pinfo->endpoint.ipv4;
+                            peerPort = pinfo->endpoint.port != 0 ? pinfo->endpoint.port : 27015;
+                            foundPeer = true;
+                        }
                     }
                 }
+            }
+
+            // Fall back to overlay presence when LanCore peer discovery has not populated yet.
+            for (const auto& rp : ::refix::overlay::net::Players()) {
+                if (rp.steamId == friendSid) {
+                    if (friendLobbyId == 0 && rp.lobbyId != 0) friendLobbyId = rp.lobbyId;
+                    if (!foundPeer && (rp.ip != 0 || rp.lobbyId != 0)) {
+                        peerIp = rp.ip;
+                        peerPort = rp.port != 0 ? rp.port : 27015;
+                        foundPeer = true;
+                        overlayIpToReg = rp.ip;
+                        overlayPortToReg = rp.port;
+                    }
+                    break;
+                }
+            }
+            if (overlayIpToReg != 0) {
+                SteamP2PHook::RegisterOverlayEndpoint(friendSid, overlayIpToReg, overlayPortToReg);
             }
 
             if (foundPeer) {
@@ -4379,13 +4674,6 @@ namespace UnrealSteamEmu {
                 pFriendGameInfo->m_usGamePort = peerPort;
                 pFriendGameInfo->m_usQueryPort = peerPort;
 
-                uint64_t friendLobbyId = 0;
-                for (const auto& rp : ::refix::overlay::net::Players()) {
-                    if (rp.steamId == friendSid && rp.lobbyId != 0) {
-                        friendLobbyId = rp.lobbyId;
-                        break;
-                    }
-                }
                 if (friendLobbyId == 0) {
                     auto allLobbies = refix::lan::ILanCore::Get().Lobby().GetAllKnownLobbies();
                     for (const auto& l : allLobbies) {
@@ -5564,9 +5852,10 @@ namespace UnrealSteamEmu {
                     return (int)rec->members.size();
                 }
             }
+            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
             auto it = g_lobbies.find(lID);
-            if (it != g_lobbies.end()) return (int)it->second.members.size();
-            return 1;
+            if (it != g_lobbies.end() && !it->second.isInvitePlaceholder) return (int)it->second.members.size();
+            return 0;
         }
 
         virtual CSteamID GetLobbyMemberByIndex(CSteamID steamIDLobby, int iMember) override {
@@ -5616,12 +5905,12 @@ namespace UnrealSteamEmu {
             }
             std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
             auto it = g_lobbies.find(lID);
-            if (it != g_lobbies.end() && iMember >= 0 && iMember < (int)it->second.members.size()) {
+            if (it != g_lobbies.end() && !it->second.isInvitePlaceholder && iMember >= 0 && iMember < (int)it->second.members.size()) {
                 uint64_t raw = it->second.members[iMember];
                 if ((raw >> 32) == 0) return CSteamID(static_cast<uint32_t>(raw & 0xFFFFFFFF), k_EUniversePublic, k_EAccountTypeIndividual);
                 return CSteamID(raw);
             }
-            return CSteamID(g_localSteamID);
+            return CSteamID();
         }
 
         virtual const char *GetLobbyData(CSteamID steamIDLobby, const char *pchKey) override {
@@ -5634,16 +5923,29 @@ namespace UnrealSteamEmu {
 
         const char *GetLobbyDataExact(CSteamID steamIDLobby, const char *pchKey) {
             if (!pchKey) return "";
-            const auto view = LobbyDataView(steamIDLobby.ConvertToUint64());
+            const uint64_t lID = steamIDLobby.ConvertToUint64();
+            const auto view = LobbyDataView(lID);
+            auto returnCached = [](const std::string& s) -> const char* {
+                thread_local char bufs[8][4096];
+                thread_local int idx = 0;
+                char* buf = bufs[idx];
+                idx = (idx + 1) & 7;
+                strncpy_s(buf, 4096, s.c_str(), _TRUNCATE);
+                return buf;
+            };
             for (const auto& [k, v] : view) {
                 if (_stricmp(k.c_str(), pchKey) == 0) {
-                    thread_local char bufs[8][4096];
-                    thread_local int idx = 0;
-                    char* buf = bufs[idx];
-                    idx = (idx + 1) & 7;
-                    strncpy_s(buf, 4096, v.c_str(), _TRUNCATE);
-                    return buf;
+                    return returnCached(v);
                 }
+            }
+            // Serve "id"/"member" fallbacks only to explicit GetLobbyData() callers so LobbyDataView/GetLobbyDataByIndex
+            // stays clean for Unreal OnlineSubsystemSteam (which rejects extra untyped keys).
+            if (_stricmp(pchKey, "id") == 0) {
+                uint64_t targetId = GetLobbyOwner(steamIDLobby).ConvertToUint64();
+                if (targetId == 0) targetId = lID;
+                if (targetId != 0) return returnCached(std::to_string(targetId));
+            } else if (_stricmp(pchKey, "member") == 0) {
+                return returnCached("1");
             }
             return "";
         }
@@ -5702,6 +6004,7 @@ namespace UnrealSteamEmu {
                 std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
                 LobbyInfo& lob = g_lobbies[lID];
                 lob.id = lID;
+                lob.isInvitePlaceholder = false;
                 if (pchValue) lob.data[pchKey] = pchValue;
                 else lob.data.erase(pchKey);
             }
@@ -5852,17 +6155,6 @@ namespace UnrealSteamEmu {
                         if (k.rfind("__", 0) != 0) view[k] = v;
                     }
                 }
-            }
-
-            // Generic fallback for matchmaking games inspecting "id" and "member" (PICO PARK, etc.)
-            if (view.find("id") == view.end() || view["id"].empty() || view["id"] == "--") {
-                uint64_t targetId = ownerSteamId != 0 ? ownerSteamId : lID;
-                if (targetId != 0) {
-                    view["id"] = std::to_string(targetId);
-                }
-            }
-            if (view.find("member") == view.end() || view["member"].empty()) {
-                view["member"] = "1";
             }
 
             // Post-merge unified generic rewriting for view
@@ -6016,57 +6308,54 @@ namespace UnrealSteamEmu {
             }
 #endif
 
-            auto applyLobbyRecord = [&](const refix::lan::LobbyRecord& rec) {
-                EnsureSteamLobbyID(rec.lobbyId, lID);
-                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
-                LobbyInfo& lob = g_lobbies[lID];
-                lob.id = lID;
-                lob.maxMembers = rec.maxMembers;
-                lob.joinable = rec.joinable;
-                for (const auto& [k, v] : rec.attributes) {
-                    if (k.rfind("__", 0) != 0) lob.data[k] = v.asString; // "__" keys are ReFix bookkeeping
-                }
-                CSteamID ownerId = GetLobbyOwner(steamIDLobby);
-                if (ownerId.IsValid() && ownerId.ConvertToUint64() != 0) {
-                    lob.owner = ownerId.ConvertToUint64();
-                    if (std::find(lob.members.begin(), lob.members.end(), lob.owner) == lob.members.end()) {
-                        lob.members.push_back(lob.owner);
-                    }
-                }
-            };
-
-            bool found = false;
-            std::string coreLobbyId = GetCoreLobbyId(lID);
-            if (!coreLobbyId.empty()) {
-                auto rec = refix::lan::ILanCore::Get().Lobby().GetLobby(coreLobbyId);
-                if (rec) {
-                    applyLobbyRecord(*rec);
-                    found = true;
-                }
+            auto rec = FindLanCoreLobbyBySteamId(lID);
+            if (rec) {
+                ApplyLanCoreLobbyRecord(lID, *rec);
+                LobbyDataUpdate_t resp = {};
+                resp.m_ulSteamIDLobby = lID;
+                resp.m_ulSteamIDMember = lID;
+                resp.m_bSuccess = 1;
+                PostCallback(LobbyDataUpdate_t::k_iCallback, &resp, sizeof(resp));
+                return true;
             }
-            if (!found) {
-                for (const auto& lobRec : refix::lan::ILanCore::Get().Lobby().GetAllKnownLobbies()) {
-                    if (ComputeLobbySteamID(lobRec.lobbyId) == lID ||
-                        refix::steam::SteamLobbyRegistry::Get().GetSteamLobbyId(lobRec.lobbyId) == lID) {
-                        applyLobbyRecord(lobRec);
-                        found = true;
+
+            bool hasRealLocalData = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                auto it = g_lobbies.find(lID);
+                // Ignore PreseedInviteLobby placeholders so UE does not read empty keys as a completed lookup.
+                hasRealLocalData = (it != g_lobbies.end() && !it->second.isInvitePlaceholder);
+            }
+            if (hasRealLocalData) {
+                LobbyDataUpdate_t resp = {};
+                resp.m_ulSteamIDLobby = lID;
+                resp.m_ulSteamIDMember = lID;
+                resp.m_bSuccess = 1;
+                PostCallback(LobbyDataUpdate_t::k_iCallback, &resp, sizeof(resp));
+                return true;
+            }
+
+            if (g_transportMode.load() == TransportMode::Canonical) {
+                refix::lan::ILanCore::Get().Matchmaking().RefreshLobbyList();
+                refix::lan::ILanCore::Get().Discovery().BroadcastQuery();
+            } else if (IsLegacyFallbackActive()) {
+                BroadcastNetPacket(3, nullptr, 0);
+            }
+
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                bool alreadyQueued = false;
+                for (const auto& req : g_pendingLobbyDataRequests) {
+                    if (req.lobbyId == lID) {
+                        alreadyQueued = true;
                         break;
                     }
                 }
+                if (!alreadyQueued) {
+                    auto now = std::chrono::steady_clock::now();
+                    g_pendingLobbyDataRequests.push_back({ lID, now, now });
+                }
             }
-            if (!found) {
-                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
-                found = (g_lobbies.find(lID) != g_lobbies.end());
-            }
-            if (!found) {
-                refix::lan::ILanCore::Get().Matchmaking().RefreshLobbyList();
-            }
-
-            LobbyDataUpdate_t resp = {};
-            resp.m_ulSteamIDLobby = lID;
-            resp.m_ulSteamIDMember = lID;
-            resp.m_bSuccess = found ? 1 : 0;
-            PostCallback(LobbyDataUpdate_t::k_iCallback, &resp, sizeof(resp));
             return true;
         }
 
@@ -6182,12 +6471,24 @@ namespace UnrealSteamEmu {
         }
 
         virtual bool SetLobbyType(CSteamID steamIDLobby, ELobbyType eLobbyType) override {
-            g_lobbies[steamIDLobby.ConvertToUint64()].type = eLobbyType;
+            const uint64_t lID = steamIDLobby.ConvertToUint64();
+            {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                g_lobbies[lID].type = eLobbyType;
+            }
 #if REFIX_STEAM_LINK
             if (refix::overlay::settings::IsOfficialServersActive()) {
-                refix::steamlink::OfficialSetLobbyType(steamIDLobby.ConvertToUint64(), (int)eLobbyType);
+                refix::steamlink::OfficialSetLobbyType(lID, (int)eLobbyType);
+                return true;
             }
 #endif
+            std::string coreLobbyId = GetCoreLobbyId(lID);
+            if (!coreLobbyId.empty()) {
+                refix::lan::LobbyPermissionLevel perm = refix::lan::LobbyPermissionLevel::PublicAdvertised;
+                if (eLobbyType == k_ELobbyTypePrivate) perm = refix::lan::LobbyPermissionLevel::InviteOnly;
+                else if (eLobbyType == k_ELobbyTypeFriendsOnly) perm = refix::lan::LobbyPermissionLevel::FriendsOnly;
+                refix::lan::ILanCore::Get().Lobby().SetPermission(coreLobbyId, perm);
+            }
             return true;
         }
 
@@ -6250,7 +6551,7 @@ namespace UnrealSteamEmu {
                 if ((raw >> 32) == 0) return CSteamID(static_cast<uint32_t>(raw & 0xFFFFFFFF), k_EUniversePublic, k_EAccountTypeIndividual);
                 return CSteamID(raw);
             }
-            return CSteamID(g_localSteamID);
+            return CSteamID();
         }
 
         virtual bool SetLobbyOwner(CSteamID steamIDLobby, CSteamID steamIDNewOwner) override {
@@ -6893,22 +7194,97 @@ namespace UnrealSteamEmu {
     public:
         // 1. CreateListenSocketIP
         virtual HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr &localAddress, int nOptions, const SteamNetworkingConfigValue_t *pOptions) override {
-            return 1;
+            HSteamListenSocket hSocket = k_HSteamListenSocket_Invalid;
+            {
+                std::lock_guard<std::mutex> lock(g_socketsMutex);
+                hSocket = g_nextListenSocketHandle++;
+                while (hSocket == k_HSteamListenSocket_Invalid || g_listenSockets.find(hSocket) != g_listenSockets.end()) {
+                    hSocket = g_nextListenSocketHandle++;
+                }
+                g_listenSockets[hSocket] = (int)localAddress.m_port;
+                g_listenSocketAddrs[hSocket] = localAddress;
+            }
+            ApplyConnectionOptions(k_ESteamNetworkingConfig_ListenSocket, (intptr_t)hSocket, nOptions, pOptions);
+            return hSocket;
         }
 
         // 2. ConnectByIPAddress
         virtual HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr &address, int nOptions, const SteamNetworkingConfigValue_t *pOptions) override {
-            return 1;
+            const uint32_t targetIp = address.GetIPv4();
+            const uint16_t targetPort = address.m_port ? address.m_port : g_listenPort;
+            CSteamID remoteID;
+
+            if (targetIp != 0 && g_transportMode.load() == TransportMode::Canonical) {
+                for (const auto& peer : refix::lan::ILanCore::Get().Peers().GetAllPeers()) {
+                    if (peer.endpoint.ipv4 == targetIp && peer.externalId.numericId != 0) {
+                        remoteID = CSteamID(peer.externalId.numericId);
+                        break;
+                    }
+                }
+            }
+            if (!remoteID.IsValid() && targetIp != 0) {
+                std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+                for (const auto& kv : g_peers) {
+                    if (kv.second.ip == targetIp) {
+                        remoteID = CSteamID(kv.first);
+                        break;
+                    }
+                }
+            }
+
+            uint32_t sessionId = GenerateUniqueSessionId();
+            uint32_t clientNonce = GenerateConnectionNonce();
+            HSteamNetConnection handle = CreateReFixConnection(remoteID, k_ESteamNetworkingConnectionState_Connecting, sessionId, clientNonce);
+            {
+                std::lock_guard<std::mutex> lock(g_socketsMutex);
+                auto& conn = g_connections[handle];
+                conn.isInitiator = true;
+                conn.virtualPort = (int32_t)targetPort;
+                conn.clientNonce = clientNonce;
+                conn.hostNonce = 0;
+                conn.remoteAddr = address;
+                conn.hasRemoteAddr = true;
+                conn.substate = remoteID.IsValid() ? ReFixConnSubstate::Connecting_HandshakeSent : ReFixConnSubstate::Connecting_WaitingDiscovery;
+            }
+            ApplyConnectionOptions(k_ESteamNetworkingConfig_Connection, (intptr_t)handle, nOptions, pOptions);
+
+            ConnectionSnapshot snap = {};
+            snap.handle = handle;
+            snap.hListenSocket = k_HSteamListenSocket_Invalid;
+            snap.remoteSteamID = remoteID;
+            snap.remoteAddr = address;
+            snap.hasRemoteAddr = true;
+            snap.oldState = k_ESteamNetworkingConnectionState_None;
+            snap.newState = k_ESteamNetworkingConnectionState_Connecting;
+            EnqueueSocketCallbackFromSnapshot(snap);
+
+            if (remoteID.IsValid()) {
+                RfxsHandshake hs = {};
+                hs.magic = k_nRfxsMagic;
+                hs.type = 0x01;
+                hs.protocolVersion = 1;
+                hs.sessionId = sessionId;
+                hs.clientNonce = clientNonce;
+                hs.virtualPort = (int32_t)targetPort;
+                hs.clientSteamId = g_localSteamID;
+                hs.flags = 0;
+                SendRfxsPacket(remoteID, &hs, sizeof(hs), true /* reliable */);
+            }
+            return handle;
         }
 
         // 3. CreateListenSocketP2P
         virtual HSteamListenSocket CreateListenSocketP2P(int nLocalVirtualPort, int nOptions, const SteamNetworkingConfigValue_t *pOptions) override {
-            std::lock_guard<std::mutex> lock(g_socketsMutex);
-            HSteamListenSocket hSocket = g_nextListenSocketHandle++;
-            while (hSocket == k_HSteamListenSocket_Invalid || g_listenSockets.find(hSocket) != g_listenSockets.end()) {
+            HSteamListenSocket hSocket = k_HSteamListenSocket_Invalid;
+            {
+                std::lock_guard<std::mutex> lock(g_socketsMutex);
                 hSocket = g_nextListenSocketHandle++;
+                while (hSocket == k_HSteamListenSocket_Invalid || g_listenSockets.find(hSocket) != g_listenSockets.end()) {
+                    hSocket = g_nextListenSocketHandle++;
+                }
+                g_listenSockets[hSocket] = nLocalVirtualPort;
             }
-            g_listenSockets[hSocket] = nLocalVirtualPort;
+            ApplyConnectionOptions(k_ESteamNetworkingConfig_ListenSocket, (intptr_t)hSocket, nOptions, pOptions);
             return hSocket;
         }
 
@@ -6942,6 +7318,7 @@ namespace UnrealSteamEmu {
                 conn.hostNonce = 0;
                 conn.substate = ReFixConnSubstate::Connecting_HandshakeSent;
             }
+            ApplyConnectionOptions(k_ESteamNetworkingConfig_Connection, (intptr_t)handle, nOptions, pOptions);
 
             ConnectionSnapshot snap = {};
             snap.handle = handle;
@@ -7086,6 +7463,7 @@ namespace UnrealSteamEmu {
             auto it = g_listenSockets.find(hSocket);
             if (it != g_listenSockets.end()) {
                 g_listenSockets.erase(it);
+                g_listenSocketAddrs.erase(hSocket);
                 return true;
             }
             return false;
@@ -7317,18 +7695,42 @@ namespace UnrealSteamEmu {
         
         // 16. GetConnectionInfo
         virtual bool GetConnectionInfo(HSteamNetConnection hConn, SteamNetConnectionInfo_t *pInfo) override {
-            std::lock_guard<std::mutex> lock(g_socketsMutex);
-            auto it = g_connections.find(hConn);
-            if (it != g_connections.end() && pInfo) {
-                memset(pInfo, 0, sizeof(SteamNetConnectionInfo_t));
-                pInfo->m_eState = it->second.state;
-                pInfo->m_identityRemote.SetSteamID64(it->second.remoteSteamID.ConvertToUint64());
-                pInfo->m_nUserData = it->second.userData;
-                pInfo->m_hListenSocket = it->second.m_hListenSocket;
-                pInfo->m_addrRemote.SetIPv4(0x7F000001, g_listenPort);
-                return true;
+            if (!pInfo) return false;
+            bool found = false;
+            bool hasAddr = false;
+            SteamNetworkingIPAddr savedAddr{};
+            uint64_t remoteSid = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_socketsMutex);
+                auto it = g_connections.find(hConn);
+                if (it != g_connections.end()) {
+                    memset(pInfo, 0, sizeof(SteamNetConnectionInfo_t));
+                    pInfo->m_eState = it->second.state;
+                    remoteSid = it->second.remoteSteamID.ConvertToUint64();
+                    if (remoteSid != 0) {
+                        pInfo->m_identityRemote.SetSteamID64(remoteSid);
+                    } else if (it->second.hasRemoteAddr) {
+                        pInfo->m_identityRemote.SetIPAddr(it->second.remoteAddr);
+                    }
+                    pInfo->m_nUserData = it->second.userData;
+                    pInfo->m_hListenSocket = it->second.m_hListenSocket;
+                    hasAddr = it->second.hasRemoteAddr;
+                    savedAddr = it->second.remoteAddr;
+                    found = true;
+                }
             }
-            return false;
+            if (!found) return false;
+            if (hasAddr) {
+                pInfo->m_addrRemote = savedAddr;
+            } else {
+                auto target = remoteSid ? ResolvePeerTargetFromSteamId(remoteSid) : ResolvedPeerTarget{};
+                if (target.found && target.endpoint.IsValid()) {
+                    pInfo->m_addrRemote.SetIPv4(target.endpoint.ipv4, target.endpoint.port ? target.endpoint.port : g_listenPort);
+                } else {
+                    pInfo->m_addrRemote.SetIPv4(0x7F000001, g_listenPort);
+                }
+            }
+            return true;
         }
 
         // 17. GetConnectionRealTimeStatus
@@ -7363,12 +7765,24 @@ namespace UnrealSteamEmu {
 
         // 19. GetListenSocketAddress
         virtual bool GetListenSocketAddress(HSteamListenSocket hSocket, SteamNetworkingIPAddr *address) override {
-            if (address) {
-                address->Clear();
-                address->SetIPv4(0x7F000001, g_listenPort);
-                return true;
+            if (!address) return false;
+            address->Clear();
+            {
+                std::lock_guard<std::mutex> lock(g_socketsMutex);
+                auto itAddr = g_listenSocketAddrs.find(hSocket);
+                if (itAddr != g_listenSocketAddrs.end() && !itAddr->second.IsIPv6AllZeros()) {
+                    *address = itAddr->second;
+                    return true;
+                }
+                auto itPort = g_listenSockets.find(hSocket);
+                uint16_t port = (itPort != g_listenSockets.end() && itPort->second > 0) ? (uint16_t)itPort->second : g_listenPort;
+                uint32_t localIp = 0;
+                if (g_transportMode.load() == TransportMode::Canonical) {
+                    localIp = refix::lan::ILanCore::Get().Transport().GetLocalDataEndpoint().ipv4;
+                }
+                address->SetIPv4(localIp != 0 ? localIp : 0x7F000001u, port);
+                return itPort != g_listenSockets.end();
             }
-            return false;
         }
 
         // 20. CreateSocketPair
@@ -7553,9 +7967,12 @@ namespace UnrealSteamEmu {
             return msg;
         }
         virtual ESteamNetworkingAvailability GetRelayNetworkStatus(SteamRelayNetworkStatus_t *pDetails) override {
-            static DWORD s_startTick = GetTickCount();
-            DWORD elapsed = GetTickCount() - s_startTick;
-            ESteamNetworkingAvailability avail = (elapsed >= 1500) ? k_ESteamNetworkingAvailability_Current : k_ESteamNetworkingAvailability_Waiting;
+            ESteamNetworkingAvailability avail = k_ESteamNetworkingAvailability_Current;
+            if (ReFix::NetworkModeManager::IsOnline()) {
+                static DWORD s_startTick = GetTickCount();
+                DWORD elapsed = GetTickCount() - s_startTick;
+                avail = (elapsed >= 1500) ? k_ESteamNetworkingAvailability_Current : k_ESteamNetworkingAvailability_Waiting;
+            }
             if (pDetails) {
                 memset(pDetails, 0, sizeof(SteamRelayNetworkStatus_t));
                 pDetails->m_eAvail = avail;
@@ -7601,14 +8018,26 @@ namespace UnrealSteamEmu {
         }
         virtual bool SetConfigValue(ESteamNetworkingConfigValue eValue, ESteamNetworkingConfigScope eScopeType, intptr_t scopeObj, ESteamNetworkingConfigDataType eDataType, const void *pArg) override {
             if (eValue == k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged) {
-                if (!pArg) {
-                    g_pfnConnectionStatusChanged = nullptr;
-                } else if (eDataType == k_ESteamNetworkingConfig_Ptr) {
-                    g_pfnConnectionStatusChanged = *(FnSteamNetConnectionStatusChanged*)pArg;
-                } else {
-                    g_pfnConnectionStatusChanged = (FnSteamNetConnectionStatusChanged)pArg;
+                FnSteamNetConnectionStatusChanged pfn = nullptr;
+                if (pArg) {
+                    if (eDataType == k_ESteamNetworkingConfig_Ptr) {
+                        pfn = *(FnSteamNetConnectionStatusChanged*)pArg;
+                    } else {
+                        pfn = (FnSteamNetConnectionStatusChanged)pArg;
+                    }
                 }
-                ReFixLog("[UnrealSteam] SetConfigValue: Registered ConnectionStatusChanged callback: %p", (void*)g_pfnConnectionStatusChanged);
+                {
+                    std::lock_guard<std::mutex> lock(g_socketsMutex);
+                    if (eScopeType == k_ESteamNetworkingConfig_ListenSocket && scopeObj != 0) {
+                        g_listenSocketCallbacks[(HSteamListenSocket)scopeObj] = pfn;
+                    } else if (eScopeType == k_ESteamNetworkingConfig_Connection && scopeObj != 0) {
+                        g_connCallbacks[(HSteamNetConnection)scopeObj] = pfn;
+                    } else {
+                        g_pfnConnectionStatusChanged = pfn;
+                    }
+                }
+                ReFixLog("[UnrealSteam] SetConfigValue: Registered ConnectionStatusChanged callback: %p (scope=%d obj=%lld)",
+                         (void*)pfn, (int)eScopeType, (long long)scopeObj);
                 return true;
             }
             return true;
@@ -7700,6 +8129,10 @@ namespace UnrealSteamEmu {
     };
     static CSteamNetworkingUtilsEmu g_steamNetworkingUtilsInstance;
 
+    // Channels 244..251 are reserved by ReFix subsystems (PlayFab/Photon/Presence/LobbyChat/Rfxs/P2P).
+    static constexpr uint8_t kSteamMessagesChannel = 245;
+    static constexpr uint32_t kSteamMessagesMagic = 0x4D584652; // 'RFXM'
+
     // --- ISteamNetworkingMessages ---
     class CSteamNetworkingMessagesEmu : public ISteamNetworkingMessages {
     public:
@@ -7717,7 +8150,18 @@ namespace UnrealSteamEmu {
                 if (target.found && target.endpoint.IsValid()) {
                     bool reliable = ((nSendFlags & k_nSteamNetworkingSend_Reliable) != 0) || ((nSendFlags & 2) != 0);
                     bool ok = false;
-                    if (reliable) {
+                    // LanCore wire channel is uint8_t; wrap out-of-range or reserved channels with 32-bit 'RFXM' header.
+                    if (nRemoteChannel < 0 || nRemoteChannel > 243) {
+                        std::vector<uint8_t> framed(sizeof(uint32_t) + sizeof(int32_t) + cubData);
+                        *(uint32_t*)framed.data() = kSteamMessagesMagic;
+                        *(int32_t*)(framed.data() + 4) = nRemoteChannel;
+                        memcpy(framed.data() + 8, pubData, cubData);
+                        if (reliable) {
+                            ok = refix::lan::ILanCore::Get().Transport().SendReliable(target.peerId, target.endpoint, kSteamMessagesChannel, framed.data(), framed.size());
+                        } else {
+                            ok = refix::lan::ILanCore::Get().Transport().SendUnreliable(target.endpoint, kSteamMessagesChannel, framed.data(), framed.size());
+                        }
+                    } else if (reliable) {
                         ok = refix::lan::ILanCore::Get().Transport().SendReliable(target.peerId, target.endpoint, (uint8_t)nRemoteChannel, pubData, cubData);
                     } else {
                         ok = refix::lan::ILanCore::Get().Transport().SendUnreliable(target.endpoint, (uint8_t)nRemoteChannel, pubData, cubData);
@@ -9623,8 +10067,10 @@ namespace UnrealSteamEmu {
     void PreseedInviteLobby(uint64_t lobbyId, uint64_t senderSteamId, const std::string& connect) {
         if (lobbyId == 0) return;
         std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        bool existed = (g_lobbies.find(lobbyId) != g_lobbies.end());
         LobbyInfo& lob = g_lobbies[lobbyId];
         lob.id = lobbyId;
+        if (!existed) lob.isInvitePlaceholder = true;
         if (lob.owner == 0) lob.owner = senderSteamId;
         lob.joinable = true;
         if (lob.maxMembers == 0) lob.maxMembers = 16;
@@ -9643,6 +10089,7 @@ namespace UnrealSteamEmu {
                 refix::steam::SteamLobbyRegistry::Get().EnsureSteamLobbyID(r.lobbyId, lobbyId);
                 lob.maxMembers = r.maxMembers;
                 lob.joinable = r.joinable;
+                lob.isInvitePlaceholder = false;
                 for (const auto& [k, v] : r.attributes) {
                     if (k.rfind("__", 0) != 0) lob.data[k] = v.asString;
                 }
@@ -10290,6 +10737,7 @@ namespace UnrealSteamEmu {
                 lob.id = steamLobbyId;
                 lob.maxMembers = rec->maxMembers;
                 lob.joinable = rec->joinable;
+                lob.isInvitePlaceholder = false;
                 lob.lastSeen = std::chrono::steady_clock::now();
 
                 uint64_t ownerSteamId = 0;
@@ -10323,8 +10771,13 @@ namespace UnrealSteamEmu {
                 }
 
                 for (const auto& [k, v] : rec->attributes) {
-                    lob.data[k] = v.asString;
+                    if (k.rfind("__", 0) != 0) lob.data[k] = v.asString;
                 }
+
+                g_pendingLobbyDataRequests.erase(
+                    std::remove_if(g_pendingLobbyDataRequests.begin(), g_pendingLobbyDataRequests.end(),
+                                   [steamLobbyId](const PendingLobbyDataRequest& req) { return req.lobbyId == steamLobbyId; }),
+                    g_pendingLobbyDataRequests.end());
             }
 
             LobbyDataUpdate_t dataUpd = {};
@@ -10353,8 +10806,9 @@ namespace UnrealSteamEmu {
                     prevGsIp = it->second.gameServerIP;
                     prevGsPort = it->second.gameServerPort;
                     prevGsId = it->second.gameServerSteamID;
+                    it->second.isInvitePlaceholder = false;
                     for (const auto& [k, v] : rec->attributes) {
-                        it->second.data[k] = v.asString;
+                        if (k.rfind("__", 0) != 0) it->second.data[k] = v.asString;
                     }
                     auto itIp = rec->attributes.find("__gs_ip");
                     if (itIp != rec->attributes.end() && !itIp->second.asString.empty()) {
@@ -10523,6 +10977,7 @@ namespace UnrealSteamEmu {
                     if (rec) {
                         lob.maxMembers = rec->maxMembers;
                         lob.joinable = rec->joinable;
+                        lob.isInvitePlaceholder = false;
                         lob.lastSeen = std::chrono::steady_clock::now();
 
                         uint64_t ownerSteamId = 0;
@@ -10549,7 +11004,7 @@ namespace UnrealSteamEmu {
                         }
 
                         for (const auto& [k, v] : rec->attributes) {
-                            lob.data[k] = v.asString;
+                            if (k.rfind("__", 0) != 0) lob.data[k] = v.asString;
                         }
                     }
 
@@ -10611,7 +11066,8 @@ namespace UnrealSteamEmu {
                 senderSteamId = pInfo->externalId.numericId;
             }
 
-            if (ev.channel == 250 || (ev.payload.size() >= 4 && *(const uint32_t*)ev.payload.data() == k_nRfxsMagic)) {
+            // Require k_nRfxsMagic so 'REFX' SteamP2PHook traffic on channel 250 is not swallowed.
+            if (ev.payload.size() >= 4 && *(const uint32_t*)ev.payload.data() == k_nRfxsMagic) {
                 if (ev.payload.size() >= sizeof(RfxsHandshake) && ev.payload[4] == 0x01) {
                     const RfxsHandshake* hs = (const RfxsHandshake*)ev.payload.data();
                     if (hs->clientSteamId != 0) {
@@ -10653,17 +11109,24 @@ namespace UnrealSteamEmu {
             }
             if (ReceiveLobbyChat(senderSteamId, ev.channel, ev.payload)) return;
 
+            int actualChannel = ev.channel;
             P2PPacket pkt;
             pkt.senderID = senderSteamId;
-            pkt.channel = ev.channel;
-            pkt.data = ev.payload;
+            if (ev.channel == kSteamMessagesChannel && ev.payload.size() >= 8 &&
+                *(const uint32_t*)ev.payload.data() == kSteamMessagesMagic) {
+                actualChannel = *(const int32_t*)(ev.payload.data() + 4);
+                pkt.data.assign(ev.payload.begin() + 8, ev.payload.end());
+            } else {
+                pkt.data = ev.payload;
+            }
+            pkt.channel = actualChannel;
 
             MaybeDispatchP2PSessionRequest(senderSteamId);
 
             std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
-            g_p2pIncoming[ev.channel].push(pkt);
-            ReFixLog("[UnrealSteam] LanCore DataPacketReceived: channel=%u sender=%llu bytes=%zu",
-                     ev.channel, senderSteamId, ev.payload.size());
+            g_p2pIncoming[actualChannel].push(pkt);
+            ReFixLog("[UnrealSteam] LanCore DataPacketReceived: channel=%d sender=%llu bytes=%zu",
+                     actualChannel, senderSteamId, pkt.data.size());
         });
         } else {
             ReFixLog("[UnrealSteam] Error: Canonical LanCore::Initialize failed for port %u.", g_listenPort);
@@ -10760,6 +11223,7 @@ namespace UnrealSteamEmu {
         g_bManualDispatchUsed = false;
         g_callResultMap.clear();
         g_lobbies.clear();
+        g_pendingLobbyDataRequests.clear();
         g_peers.clear();
 
         {
@@ -10778,6 +11242,10 @@ namespace UnrealSteamEmu {
             g_connections.clear();
             g_sessionToConnection.clear();
             g_listenSockets.clear();
+            g_listenSocketAddrs.clear();
+            g_listenSocketCallbacks.clear();
+            g_connCallbacks.clear();
+            g_pfnConnectionStatusChanged = nullptr;
             g_reassemblyBytesTracked = 0;
         }
 

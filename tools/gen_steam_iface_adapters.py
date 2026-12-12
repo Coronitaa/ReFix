@@ -52,6 +52,36 @@ SPECIAL_BODIES = {
     ("input", "TriggerRepeatedHapticPulse"): "UnrealSteamEmu::LatestInput()->Legacy_TriggerRepeatedHapticPulse(a0, a1, a2, a3, a4, a5);",
 }
 
+SPECIAL_SIG_BODIES = {
+    ("user", "GetAuthSessionTicket", ("void*", "int", "uint32*")):
+        "return UnrealSteamEmu::LatestUser()->GetAuthSessionTicket(a0, a1, a2, nullptr);",
+    ("user", "GetAvailableVoice", ("uint32*", "uint32*")):
+        "return UnrealSteamEmu::LatestUser()->GetAvailableVoice(a0, a1);",
+    ("user", "GetVoice", ("bool", "void*", "uint32", "uint32*", "bool", "void*", "uint32", "uint32*")):
+        "return UnrealSteamEmu::LatestUser()->GetVoice(a0, a1, a2, a3, a4, a5, a6, a7);",
+    ("userstats", "RequestCurrentStats", ()):
+        "return UnrealSteamEmu::RequestCurrentStats();",
+    ("friends", "ActivateGameOverlayToWebPage", ("constchar*",)):
+        "UnrealSteamEmu::LatestFriends()->ActivateGameOverlayToWebPage(a0);",
+    ("matchmaking", "CreateLobby", ("ELobbyType",)):
+        "return UnrealSteamEmu::LatestMatchmaking()->CreateLobby(a0, 8);",
+    ("matchmaking", "CreateLobby", ("bool",)):
+        "UnrealSteamEmu::LatestMatchmaking()->CreateLobby(a0 ? k_ELobbyTypePrivate : k_ELobbyTypePublic, 8);",
+    ("matchmaking", "AddRequestLobbyListFilter", ("constchar*", "constchar*")):
+        "UnrealSteamEmu::LatestMatchmaking()->AddRequestLobbyListStringFilter(a0, a1, k_ELobbyComparisonEqual);",
+    ("matchmaking", "AddRequestLobbyListNumericalFilter", ("constchar*", "int", "int")):
+        "UnrealSteamEmu::LatestMatchmaking()->AddRequestLobbyListNumericalFilter(a0, a1, static_cast<ELobbyComparison>(a2));",
+    ("networking", "SendP2PPacket", ("CSteamID", "constvoid*", "uint32", "EP2PSend")):
+        "return UnrealSteamEmu::LatestNetworking()->SendP2PPacket(a0, a1, a2, a3);",
+    ("networking", "IsP2PPacketAvailable", ("uint32*",)):
+        "return UnrealSteamEmu::LatestNetworking()->IsP2PPacketAvailable(a0);",
+    ("networking", "ReadP2PPacket", ("void*", "uint32", "uint32*", "CSteamID*")):
+        "return UnrealSteamEmu::LatestNetworking()->ReadP2PPacket(a0, a1, a2, a3);",
+}
+
+# Implicitly convertible parameter type pairs across SDK versions (param_norm, latest_norm).
+PARAM_COMPAT = {("EFriendFlags", "int")}
+
 BASIC_TYPE_WORDS = {"int", "char", "short", "long", "unsigned", "signed", "float",
                     "double", "bool", "void", "__int64", "size_t"}
 QUALIFIERS = {"const", "volatile", "struct", "enum", "class", "union"}
@@ -312,7 +342,9 @@ def gen_method(m, latest_by_name, fam, counters, is_client):
     decl_params = ", ".join(slot.replace("@", n) for (slot, _), n in zip(params, names))
     sig = "%s %s(%s)%s override" % (m["ret"], m["name"], decl_params, " const" if m["const"] else "")
     ret_void = m["ret"].strip() == "void"
-    special = SPECIAL_BODIES.get((fam, m["name"]))
+    special = SPECIAL_SIG_BODIES.get((fam, m["name"], tuple(p[1] for p in params)))
+    if not special:
+        special = SPECIAL_BODIES.get((fam, m["name"]))
     body_lines = []
     # Client: GetISteamXxx(..., const char *pchVersion) -> exact version lookup.
     ver_idx = None
@@ -334,7 +366,7 @@ def gen_method(m, latest_by_name, fam, counters, is_client):
     for cand in latest_by_name.get(m["name"], []):
         if len(cand["params"]) != len(params):
             continue
-        if any(a[1] != b[1] for a, b in zip(cand["params"], params)):
+        if any(a[1] != b[1] and (b[1], a[1]) not in PARAM_COMPAT for a, b in zip(cand["params"], params)):
             continue
         rr, cr = re.sub(r"\s+", "", cand["ret"]), re.sub(r"\s+", "", m["ret"])
         if rr == cr or (rr in SCALAR_RET and cr in SCALAR_RET):
@@ -431,6 +463,8 @@ def main():
         hdr += ["//   %s%s: %s" % (stem, v, why) for v, why in skipped] or ["//   (none)"]
         incs = "".join('#include "include/steam/%s%s.h"\n' % (stem, v) for v in versions if (fam, v) not in SKIP)
         text = "\n".join(hdr) + "\n" + PREAMBLE + incs + '#include "generated/steam_emu_latest.h"\n\n'
+        if fam == "userstats":
+            text += "namespace UnrealSteamEmu { bool RequestCurrentStats(); }\n\n"
         text += "\n".join(classes)
         text += "\nextern const ReFixIfaceEntry g_ReFixIfaceTable_%s[] = {\n" % fam
         text += "".join('    { "%s", %s },\n' % (s, e) for s, e in sorted(entries))

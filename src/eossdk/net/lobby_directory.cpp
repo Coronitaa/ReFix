@@ -78,6 +78,19 @@ void LobbyDirectory::SetLocalName(const std::string& name) {
     SteamBackend::Get().SetLocalIdentity(puid, name);
 }
 
+// Prefer the non-loopback sender endpoint when the advertised HostAddress is missing, loopback, or on another /16 subnet.
+static Endpoint ResolveReachableHostAddress(const Endpoint& advertised, const Endpoint& fromUdp) {
+    if (!fromUdp.Valid()) return advertised;
+    if (!advertised.Valid()) return fromUdp;
+    const uint32_t fromHost = _byteswap_ulong(fromUdp.Ipv4);
+    if ((fromHost >> 24) == 127) return advertised;
+    const uint32_t advHost = _byteswap_ulong(advertised.Ipv4);
+    if ((advHost >> 24) == 127 || (advHost & 0xFFFF0000u) != (fromHost & 0xFFFF0000u)) {
+        return fromUdp;
+    }
+    return advertised;
+}
+
 // Preserve verified UDP flags when Steam or announcements merge peer info.
 static void MergePeer(PeerRef& slot, const PeerRef& peer) {
     if (peer.SteamId) slot.SteamId = peer.SteamId;
@@ -626,6 +639,11 @@ void LobbyDirectory::MaintenanceLoop() {
     }
 }
 
+void LobbyDirectory::InjectDatagramForTest(const std::string& scope, const PeerRef& from, const uint8_t* data, size_t len) {
+    if (!scope.empty()) m_scope = scope;
+    OnDatagram(from, data, len);
+}
+
 // ---------------------------------------------------------------------------
 // Receive path. Everything below runs on the transport thread and treats the
 // datagram as untrusted input.
@@ -664,7 +682,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             record.LastSeenMs = NowMillis();
             if (from.Udp.Valid()) record.DiscoveredViaLan = true;
             if (from.SteamId != 0) record.DiscoveredViaSteam = true;
-            if (!record.HostAddress.Valid()) record.HostAddress = from.Udp;
+            record.HostAddress = ResolveReachableHostAddress(record.HostAddress, from.Udp);
             if (!record.OwnerSteamId) record.OwnerSteamId = from.SteamId;
             auto it = m_known.find(record.LobbyId);
             if (it != m_known.end()) {
@@ -822,7 +840,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             record.LastSeenMs = NowMillis();
             if (from.Udp.Valid()) record.DiscoveredViaLan = true;
             if (from.SteamId != 0) record.DiscoveredViaSteam = true;
-            if (!record.HostAddress.Valid()) record.HostAddress = from.Udp;
+            record.HostAddress = ResolveReachableHostAddress(record.HostAddress, from.Udp);
             if (!record.OwnerSteamId) record.OwnerSteamId = from.SteamId;
             std::lock_guard<std::mutex> lock(m_mutex);
             for (const auto& m : record.Members) {
@@ -891,7 +909,7 @@ void LobbyDirectory::OnDatagram(const PeerRef& from, const uint8_t* data, size_t
             record.LastSeenMs = NowMillis();
             if (from.Udp.Valid()) record.DiscoveredViaLan = true;
             if (from.SteamId != 0) record.DiscoveredViaSteam = true;
-            if (!record.HostAddress.Valid()) record.HostAddress = from.Udp;
+            record.HostAddress = ResolveReachableHostAddress(record.HostAddress, from.Udp);
             if (!record.OwnerSteamId) record.OwnerSteamId = from.SteamId;
             m_known[record.LobbyId] = record;
             PeerRef owner;

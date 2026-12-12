@@ -2,7 +2,7 @@ param(
     [string]$TargetDir = "",
     [string]$BinDir = "",
     [string]$ExeDir = "",
-    [string]$EngineType = "Unity",
+    [string]$EngineType = "",
     [string]$OnlineMode = "goldberg",
     [string]$PhotonAppId = "",
     [string]$PhotonRegion = "",
@@ -66,7 +66,7 @@ if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) {
             }
         }
         $script:storeType = if ($detectedProps.ContainsKey("STORE_TYPE")) { $detectedProps["STORE_TYPE"] } else { "steam" }
-        if ((-not $EngineType -or $EngineType -eq "Unity") -and $detectedProps["ENGINE_TYPE"]) {
+        if (-not $EngineType -and $detectedProps["ENGINE_TYPE"]) {
             $EngineType = $detectedProps["ENGINE_TYPE"]
             Write-Host "[AutoDetect] Engine Type: $EngineType"
         }
@@ -84,6 +84,7 @@ if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) {
         }
     }
 }
+if (-not $EngineType) { $EngineType = "Native" }
 
 # Free-to-play games (Brawlhalla) are in every Steam library and their own backend checks a Steam ticket for the
 # real AppID, so ReFix Online keeps the real AppID instead of masking it as 480. Offline lookup keeps 480.
@@ -662,42 +663,6 @@ function Test-HasSteamApi([string]$Dir, [string]$Pattern) {
     return [bool](Get-ChildItem -LiteralPath $Dir -Filter $Pattern -File -ErrorAction SilentlyContinue | Select-Object -First 1)
 }
 
-# For Unity games, discover dedicated Plugins folders (e.g. *_Data\Plugins\x86_64 or *_Data\Plugins)
-$unityPluginDirs = @()
-$unityDataDirs = Get-ChildItem -LiteralPath $TargetDir -Directory -Filter "*_Data" -Recurse -ErrorAction SilentlyContinue
-foreach ($uData in $unityDataDirs) {
-    $p64 = Join-Path $uData.FullName "Plugins\x86_64"
-    $pRoot = Join-Path $uData.FullName "Plugins"
-    if (Test-HasSteamApi $p64 "steam_api64*.dll") { $unityPluginDirs += $p64 }
-    elseif (Test-HasSteamApi $pRoot "steam_api64*.dll") { $unityPluginDirs += $pRoot }
-}
-
-$steamDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64.dll" -Recurse -ErrorAction SilentlyContinue
-foreach ($dll in $steamDlls) {
-    if ($pluginDirs -notcontains $dll.DirectoryName) { $pluginDirs += $dll.DirectoryName }
-}
-
-$valveDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64_valve.dll" -Recurse -ErrorAction SilentlyContinue
-foreach ($v in $valveDlls) {
-    if ($pluginDirs -notcontains $v.DirectoryName) { $pluginDirs += $v.DirectoryName }
-}
-
-# If Unity plugins directory was found, prioritize it and purge any stray proxy in the root folder ($ExeDir)
-if ($unityPluginDirs.Count -gt 0) {
-    foreach ($up in $unityPluginDirs) {
-        if ($pluginDirs -notcontains $up) { $pluginDirs += $up }
-    }
-    if ($pluginDirs.Count -gt 1 -and ($pluginDirs -contains $ExeDir)) {
-        $pluginDirs = @($pluginDirs | Where-Object { $_ -ne $ExeDir })
-        $straySteam = Join-Path $ExeDir "steam_api64.dll"
-        $strayValve = Join-Path $ExeDir "steam_api64_valve.dll"
-        if (Test-Path -LiteralPath $straySteam) { Remove-Item -LiteralPath $straySteam -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $strayValve) { Remove-Item -LiteralPath $strayValve -Force -ErrorAction SilentlyContinue }
-        Write-Host "  [OK] Cleaned stray steam_api64 DLLs from Unity root folder to prevent DLL shadowing" -ForegroundColor Green
-    }
-}
-
-# For Unreal Engine, also ensure ExeDir is in pluginDirs so steam_api64.dll is deployed beside the shipping executable
 # Track native Steam DLL presence before adding ExeDir fallbacks, ignoring ReFix's own dropped DLLs on re-deploys.
 function Test-HasNativeSteamInDir {
     param([string]$Dir, [string]$LiveName, [string]$OrigName)
@@ -716,6 +681,107 @@ function Test-HasNativeSteamInDir {
         }
         return $true
     } catch { return $true }
+}
+
+# Inspect PE import table so we don't confuse .rdata LoadLibrary strings with static IAT imports.
+function Test-PeImportsDll {
+    param([string]$ExePath, [string]$DllName)
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+        if ($bytes.Length -lt 0x100) { return $false }
+        $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
+        if ($peOff -lt 0 -or $peOff + 0x18 -gt $bytes.Length) { return $false }
+        if ([System.BitConverter]::ToUInt32($bytes, $peOff) -ne 0x00004550) { return $false }
+        $numSec = [System.BitConverter]::ToUInt16($bytes, $peOff + 6)
+        $optSize = [System.BitConverter]::ToUInt16($bytes, $peOff + 20)
+        $optOff = $peOff + 24
+        if ($optOff + $optSize -gt $bytes.Length) { return $false }
+        $magic = [System.BitConverter]::ToUInt16($bytes, $optOff)
+        $impDirOff = if ($magic -eq 0x20B) { $optOff + 112 + 8 } elseif ($magic -eq 0x10B) { $optOff + 96 + 8 } else { return $false }
+        if ($impDirOff + 8 -gt $optOff + $optSize) { return $false }
+        $impRva = [System.BitConverter]::ToUInt32($bytes, $impDirOff)
+        if ($impRva -eq 0) { return $false }
+        $secOff = $optOff + $optSize
+        $rvaToOff = {
+            param([uint32]$rva)
+            for ($s = 0; $s -lt $numSec; $s++) {
+                $o = $secOff + ($s * 40)
+                if ($o + 40 -gt $bytes.Length) { break }
+                $vSize = [System.BitConverter]::ToUInt32($bytes, $o + 8)
+                $vAddr = [System.BitConverter]::ToUInt32($bytes, $o + 12)
+                $rSize = [System.BitConverter]::ToUInt32($bytes, $o + 16)
+                $rPtr  = [System.BitConverter]::ToUInt32($bytes, $o + 20)
+                $span = [Math]::Max($vSize, $rSize)
+                if ($rva -ge $vAddr -and $rva -lt ($vAddr + $span)) {
+                    $filePos = $rPtr + ($rva - $vAddr)
+                    if ($filePos -lt $bytes.Length) { return [int]$filePos }
+                }
+            }
+            return -1
+        }
+        $descPos = & $rvaToOff $impRva
+        if ($descPos -lt 0) { return $false }
+        while ($descPos + 20 -le $bytes.Length) {
+            $nameRva = [System.BitConverter]::ToUInt32($bytes, $descPos + 12)
+            $ftRva   = [System.BitConverter]::ToUInt32($bytes, $descPos + 16)
+            if ($nameRva -eq 0 -and $ftRva -eq 0) { break }
+            if ($nameRva -ne 0) {
+                $namePos = & $rvaToOff $nameRva
+                if ($namePos -ge 0) {
+                    $endPos = $namePos
+                    while ($endPos -lt $bytes.Length -and $bytes[$endPos] -ne 0 -and ($endPos - $namePos) -lt 260) { $endPos++ }
+                    $impName = [System.Text.Encoding]::ASCII.GetString($bytes, $namePos, $endPos - $namePos)
+                    if ($impName -ieq $DllName) { return $true }
+                }
+            }
+            $descPos += 20
+        }
+    } catch {}
+    return $false
+}
+
+# Validate *_Data folders so unrelated *_Data directories in non-Unity games aren't treated as Unity plugins.
+$unityPluginDirs = @()
+$unityDataDirs = @(Get-ChildItem -LiteralPath $TargetDir -Directory -Filter "*_Data" -Recurse -ErrorAction SilentlyContinue | Where-Object {
+    (Test-Path -LiteralPath (Join-Path $_.FullName "globalgamemanagers")) -or
+    (Test-Path -LiteralPath (Join-Path $_.FullName "data.unity3d")) -or
+    (Test-Path -LiteralPath (Join-Path $_.FullName "Managed")) -or
+    (Test-Path -LiteralPath (Join-Path $_.FullName "il2cpp_data")) -or
+    (Test-Path -LiteralPath (Join-Path $_.Parent.FullName "UnityPlayer.dll"))
+})
+foreach ($uData in $unityDataDirs) {
+    $p64 = Join-Path $uData.FullName "Plugins\x86_64"
+    $pRoot = Join-Path $uData.FullName "Plugins"
+    if (Test-HasSteamApi $p64 "steam_api64*.dll") { $unityPluginDirs += $p64 }
+    elseif (Test-HasSteamApi $pRoot "steam_api64*.dll") { $unityPluginDirs += $pRoot }
+}
+
+$steamDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64.dll" -Recurse -ErrorAction SilentlyContinue
+foreach ($dll in $steamDlls) {
+    if ($pluginDirs -notcontains $dll.DirectoryName) { $pluginDirs += $dll.DirectoryName }
+}
+
+$valveDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64_valve.dll" -Recurse -ErrorAction SilentlyContinue
+foreach ($v in $valveDlls) {
+    if ($pluginDirs -notcontains $v.DirectoryName) { $pluginDirs += $v.DirectoryName }
+}
+
+# Only clean stray ReFix proxies from $ExeDir when this is genuinely Unity; preserve original DLLs if unbacked.
+if ($EngineType -eq "Unity" -and $unityPluginDirs.Count -gt 0) {
+    foreach ($up in $unityPluginDirs) {
+        if ($pluginDirs -notcontains $up) { $pluginDirs += $up }
+    }
+    if ($pluginDirs.Count -gt 1 -and ($pluginDirs -contains $ExeDir)) {
+        if (-not (Test-HasNativeSteamInDir $ExeDir "steam_api64.dll" "steam_api64_original.dll")) {
+            $pluginDirs = @($pluginDirs | Where-Object { $_ -ne $ExeDir })
+            $straySteam = Join-Path $ExeDir "steam_api64.dll"
+            $strayValve = Join-Path $ExeDir "steam_api64_valve.dll"
+            if (Test-Path -LiteralPath $straySteam) { Remove-Item -LiteralPath $straySteam -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $strayValve) { Remove-Item -LiteralPath $strayValve -Force -ErrorAction SilentlyContinue }
+            Write-Host "  [OK] Cleaned stray steam_api64 DLLs from Unity root folder to prevent DLL shadowing" -ForegroundColor Green
+        }
+    }
 }
 
 # x86 discovery: detect steam_api.dll (32-bit) locations
@@ -792,8 +858,13 @@ if ($isX86Game -eq $null) {
     $isX86Game = ($pluginDirs32.Count -gt 0 -and $pluginDirs.Count -eq 0)
 }
 
-if ($EngineType -eq "Unreal" -and (-not $isX86Game) -and ($pluginDirs -notcontains $ExeDir)) {
-    $pluginDirs += $ExeDir
+if ($EngineType -eq "Unreal" -and (-not $isX86Game)) {
+    $hasEngineSteamworks = ($pluginDirs | Where-Object { $_ -match '(?i)\\Engine\\Binaries\\ThirdParty\\Steamworks\\' } | Measure-Object).Count -gt 0
+    $primaryExe = if ($detectedProps -and $detectedProps["GAME_EXE_PATH"]) { $detectedProps["GAME_EXE_PATH"] } elseif ($candidateExes.Count -gt 0) { $candidateExes[0].FullName } else { "" }
+    $exeImportsSteam = $primaryExe -and (Test-PeImportsDll -ExePath $primaryExe -DllName "steam_api64.dll")
+    if (($pluginDirs -notcontains $ExeDir) -and ((-not $hasEngineSteamworks) -or $exeImportsSteam)) {
+        $pluginDirs += $ExeDir
+    }
 }
 if ($pluginDirs.Count -eq 0 -and $pluginDirs32.Count -eq 0) {
     if ($isX86Game) { $pluginDirs32 += $ExeDir } else { $pluginDirs += $ExeDir }
@@ -2464,6 +2535,31 @@ if ($isEacPresent) {
     $proxyWinhttpSize = 0
     if (Test-Path -LiteralPath $winhttpProxy) {
         $proxyWinhttpSize = (Get-Item -LiteralPath $winhttpProxy).Length
+    }
+
+    # Replace EAC launchers (start_protected_game.exe / EasyAntiCheat_EOS.exe) with ReFix's shim so the game launches directly
+    $eacBypassExe = Join-Path $ProductBinDir "refix_eac_bypass.exe"
+    if (-not (Test-Path -LiteralPath $eacBypassExe)) {
+        $eacBypassExe = Join-Path $BinDir "refix_eac_bypass.exe"
+    }
+    $eacLaunchers = @(Get-ChildItem -LiteralPath $TargetDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in @("start_protected_game.exe", "EasyAntiCheat_EOS.exe") })
+    if ($eacLaunchers.Count -gt 0 -and (Test-Path -LiteralPath $eacBypassExe)) {
+        foreach ($eacExe in $eacLaunchers) {
+            $origBackup = "$($eacExe.FullName).refix_orig"
+            $isAlreadyBypass = $false
+            try {
+                $bBytes = [System.IO.File]::ReadAllBytes($eacExe.FullName)
+                $bText = [System.Text.Encoding]::ASCII.GetString($bBytes)
+                if ($bText.Contains("REFIX_EAC_BYPASS")) { $isAlreadyBypass = $true }
+            } catch {}
+            if ((-not $isAlreadyBypass) -and (-not (Test-Path -LiteralPath $origBackup))) {
+                Copy-Item -LiteralPath $eacExe.FullName -Destination $origBackup -Force
+                Write-Host "  [OK] Backed up EAC launcher -> $($eacExe.Name).refix_orig" -ForegroundColor Green
+            }
+            Copy-Item -LiteralPath $eacBypassExe -Destination $eacExe.FullName -Force -ErrorAction Stop
+            Write-Host "  [OK] Deployed ReFix EAC bypass shim to $($eacExe.FullName)" -ForegroundColor Green
+        }
     }
 
     # Check if ReFix is already hooked through a native Steam or EOS SDK import

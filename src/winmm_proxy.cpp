@@ -751,14 +751,24 @@ static void LoadAndApplyConfig() {
             FindClose(hFind);
         }
 
-        // Unreal Engine Steamworks locations
-        std::string ueSteam = baseDir + "\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv157\\Win64";
-        if (GetFileAttributesA(ueSteam.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            SyncGoldbergFolder(ueSteam, playerName, finalSteamId, listenPort, customBroadcasts, language, finalAppId, dlcs);
-        }
-        std::string ueSteam153 = baseDir + "\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\Steamv153\\Win64";
-        if (GetFileAttributesA(ueSteam153.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            SyncGoldbergFolder(ueSteam153, playerName, finalSteamId, listenPort, customBroadcasts, language, finalAppId, dlcs);
+        // Unreal Engine Steamworks locations: enumerate Steamv* dynamically so newer SDKs (v161, v164, ...) stay synced
+        std::string swRoot = baseDir + "\\..\\..\\..\\Engine\\Binaries\\ThirdParty\\Steamworks\\";
+        WIN32_FIND_DATAA swFd{};
+        HANDLE hSw = FindFirstFileA((swRoot + "Steamv*").c_str(), &swFd);
+        if (hSw != INVALID_HANDLE_VALUE) {
+            do {
+                if (swFd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+#ifdef _WIN64
+                    std::string ueSteam = swRoot + swFd.cFileName + "\\Win64";
+#else
+                    std::string ueSteam = swRoot + swFd.cFileName + "\\Win32";
+#endif
+                    if (GetFileAttributesA(ueSteam.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                        SyncGoldbergFolder(ueSteam, playerName, finalSteamId, listenPort, customBroadcasts, language, finalAppId, dlcs);
+                    }
+                }
+            } while (FindNextFileA(hSw, &swFd));
+            FindClose(hSw);
         }
     }
 

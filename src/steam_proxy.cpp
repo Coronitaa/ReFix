@@ -4429,7 +4429,8 @@ static int Intercepted_SteamAPI_ISteamNetworkingUtils_GetRelayNetworkStatus(void
         g_pfn_Flat_GetRelayNetworkStatus(self, pDetails);
     }
     DWORD elapsed = (g_steamInitTick != 0) ? (GetTickCount() - g_steamInitTick) : 2000;
-    int avail = (elapsed >= 1500) ? k_eRelayAvail_Current : 2;
+    // In LAN mode, SDR relay availability is immediate instead of delaying 1500ms.
+    int avail = (!ReFix::NetworkModeManager::IsOnline() || elapsed >= 1500) ? k_eRelayAvail_Current : 2;
 
     if (pDetails) {
         auto* d = static_cast<ReFix_SteamRelayNetworkStatus_t*>(pDetails);
@@ -6235,6 +6236,7 @@ extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
     UnrealSteamEmu::FlushUserStats();
 #if REFIX_LAN_EDITION
     ReFixOverlay::Shutdown();   // after the stats flush, so the last achievements go up too
+    refix::overlay::saves::UninstallFileSystemHooks();
 #endif
     ReFixPhotonP2P::Shutdown();
     refix::playfab::Shutdown();
@@ -6393,11 +6395,29 @@ extern "C" __declspec(dllexport) void* SteamAPI_SteamUser_v021() {
 }
 
 extern "C" __declspec(dllexport) void* SteamAPI_SteamUser_v022() {
+    if (!ReFix::NetworkModeManager::IsOnline()) {
+        return UnrealSteamEmu::GetGenericInterface("SteamUser022");
+    }
+    if (EnsureOriginal()) {
+        typedef void* (*fn_t)();
+        static fn_t pfn = nullptr;
+        if (!pfn && g_hOriginalDll) pfn = (fn_t)GetProcAddress(g_hOriginalDll, "SteamAPI_SteamUser_v022");
+        if (pfn) return pfn();
+    }
     auto provider = ReFix::ProviderFactory::GetSteamProvider();
     return provider ? provider->GetSteamUser() : nullptr;
 }
 
 extern "C" __declspec(dllexport) void* SteamAPI_SteamUser_v023() {
+    if (!ReFix::NetworkModeManager::IsOnline()) {
+        return UnrealSteamEmu::GetGenericInterface("SteamUser023");
+    }
+    if (EnsureOriginal()) {
+        typedef void* (*fn_t)();
+        static fn_t pfn = nullptr;
+        if (!pfn && g_hOriginalDll) pfn = (fn_t)GetProcAddress(g_hOriginalDll, "SteamAPI_SteamUser_v023");
+        if (pfn) return pfn();
+    }
     auto provider = ReFix::ProviderFactory::GetSteamProvider();
     return provider ? provider->GetSteamUser() : nullptr;
 }
@@ -6475,7 +6495,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamGenericInt
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUser(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamUser();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamUser021");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6488,7 +6508,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUser(void*
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamFriends(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamFriends();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamFriends017");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6501,7 +6521,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamFriends(vo
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUtils(void* self, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamUtils();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamUtils010");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, const char*);
@@ -6514,7 +6534,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUtils(void
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmaking(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamMatchmaking();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamMatchMaking009");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6527,7 +6547,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmakin
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmakingServers(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamMatchmakingServers();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamMatchMakingServers002");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6540,7 +6560,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmakin
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamApps(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamApps();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "STEAMAPPS_INTERFACE_VERSION008");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6553,7 +6573,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamApps(void*
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamNetworking(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamNetworking();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamNetworking006");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -7410,6 +7430,7 @@ static FARPROC LookupLanExport(const char* name) {
         { "SteamAPI_ISteamFriends_ClearRichPresence", (FARPROC)SteamAPI_ISteamFriends_ClearRichPresence },
         { "SteamAPI_ISteamUser_GetSteamID", (FARPROC)SteamAPI_ISteamUser_GetSteamID },
         { "SteamAPI_ISteamUser_BLoggedOn", (FARPROC)SteamAPI_ISteamUser_BLoggedOn },
+        { "SteamAPI_ISteamUser_GetAuthSessionTicket", (FARPROC)SteamAPI_ISteamUser_GetAuthSessionTicket },
         { "SteamAPI_ISteamUtils_GetImageSize", (FARPROC)SteamAPI_ISteamUtils_GetImageSize },
         { "SteamAPI_ISteamUtils_GetImageRGBA", (FARPROC)SteamAPI_ISteamUtils_GetImageRGBA },
         { "SteamAPI_ISteamUserStats_RequestCurrentStats", (FARPROC)SteamAPI_ISteamUserStats_RequestCurrentStats },

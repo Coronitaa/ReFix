@@ -83,6 +83,10 @@ echo [*] Building refix_steamhost64.exe (Steam online services helper)...
 cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fobuild\ src\steam_link\steam_host.cpp /Febuild\refix_steamhost64.exe /link /SUBSYSTEM:WINDOWS
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling refix_steamhost64.exe & exit /b 1 )
 
+echo [*] Building refix_eac_bypass.exe (EAC launcher shim)...
+cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fobuild\ tools\eac_bypass\main.cpp /Febuild\refix_eac_bypass.exe user32.lib /link /SUBSYSTEM:WINDOWS
+if %ERRORLEVEL% neq 0 ( echo [!] Error compiling refix_eac_bypass.exe & exit /b 1 )
+
 echo.
 echo ====================================================================
 echo [OK] All ReFix DLL proxies successfully built in build\
@@ -116,6 +120,10 @@ if exist bin\ (
     )
     copy /Y build\steam_api64.dll bin\lan\steam_api64.dll >nul
     copy /Y build\refix_steamhost64.exe bin\lan\refix_steamhost64.exe >nul
+    copy /Y build\refix_eac_bypass.exe bin\refix_eac_bypass.exe >nul
+    copy /Y build\refix_eac_bypass.exe bin\lan\refix_eac_bypass.exe >nul
+    if exist bin\lan_offline copy /Y build\refix_eac_bypass.exe bin\lan_offline\refix_eac_bypass.exe >nul
+    if exist bin\online copy /Y build\refix_eac_bypass.exe bin\online\refix_eac_bypass.exe >nul
     copy /Y build\steam_api64.dll bin\steam_api64.dll >nul
     echo [OK] Synchronized ReFix LAN binaries to bin\lan\ ^(ReFix Online: run build_online.bat^)
 )
@@ -159,6 +167,32 @@ cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Itests /Fobuild\ tests\test_enet_f
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_enet_frag.exe & exit /b 1 )
 bin\test_enet_frag.exe
 if %ERRORLEVEL% neq 0 ( echo [!] test_enet_frag failed & exit /b 1 )
+echo [*] Building test_module_dedupe.exe ^(Multi-DLL EAT redirection^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /DBUILD_DEDUPE_TEST_DLL /LD /Fobuild\ tests\test_module_dedupe.cpp src\refix_module_dedupe.cpp /Febuild\test_dedupe_dll.dll
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_dedupe_dll.dll & exit /b 1 )
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Fobuild\ tests\test_module_dedupe.cpp /Febin\test_module_dedupe.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_module_dedupe.exe & exit /b 1 )
+bin\test_module_dedupe.exe
+if %ERRORLEVEL% neq 0 ( echo [!] test_module_dedupe failed & exit /b 1 )
+echo [*] Building test_radmin_vpn_and_eos.exe ^(Radmin 26/8, CustomBroadcasts, EOSSDK^)...
+if not exist build\test_radmin_obj mkdir build\test_radmin_obj
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Isrc\lan_core /Isrc\eossdk /Isrc\include /Isrc\include\steam /Fobuild\test_radmin_obj\ tests\test_radmin_vpn_and_eos.cpp src\lan_core\refix_lan_firewall.cpp src\lan_core\refix_lan_transport.cpp src\eossdk\core\refix_common.cpp src\eossdk\core\refix_config.cpp src\eossdk\core\refix_log.cpp src\eossdk\core\refix_hash.cpp src\eossdk\core\eos_ids.cpp src\eossdk\core\eos_identity.cpp src\eossdk\core\eos_dispatch.cpp src\eossdk\core\lobby_model.cpp src\eossdk\core\eos_online.cpp src\eossdk\net\refix_transport.cpp src\eossdk\net\lobby_directory.cpp src\eossdk\net\steam_backend.cpp /Febin\test_radmin_vpn_and_eos.exe ws2_32.lib iphlpapi.lib advapi32.lib user32.lib version.lib
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_radmin_vpn_and_eos.exe & exit /b 1 )
+bin\test_radmin_vpn_and_eos.exe
+if %ERRORLEVEL% neq 0 ( echo [!] test_radmin_vpn_and_eos failed & exit /b 1 )
+echo [*] Building test_unity_steam_abi.exe ^(Steam readiness and versioned ABI^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Isrc\include /Isrc\include\steam /Fobuild\ tests\test_unity_steam_abi.cpp /Febin\test_unity_steam_abi.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_unity_steam_abi.exe & exit /b 1 )
+bin\test_unity_steam_abi.exe build\steam_api64.dll
+if %ERRORLEVEL% neq 0 ( echo [!] test_unity_steam_abi failed & exit /b 1 )
+echo [*] Building test_ue_lobby_and_rfxs.exe ^(UE lobby, PumpRfxsConnections, Sockets^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Isrc\include /Isrc\include\steam /Fobuild\ tests\test_ue_lobby_and_rfxs.cpp /Febin\test_ue_lobby_and_rfxs.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_ue_lobby_and_rfxs.exe & exit /b 1 )
+bin\test_ue_lobby_and_rfxs.exe build\steam_api64.dll
+if %ERRORLEVEL% neq 0 ( echo [!] test_ue_lobby_and_rfxs failed & exit /b 1 )
+echo [*] Running test_deploy_eac.ps1 ^(Engine detection, EAC shim, deploy/uninstall^)...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_deploy_eac.ps1
+if %ERRORLEVEL% neq 0 ( echo [!] test_deploy_eac.ps1 failed & exit /b 1 )
 echo [*] Building refix_style_lab.exe ^(overlay style designer^)...
 cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tools\style_lab.cpp src\overlay\blu_license.cpp src\overlay\overlay_theme.cpp src\overlay\overlay_decor.cpp src\overlay\overlay_appearance.cpp src\overlay\overlay_color_presets.cpp src\overlay\styles\*.cpp src\imgui\imgui.cpp src\imgui\imgui_draw.cpp src\imgui\imgui_widgets.cpp src\imgui\imgui_tables.cpp src\imgui\imgui_impl_win32.cpp src\imgui\imgui_impl_dx11.cpp /Febin\refix_style_lab.exe /link user32.lib gdi32.lib shell32.lib ole32.lib dwmapi.lib imm32.lib d3d11.lib d3dcompiler.lib dxgi.lib
 if %ERRORLEVEL% neq 0 ( echo [!] Error building refix_style_lab.exe & exit /b 1 )

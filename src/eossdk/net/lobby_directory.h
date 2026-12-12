@@ -106,6 +106,7 @@ public:
                         uint8_t channel, const void* data, size_t len);
 
     Endpoint    LocalEndpoint() const { return Transport::Get().LocalEndpoint(); }
+    void        InjectDatagramForTest(const std::string& scope, const PeerRef& from, const uint8_t* data, size_t len);
 
 private:
     LobbyDirectory() = default;
