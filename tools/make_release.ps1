@@ -41,7 +41,7 @@ function Copy-Into([string]$relative) {
 }
 
 # Entry points
-foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "DLC_Unlocker.bat", "ReFix.ini", "LICENSE") { Copy-Into $f }
+foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "Import_DLCs.bat", "ReFix.ini", "LICENSE") { Copy-Into $f }
 
 # Game mods AutoDeploy installs from the catalog without downloading them
 Get-ChildItem -LiteralPath (Join-Path $repo "refix_mods") -File | Where-Object { $_.Extension -in ".tsv", ".rfmod" } |
@@ -56,6 +56,11 @@ Get-ChildItem -LiteralPath $bin -File | Where-Object {
 # Product folders: ReFix LAN, ReFix Online, the legacy x86 fallback and the deploy tools
 foreach ($d in "lan", "lan_offline", "online", "goldberg", "valve", "bepinex", "tools") {
     if (Test-Path -LiteralPath (Join-Path $bin $d)) { Copy-Into ("bin\" + $d) }
+}
+# Do not bundle SmokeAPI or XStoreUnlocker binaries; AutoDeploy and Import_DLCs download/update them live from GitHub.
+foreach ($dlTool in "SmokeAPI", "XStoreUnlocker") {
+    $dlToolOut = Join-Path $OutDir ("bin\tools\" + $dlTool)
+    if (Test-Path -LiteralPath $dlToolOut) { Remove-Item -LiteralPath $dlToolOut -Recurse -Force }
 }
 
 # Never ship per-machine state: logs, identities or AppID files written by local runs or tests.

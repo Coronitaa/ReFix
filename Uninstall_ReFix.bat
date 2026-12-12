@@ -149,12 +149,23 @@ for /f "delims=" %%S in ('dir /s /b "%TARGET_DIR%\*.steamstub.exe" "%TARGET_DIR%
     echo [OK] Restored original SteamStub executable in "%%~dpS"
 )
 
-:: 6. Remove ReFix proxies, DLC unlocker files, and artifacts
+:: 6. Remove ReFix proxies, Import DLCs files, and artifacts
 :: winmm.dll / winhttp.dll / steam_api*.dll only when they are ReFix's: earlier steps put the game's own ones back.
+for /f "delims=" %%X in ('dir /s /b "%TARGET_DIR%\XGameRuntime_o.dll" 2^>nul') do (
+    if exist "%%~dpX.refix_xstore_sys32" (
+        if exist "%%~dpXXGameRuntime.dll" del /f /q "%%~dpXXGameRuntime.dll"
+        del /f /q "%%X"
+        del /f /q "%%~dpX.refix_xstore_sys32"
+        echo [OK] Removed XStoreUnlocker runtime from "%%~dpX"
+    ) else (
+        if exist "%%~dpXXGameRuntime.dll" del /f /q "%%~dpXXGameRuntime.dll"
+        move /y "%%X" "%%~dpXXGameRuntime.dll" >nul && echo [OK] Restored original XGameRuntime.dll in "%%~dpX"
+    )
+)
 for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\winmm.dll" "%TARGET_DIR%\winhttp.dll" "%TARGET_DIR%\steam_api64.dll" "%TARGET_DIR%\steam_api.dll" "%TARGET_DIR%\EOSSDK-Win64-Shipping.dll" 2^>nul') do (
     findstr /m /c:"ReFix" "%%F" >nul 2>&1 && del /f /q "%%F" && echo [OK] Removed ReFix file: %%F
 )
-for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\doorstop_config.ini" "%TARGET_DIR%\Kirigiri.ini" "%TARGET_DIR%\ReFix.ini" "%TARGET_DIR%\ReFix.log" "%TARGET_DIR%\ReFixFusionShared.log" "%TARGET_DIR%\refix_steamlink64.dll" "%TARGET_DIR%\refix_steamlink.dll" "%TARGET_DIR%\refix_steamhost64.exe" "%TARGET_DIR%\refix_steamhost.exe" "%TARGET_DIR%\refixmod.exe" "%TARGET_DIR%\steam_appid.txt" "%TARGET_DIR%\local_save.txt" "%TARGET_DIR%\steam_interfaces.txt" "%TARGET_DIR%\add_steam_shortcut.ps1" "%TARGET_DIR%\add_steam_shortcut.py" "%TARGET_DIR%\Install_ReFix_Steam_Shortcut.bat" "%TARGET_DIR%\Configure_LAN_Firewall.bat" "%TARGET_DIR%\Configurar_Firewall_LAN.bat" "%TARGET_DIR%\cream_api.ini" "%TARGET_DIR%\SmokeAPI.config.json" "%TARGET_DIR%\SmokeAPI.json" "%TARGET_DIR%\SmokeAPI.log" "%TARGET_DIR%\SmokeAPI.cache.json" 2^>nul') do (
+for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\doorstop_config.ini" "%TARGET_DIR%\Kirigiri.ini" "%TARGET_DIR%\ReFix.ini" "%TARGET_DIR%\ReFix.log" "%TARGET_DIR%\ReFixFusionShared.log" "%TARGET_DIR%\refix_steamlink64.dll" "%TARGET_DIR%\refix_steamlink.dll" "%TARGET_DIR%\refix_steamhost64.exe" "%TARGET_DIR%\refix_steamhost.exe" "%TARGET_DIR%\refixmod.exe" "%TARGET_DIR%\steam_appid.txt" "%TARGET_DIR%\local_save.txt" "%TARGET_DIR%\steam_interfaces.txt" "%TARGET_DIR%\add_steam_shortcut.ps1" "%TARGET_DIR%\add_steam_shortcut.py" "%TARGET_DIR%\Install_ReFix_Steam_Shortcut.bat" "%TARGET_DIR%\Configure_LAN_Firewall.bat" "%TARGET_DIR%\Configurar_Firewall_LAN.bat" "%TARGET_DIR%\cream_api.ini" "%TARGET_DIR%\SmokeAPI.config.json" "%TARGET_DIR%\SmokeAPI.json" "%TARGET_DIR%\SmokeAPI.log" "%TARGET_DIR%\SmokeAPI.cache.json" "%TARGET_DIR%\smoke.config.zon" "%TARGET_DIR%\smoke.log.jsonl" "%TARGET_DIR%\xstore_unlocker.ini" "%TARGET_DIR%\xstore_unlocker.log" 2^>nul') do (
     del /f /q "%%F"
     echo [OK] Removed ReFix file: %%F
 )

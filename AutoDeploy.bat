@@ -348,12 +348,18 @@ set "FIREWALL_AUTO_APPLY=false"
 :: ====================================================================
 echo:
 echo ====================================================================
-echo               DLC Unlock Configuration
+echo               Import DLCs Configuration
 echo ====================================================================
 echo:
-echo  [1] Unlock ALL DLCs (Universal auto-unlock mode)
-echo  [2] Unlock NO DLCs (Lock all DLCs)
-echo  [3] Choose specific DLCs (Steam Store catalog or manual IDs)
+echo  [NOTE] Only declare/import DLCs that you have legally purchased and own.
+echo  [DISCLAIMER] This option only exists to declare legally owned DLCs for
+echo  local/offline compatibility. Corøna's Studios does not endorse piracy or
+echo  take responsibility for misuse or unauthorized DLC declarations; users
+echo  are solely responsible for complying with applicable laws and platform terms.
+echo:
+echo  [1] Import ALL DLCs (Declare all DLCs)
+echo  [2] Import NO DLCs (None)
+echo  [3] Choose specific DLCs to import (Steam Store catalog or manual IDs)
 echo:
 set "DLC_CHOICE=1"
 if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "DLC_CHOICE=Select Option [1-3] (Default: 1): "

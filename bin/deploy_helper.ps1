@@ -51,6 +51,9 @@ if ($BinDir -and (Test-Path -LiteralPath $BinDir)) { $BinDir = (Resolve-Path -Li
 if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) { $TargetDir = (Resolve-Path -LiteralPath $TargetDir).Path }
 if ($ExeDir -and (Test-Path -LiteralPath $ExeDir)) { $ExeDir = (Resolve-Path -LiteralPath $ExeDir).Path }
 
+$ensureDlcToolsScript = Join-Path $PSScriptRoot "ensure_dlc_tools.ps1"
+if (Test-Path -LiteralPath $ensureDlcToolsScript) { . $ensureDlcToolsScript }
+
 # Smart game detection fallback: if EngineType, RealAppId, ExeDir or GameName were omitted or default, detect them dynamically
 if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) {
     $detectorScript = Join-Path $BinDir "detect_game.ps1"
@@ -3020,6 +3023,24 @@ if ("$PortableRuntime".Trim() -match '^(?i:n|no|false|0|off)$') {
 }
 
 Install-GameMods
+
+# Keep SmokeAPI updated from GitHub, or deploy XStoreUnlocker for Microsoft Store / XGameRuntime games.
+try {
+    $isXGame = ($script:storeType -eq "msstore") -or ((Get-Command Test-UsesXGameRuntime -ErrorAction SilentlyContinue) -and (Test-UsesXGameRuntime -TargetDir $TargetDir))
+    if ($isXGame -and (Get-Command Install-XStoreUnlocker -ErrorAction SilentlyContinue)) {
+        if ("$DLCMode".ToLower() -ne "none") {
+            $xDirs = @($ExeDir)
+            if ($TargetDir -and $TargetDir -ne $ExeDir -and (Test-Path -LiteralPath (Join-Path $TargetDir "XGameRuntime.dll"))) {
+                $xDirs += $TargetDir
+            }
+            Install-XStoreUnlocker -TargetDirs $xDirs -BinDir $BinDir -DLCMode $DLCMode | Out-Null
+        }
+    } elseif (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue) {
+        Ensure-DlcTool -Tool "smoke" -BinDir $BinDir | Out-Null
+    }
+} catch {
+    Write-Host "  [NOTICE] DLC runtime update skipped: $_" -ForegroundColor Yellow
+}
 
 $verifySuccess = Verify-ReFixDeployment `
     -TargetDir $TargetDir `

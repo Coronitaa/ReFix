@@ -68,6 +68,7 @@ std::atomic<int> g_openStoreCalls{ 0 };
 std::atomic<int> g_openStoreRootCalls{ 0 };
 std::atomic<int> g_enumRootCalls{ 0 };
 std::atomic<int> g_enumInjectCount{ 0 };
+std::atomic<int> g_chainHookHits{ 0 };
 
 std::string ToLowerAscii(std::string s) {
     for (char& c : s) {
@@ -143,6 +144,70 @@ std::string MakeSyntheticJwt(const std::string& entityId, uint64_t steamId) {
     return Base64UrlEncode(hdr) + "." + Base64UrlEncode(payload) + "." + Base64UrlEncode(sig);
 }
 
+std::string ExtractJsonStringField(const std::string& body, const char* key) {
+    if (!key || !*key) return "";
+    std::string needle = std::string("\"") + key + "\"";
+    size_t pos = body.find(needle);
+    while (pos != std::string::npos) {
+        size_t colon = body.find(':', pos + needle.size());
+        if (colon == std::string::npos) break;
+        size_t i = colon + 1;
+        while (i < body.size() && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) ++i;
+        if (i < body.size() && body[i] == '"') {
+            ++i;
+            std::string val;
+            while (i < body.size() && body[i] != '"') {
+                if (body[i] == '\\' && i + 1 < body.size()) ++i;
+                val.push_back(body[i++]);
+            }
+            return val;
+        }
+        pos = body.find(needle, pos + needle.size());
+    }
+    return "";
+}
+
+uint64_t ResolveSteamIdFromJson(const std::string& body, uint64_t fallbackSid) {
+    static const char* kKeys[] = {
+        "PlayFabId", "playfabId", "MasterPlayerAccountId", "masterPlayerAccountId",
+        "Id", "id", "TargetId", "targetId", "UserId", "userId", "PlayerId", "playerId"
+    };
+    for (const char* k : kKeys) {
+        std::string v = ExtractJsonStringField(body, k);
+        if (!v.empty()) {
+            uint64_t parsed = SteamIdFromEntityId(v.c_str());
+            if (parsed >= 0x0110000100000000ULL) return parsed;
+        }
+    }
+    // Fallback for anonymous C# FunctionParameter payloads passing a 16-hex PlayFab EntityId under any key
+    for (size_t i = 0; i + 16 <= body.size(); ++i) {
+        if ((i == 0 || body[i - 1] == '"') &&
+            _strnicmp(body.c_str() + i, "01100001", 8) == 0 &&
+            (i + 16 == body.size() || body[i + 16] == '"')) {
+            uint64_t parsed = SteamIdFromEntityId(body.substr(i, 16).c_str());
+            if (parsed >= 0x0110000100000000ULL) return parsed;
+        }
+    }
+    return fallbackSid;
+}
+
+std::string ResolvePersonaForSteamId(uint64_t targetSid, uint64_t localSid, const std::string& localPersona) {
+    if (targetSid == localSid || targetSid == 0) return localPersona.empty() ? "Player" : localPersona;
+    const char* name = UnrealSteamEmu::GetFriendPersonaName(targetSid);
+    if (name && name[0] && strcmp(name, "[unknown]") != 0) return name;
+    return "Player_" + std::to_string(targetSid & 0xFFFFULL);
+}
+
+std::string MakeEntityProfileJson(const std::string& entId, const std::string& dispName) {
+    const std::string escDisp = JsonEscape(dispName);
+    const std::string escEnt = JsonEscape(entId);
+    return "{\"Entity\":{\"Id\":\"" + escEnt + "\",\"Type\":\"title_player_account\"},"
+           "\"DisplayName\":\"" + escDisp + "\",\"Language\":\"en\",\"VersionNumber\":1,"
+           "\"Lineage\":{\"MasterPlayerAccountId\":\"" + escEnt + "\",\"TitlePlayerAccountId\":\"" + escEnt +
+           "\",\"NamespaceId\":\"0000000000000000\",\"TitleId\":\"475A1\"},"
+           "\"Statistics\":{},\"Objects\":{},\"Files\":{},\"Permissions\":[],\"ExperimentVariants\":[]}";
+}
+
 std::string BuildPlayFabRestResponse(const std::string& path, const std::string& body) {
     uint64_t sid = 0;
     std::string persona;
@@ -174,6 +239,37 @@ std::string BuildPlayFabRestResponse(const std::string& path, const std::string&
             R"({"code":200,"status":"OK","data":{"EntityToken":"%s","TokenExpiration":"2099-12-31T23:59:59Z","Entity":{"Id":"%s","Type":"title_player_account","TypeString":"title_player_account"}}})",
             jwt.c_str(), entId.c_str());
         return buf;
+    }
+
+    if (lowPath.find("/profile/getprofiles") != std::string::npos) {
+        const uint64_t targetSid = ResolveSteamIdFromJson(body, sid);
+        const std::string targetEnt = EntityIdFromSteamId(targetSid);
+        const std::string targetName = ResolvePersonaForSteamId(targetSid, sid, persona);
+        return "{\"code\":200,\"status\":\"OK\",\"data\":{\"Profiles\":[" + MakeEntityProfileJson(targetEnt, targetName) + "]}}";
+    }
+
+    if (lowPath.find("/profile/getprofile") != std::string::npos) {
+        const uint64_t targetSid = ResolveSteamIdFromJson(body, sid);
+        const std::string targetEnt = EntityIdFromSteamId(targetSid);
+        const std::string targetName = ResolvePersonaForSteamId(targetSid, sid, persona);
+        return "{\"code\":200,\"status\":\"OK\",\"data\":{\"Profile\":" + MakeEntityProfileJson(targetEnt, targetName) + "}}";
+    }
+
+    if (lowPath.find("/client/executecloudscript") != std::string::npos || lowPath.find("/cloudscript/") != std::string::npos) {
+        const std::string fn = ExtractJsonStringField(body, "FunctionName");
+        const std::string fnLow = ToLowerAscii(fn);
+        std::string fnRes = "{}";
+        if (fnLow == "get_platform_id") {
+            const uint64_t targetSid = ResolveSteamIdFromJson(body, sid);
+            fnRes = "{\"Platform\":\"Steam\",\"Id\":\"" + std::to_string((unsigned long long)targetSid) + "\"}";
+        } else if (fnLow == "get_blocked_users") {
+            fnRes = "{\"Data\":{\"DataVersion\":1}}";
+        } else if (fnLow == "set_game_network_cross_play") {
+            fnRes = "{\"worldCode\":\"RFX001\"}";
+        }
+        return "{\"code\":200,\"status\":\"OK\",\"data\":{\"FunctionName\":\"" + JsonEscape(fn) +
+               "\",\"Revision\":1,\"FunctionResult\":" + fnRes +
+               ",\"ExecutionTimeSeconds\":0.001,\"ProcessorTimeSeconds\":0.001,\"MemoryConsumedBytes\":1024,\"APIRequestsIssued\":0,\"HttpRequestsIssued\":0}}";
     }
 
     if (lowPath.find("qosservers") != std::string::npos) {
@@ -505,9 +601,10 @@ void HandleHttpsClient(SOCKET s) {
         static int s_tlsFailLogs = 0;
         if (s_tlsFailLogs < 10) {
             ++s_tlsFailLogs;
-            ReFixLog("[PlayFab-HTTP] TLS handshake incomplete (sec=0x%08lx, recv=%d, hasCtx=%d, buf=%zu, early=%d, sysRoot=%d, openRoot=%d, inject=%d)",
+            ReFixLog("[PlayFab-HTTP] TLS handshake incomplete (sec=0x%08lx, recv=%d, hasCtx=%d, buf=%zu, early=%d, sysRoot=%d, openStore=%d, openRoot=%d, inject=%d, chain=%d)",
                      (unsigned long)lastTlsErr, lastRecvErr, hasCtx ? 1 : 0, inBuf.size(),
-                     g_earlyCalls.load(), g_openSysRootCalls.load(), g_openStoreRootCalls.load(), g_enumInjectCount.load());
+                     g_earlyCalls.load(), g_openSysRootCalls.load(), g_openStoreCalls.load(),
+                     g_openStoreRootCalls.load(), g_enumInjectCount.load(), g_chainHookHits.load());
         }
     }
 
@@ -685,6 +782,78 @@ BOOL WINAPI HookCertCloseStore(HCERTSTORE hCertStore, DWORD dwFlags) {
         g_rootStores.erase(hCertStore);
     }
     return TrueCertCloseStore(hCertStore, dwFlags);
+}
+
+bool IsLoopbackPlayFabCert(PCCERT_CONTEXT cert) {
+    if (!cert || !g_serverCert || !g_certReady.load(std::memory_order_acquire)) return false;
+    return cert->cbCertEncoded == g_serverCert->cbCertEncoded &&
+           memcmp(cert->pbCertEncoded, g_serverCert->pbCertEncoded, cert->cbCertEncoded) == 0;
+}
+
+bool ChainContainsLoopbackPlayFabCert(PCCERT_CHAIN_CONTEXT chain) {
+    if (!chain || !g_serverCert || !g_certReady.load(std::memory_order_acquire)) return false;
+    for (DWORD i = 0; i < chain->cChain; ++i) {
+        PCERT_SIMPLE_CHAIN sc = chain->rgpChain ? chain->rgpChain[i] : nullptr;
+        if (!sc) continue;
+        for (DWORD j = 0; j < sc->cElement; ++j) {
+            PCERT_CHAIN_ELEMENT el = sc->rgpElement ? sc->rgpElement[j] : nullptr;
+            if (el && IsLoopbackPlayFabCert(el->pCertContext)) return true;
+        }
+    }
+    return false;
+}
+
+void ClearChainErrors(PCERT_CHAIN_CONTEXT chain) {
+    if (!chain) return;
+    chain->TrustStatus.dwErrorStatus = CERT_TRUST_NO_ERROR;
+    for (DWORD i = 0; i < chain->cChain; ++i) {
+        PCERT_SIMPLE_CHAIN sc = chain->rgpChain ? chain->rgpChain[i] : nullptr;
+        if (!sc) continue;
+        sc->TrustStatus.dwErrorStatus = CERT_TRUST_NO_ERROR;
+        for (DWORD j = 0; j < sc->cElement; ++j) {
+            PCERT_CHAIN_ELEMENT el = sc->rgpElement ? sc->rgpElement[j] : nullptr;
+            if (el) el->TrustStatus.dwErrorStatus = CERT_TRUST_NO_ERROR;
+        }
+    }
+}
+
+decltype(&CertGetCertificateChain) TrueCertGetCertificateChain = nullptr;
+decltype(&CertVerifyCertificateChainPolicy) TrueCertVerifyCertificateChainPolicy = nullptr;
+
+BOOL WINAPI HookCertGetCertificateChain(
+    HCERTCHAINENGINE hChainEngine, PCCERT_CONTEXT pCertContext, LPFILETIME pTime,
+    HCERTSTORE hAdditionalStore, PCERT_CHAIN_PARA pChainPara, DWORD dwFlags,
+    LPVOID pvReserved, PCCERT_CHAIN_CONTEXT* ppChainContext) {
+    BOOL ok = TrueCertGetCertificateChain(hChainEngine, pCertContext, pTime, hAdditionalStore, pChainPara, dwFlags, pvReserved, ppChainContext);
+    if (ok && ppChainContext && *ppChainContext && IsLoopbackPlayFabCert(pCertContext)) {
+        ClearChainErrors(const_cast<PCERT_CHAIN_CONTEXT>(*ppChainContext));
+        g_chainHookHits.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ok;
+}
+
+BOOL WINAPI HookCertVerifyCertificateChainPolicy(
+    LPCSTR pszPolicyOID, PCCERT_CHAIN_CONTEXT pChainContext,
+    PCERT_CHAIN_POLICY_PARA pPolicyPara, PCERT_CHAIN_POLICY_STATUS pPolicyStatus) {
+    BOOL ok = TrueCertVerifyCertificateChainPolicy(pszPolicyOID, pChainContext, pPolicyPara, pPolicyStatus);
+    if (pPolicyStatus && ChainContainsLoopbackPlayFabCert(pChainContext)) {
+        bool hostAllowed = true;
+        if (pszPolicyOID == CERT_CHAIN_POLICY_SSL && pPolicyPara && pPolicyPara->pvExtraPolicyPara) {
+            const auto* ssl = (const SSL_EXTRA_CERT_CHAIN_POLICY_PARA*)pPolicyPara->pvExtraPolicyPara;
+            if (ssl->cbSize >= sizeof(SSL_EXTRA_CERT_CHAIN_POLICY_PARA) && ssl->pwszServerName && ssl->pwszServerName[0]) {
+                std::string srv = WideToUtf8(ssl->pwszServerName);
+                hostAllowed = IsPlayFabHostInternal(srv.c_str());
+            }
+        }
+        if (hostAllowed) {
+            pPolicyStatus->dwError = 0;
+            pPolicyStatus->lChainIndex = -1;
+            pPolicyStatus->lElementIndex = -1;
+            g_chainHookHits.fetch_add(1, std::memory_order_relaxed);
+            return TRUE;
+        }
+    }
+    return ok;
 }
 
 // Routes *.playfabapi.com via virtual 127.81.0.1 to loopback TLS when SteamP2PHook is inactive.
@@ -933,6 +1102,8 @@ void InstallCryptoHooks() {
         InstallHook(g_sec.hCrypt, "CertOpenStore", (void*)&HookCertOpenStore, (void**)&TrueCertOpenStore);
         InstallHook(g_sec.hCrypt, "CertEnumCertificatesInStore", (void*)&HookCertEnumCertificatesInStore, (void**)&TrueCertEnumCertificatesInStore);
         InstallHook(g_sec.hCrypt, "CertCloseStore", (void*)&HookCertCloseStore, (void**)&TrueCertCloseStore);
+        InstallHook(g_sec.hCrypt, "CertGetCertificateChain", (void*)&HookCertGetCertificateChain, (void**)&TrueCertGetCertificateChain);
+        InstallHook(g_sec.hCrypt, "CertVerifyCertificateChainPolicy", (void*)&HookCertVerifyCertificateChainPolicy, (void**)&TrueCertVerifyCertificateChainPolicy);
     }
     g_cryptoInstalled.store(true, std::memory_order_release);
 }

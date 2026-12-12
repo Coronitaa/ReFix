@@ -1,14 +1,19 @@
 @echo off
 chcp 65001 >nul
 setlocal disabledelayedexpansion
-title ReFix - Universal DLC Unlocker v1.2 (BLUESTAR Engine)
+title ReFix - Import DLCs v1.2 (BLUESTAR Engine)
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 set "BIN_DIR=%SCRIPT_DIR%\bin"
 
 echo ====================================================================
-echo             ReFix - Universal DLC Unlocker (BLUESTAR)
+echo               ReFix - Import DLCs (BLUESTAR)
+echo ====================================================================
+echo  [NOTE] Only declare/import DLCs that you have legally purchased and own.
+echo  [DISCLAIMER] This tool is provided strictly to declare legally owned DLCs
+echo  for local/offline compatibility. Corøna's Studios is not responsible for
+echo  misuse or unauthorized declarations.
 echo ====================================================================
 echo:
 
@@ -169,14 +174,18 @@ if "%GAME_NAME%"=="" set "GAME_NAME=%DEFAULT_GAME_NAME%"
 
 echo:
 echo ====================================================================
-echo                     DLC Unlocker Options
+echo                     Import DLCs Options
 echo ====================================================================
 echo:
-echo  [1] Unlock ALL DLCs (Universal auto-unlock mode)
-echo  [2] Choose specific DLCs to unlock (Steam Store catalog or manual IDs)
-echo  [3] Unlock NO DLCs (SmokeAPI / CreamAPI with all DLCs locked)
-echo  [4] Restore original Steam DLLs (Uninstall DLC Unlocker)
-echo  [5] Check DLC Unlocker installation status
+echo  [NOTE] Only declare/import DLCs that you have legally purchased and own.
+echo  [DISCLAIMER] Corøna's Studios takes no responsibility for misuse or
+echo  unauthorized DLC declarations.
+echo:
+echo  [1] Import ALL DLCs (Declare all DLCs)
+echo  [2] Choose specific DLCs to import (Steam Store catalog or manual IDs)
+echo  [3] Import NO DLCs (Declare no DLCs)
+echo  [4] Restore original Steam DLLs (Uninstall Import DLCs)
+echo  [5] Check Import DLCs installation status
 echo:
 set "ACTION_CHOICE="
 set /p "ACTION_CHOICE=Select Option [1-5] (Default: 1): "
@@ -200,14 +209,14 @@ if "%ACTION_CHOICE%"=="2" set "DLC_MODE=custom"
 if "%ACTION_CHOICE%"=="3" set "DLC_MODE=none"
 
 echo:
-echo [INFO] Running DLC Unlocker (Mode: %DLC_MODE%)...
+echo [INFO] Running Import DLCs (Mode: %DLC_MODE%)...
 set "REFIX_TARGET_DIR=%TARGET_DIR%"
 set "REFIX_BIN_DIR=%BIN_DIR%"
-if exist "%BIN_DIR%\dlc_unlocker.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\dlc_unlocker.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -Action "install" -AppId "%APPID%" -GameName "%GAME_NAME%" -DLCMode "%DLC_MODE%"
+if exist "%BIN_DIR%\import_dlcs.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\import_dlcs.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -Action "install" -AppId "%APPID%" -GameName "%GAME_NAME%" -DLCMode "%DLC_MODE%"
     if errorlevel 1 goto ERROR_EXIT
 ) else (
-    echo [ERROR] Could not find %BIN_DIR%\dlc_unlocker.ps1
+    echo [ERROR] Could not find %BIN_DIR%\import_dlcs.ps1
     goto ERROR_EXIT
 )
 goto AFTER_ACTION
@@ -217,8 +226,8 @@ echo:
 echo [INFO] Restoring original files...
 set "REFIX_TARGET_DIR=%TARGET_DIR%"
 set "REFIX_BIN_DIR=%BIN_DIR%"
-if exist "%BIN_DIR%\dlc_unlocker.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\dlc_unlocker.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -Action "uninstall"
+if exist "%BIN_DIR%\import_dlcs.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\import_dlcs.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -Action "uninstall"
     if errorlevel 1 goto ERROR_EXIT
 )
 goto AFTER_ACTION
@@ -227,8 +236,8 @@ goto AFTER_ACTION
 echo:
 set "REFIX_TARGET_DIR=%TARGET_DIR%"
 set "REFIX_BIN_DIR=%BIN_DIR%"
-if exist "%BIN_DIR%\dlc_unlocker.ps1" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\dlc_unlocker.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -Action "status"
+if exist "%BIN_DIR%\import_dlcs.ps1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\import_dlcs.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -Action "status"
     if errorlevel 1 goto ERROR_EXIT
 )
 goto AFTER_ACTION
