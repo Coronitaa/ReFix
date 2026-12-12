@@ -10097,6 +10097,26 @@ namespace UnrealSteamEmu {
             }
         }
     }
+    std::string GetSyntheticEosBridgeLobbyId(uint64_t lobbyId) {
+        if (lobbyId == 0) return {};
+        {
+            std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+            auto it = g_lobbies.find(lobbyId);
+            if (it != g_lobbies.end()) {
+                auto itId = it->second.data.find("refix_eos_id");
+                if (itId != it->second.data.end() && !itId->second.empty()) return itId->second;
+                if (it->second.data.find("refix_eos_parts") != it->second.data.end()) return "__eos_bridge__";
+            }
+        }
+        auto rec = FindLanCoreLobbyBySteamId(lobbyId);
+        if (rec) {
+            auto itId = rec->attributes.find("refix_eos_id");
+            if (itId != rec->attributes.end() && !itId->second.asString.empty()) return itId->second.asString;
+            if (rec->attributes.find("refix_eos_parts") != rec->attributes.end()) return "__eos_bridge__";
+        }
+        return {};
+    }
+
     const char* GetFriendPersonaName(uint64_t steamIDFriend) {
         return g_steamFriendsInstance.GetFriendPersonaName(CSteamID(steamIDFriend));
     }

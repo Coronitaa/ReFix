@@ -798,7 +798,7 @@ void Render(const GameWindow& gw, const pad::State& padState) {
     g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
     g_ctx->ClearRenderTargetView(g_rtv, clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    const HRESULT hr = PresentFrame(1);
+    const HRESULT hr = PresentFrame(0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) g_deviceLost = true;
 }
 
@@ -975,7 +975,7 @@ DWORD WINAPI HostThread(LPVOID) {
             lastRenderedMode = g_mode;
         }
         const ULONGLONG elapsed = GetTickCount64() - lastRenderMs;
-        const DWORD waitMs = (elapsed < kFrameBudgetMs) ? (DWORD)(kFrameBudgetMs - elapsed) : 1;
+        const DWORD waitMs = (elapsed < kFrameBudgetMs) ? (DWORD)(kFrameBudgetMs - elapsed) : 0;
         MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
     }
     ResumeGameRawInput();
