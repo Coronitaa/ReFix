@@ -1,4 +1,5 @@
-# Shared updater and deployment helpers for SmokeAPI (acidicoala/smoke) and XStoreUnlocker (Zephkek/XStoreUnlocker).
+# Shared updater and deployment helpers for SmokeAPI (acidicoala/smoke), XStoreUnlocker (Zephkek/XStoreUnlocker),
+# and ScreamAPI (JustinCredible1369/ScreamAPI).
 # Designed to be dot-sourced by deploy_helper.ps1 and import_dlcs.ps1.
 
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
@@ -16,6 +17,12 @@ function Get-LatestGitHubReleaseAsset {
         $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 8 -ErrorAction Stop
         if ($rel -and $rel.tag_name) {
             $asset = $rel.assets | Where-Object { $_.name -like $AssetPattern } | Select-Object -First 1
+            if (-not $asset -and $AssetPattern -ne "*.zip") {
+                $asset = $rel.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+            }
+            if (-not $asset -and $AssetPattern -ne "*.rar") {
+                $asset = $rel.assets | Where-Object { $_.name -like "*.rar" } | Select-Object -First 1
+            }
             if ($asset -and $asset.browser_download_url) {
                 return [PSCustomObject]@{
                     Tag     = "$($rel.tag_name)".Trim()
@@ -38,7 +45,13 @@ function Get-LatestGitHubReleaseAsset {
         $resp.Close()
         if ($loc -match "/releases/tag/([^/?#]+)$") {
             $tag = $Matches[1].Trim()
-            $zipName = if ($Repo -ieq "acidicoala/smoke") { "smoke-$tag.zip" } else { "XGameRuntime.zip" }
+            $zipName = if ($Repo -ieq "acidicoala/smoke") {
+                "smoke-$tag.zip"
+            } elseif ($Repo -ieq "JustinCredible1369/ScreamAPI") {
+                "Unofficial.Hotfix.for.v4.0.0-rc01.rar"
+            } else {
+                "XGameRuntime.zip"
+            }
             return [PSCustomObject]@{
                 Tag     = $tag
                 ZipUrl  = "https://github.com/$Repo/releases/download/$tag/$zipName"
@@ -73,9 +86,57 @@ function Resolve-CachedSmokeInfo {
     }
 }
 
+function Resolve-CachedScreamInfo {
+    param([Parameter(Mandatory = $true)][string]$ToolDir, [string]$Version = "")
+    if (-not (Test-Path -LiteralPath $ToolDir)) { return $null }
+    $d64 = Join-Path $ToolDir "EOSSDK-Win64-Shipping.dll"
+    $d32 = Join-Path $ToolDir "EOSSDK-Win32-Shipping.dll"
+    if ((-not (Test-Path -LiteralPath $d64)) -and (-not (Test-Path -LiteralPath $d32))) { return $null }
+    return [PSCustomObject]@{
+        Tool      = "scream"
+        Version   = $Version
+        ToolDir   = $ToolDir
+        Dll64     = if (Test-Path -LiteralPath $d64) { $d64 } else { "" }
+        Dll32     = if (Test-Path -LiteralPath $d32) { $d32 } else { "" }
+        ConfigRef = Join-Path $ToolDir "ScreamAPI.config.json"
+    }
+}
+
+function Expand-DlcArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$ArchivePath,
+        [Parameter(Mandatory = $true)][string]$DestinationDir
+    )
+    if ($ArchivePath -match '\.zip$') {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $DestinationDir)
+        return
+    }
+    if ($ArchivePath -match '\.rar$') {
+        $tarCmd = Get-Command "tar.exe" -ErrorAction SilentlyContinue
+        if ($tarCmd) {
+            & $tarCmd.Source -xf $ArchivePath -C $DestinationDir 2>$null
+            if ($LASTEXITCODE -eq 0) { return }
+        }
+        foreach ($exe in @("7z.exe", "unrar.exe", "UnRAR.exe")) {
+            $cmd = Get-Command $exe -ErrorAction SilentlyContinue
+            if ($cmd) {
+                if ($exe -ieq "7z.exe") {
+                    & $cmd.Source x -y "-o$DestinationDir" $ArchivePath | Out-Null
+                } else {
+                    & $cmd.Source x -y $ArchivePath "$DestinationDir\" | Out-Null
+                }
+                if ($LASTEXITCODE -eq 0) { return }
+            }
+        }
+        throw "Could not extract RAR archive ($ArchivePath): tar.exe/7z/unrar unavailable or failed."
+    }
+    throw "Unsupported archive format: $ArchivePath"
+}
+
 function Ensure-DlcTool {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet("smoke", "xstore")][string]$Tool,
+        [Parameter(Mandatory = $true)][ValidateSet("smoke", "xstore", "scream")][string]$Tool,
         [Parameter(Mandatory = $true)][string]$BinDir
     )
 
@@ -85,6 +146,12 @@ function Ensure-DlcTool {
             $vf = Join-Path $td "version.txt"
             $cv = if (Test-Path -LiteralPath $vf) { (Get-Content -LiteralPath $vf -Raw).Trim() } else { "" }
             return (Resolve-CachedSmokeInfo -ToolDir $td -Version $cv)
+        }
+        if ($Tool -eq "scream") {
+            $tds = Join-Path $BinDir "tools\ScreamAPI"
+            $vfs = Join-Path $tds "version.txt"
+            $cvs = if (Test-Path -LiteralPath $vfs) { (Get-Content -LiteralPath $vfs -Raw).Trim() } else { "" }
+            return (Resolve-CachedScreamInfo -ToolDir $tds -Version $cvs)
         }
         $tdx = Join-Path $BinDir "tools\XStoreUnlocker"
         $vfx = Join-Path $tdx "version.txt"
@@ -96,20 +163,23 @@ function Ensure-DlcTool {
         return $null
     }
 
-    $repo = if ($Tool -eq "smoke") { "acidicoala/smoke" } else { "Zephkek/XStoreUnlocker" }
-    $subDir = if ($Tool -eq "smoke") { "tools\SmokeAPI" } else { "tools\XStoreUnlocker" }
+    $repo = if ($Tool -eq "smoke") { "acidicoala/smoke" } elseif ($Tool -eq "scream") { "JustinCredible1369/ScreamAPI" } else { "Zephkek/XStoreUnlocker" }
+    $subDir = if ($Tool -eq "smoke") { "tools\SmokeAPI" } elseif ($Tool -eq "scream") { "tools\ScreamAPI" } else { "tools\XStoreUnlocker" }
     $toolDir = Join-Path $BinDir $subDir
     $verFile = Join-Path $toolDir "version.txt"
     $cachedVer = if (Test-Path -LiteralPath $verFile) { (Get-Content -LiteralPath $verFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
-    $label = if ($Tool -eq "smoke") { "SmokeAPI" } else { "XStoreUnlocker" }
+    $label = if ($Tool -eq "smoke") { "SmokeAPI" } elseif ($Tool -eq "scream") { "ScreamAPI" } else { "XStoreUnlocker" }
+    $assetPattern = if ($Tool -eq "scream") { "*.rar" } else { "*.zip" }
 
     $cachedOk = if ($Tool -eq "smoke") {
         $null -ne (Resolve-CachedSmokeInfo -ToolDir $toolDir -Version $cachedVer)
+    } elseif ($Tool -eq "scream") {
+        $null -ne (Resolve-CachedScreamInfo -ToolDir $toolDir -Version $cachedVer)
     } else {
         Test-Path -LiteralPath (Join-Path $toolDir "XGameRuntime.dll")
     }
 
-    $latest = Get-LatestGitHubReleaseAsset -Repo $repo -AssetPattern "*.zip"
+    $latest = Get-LatestGitHubReleaseAsset -Repo $repo -AssetPattern $assetPattern
     if ($latest) {
         if ($cachedOk -and $cachedVer -eq $latest.Tag) {
             Write-Host "  [OK] $label is up to date ($cachedVer)." -ForegroundColor Green
@@ -123,13 +193,16 @@ function Ensure-DlcTool {
                 New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
                 New-Item -ItemType Directory -Force -Path $toolDir | Out-Null
                 Invoke-WebRequest -Uri $latest.ZipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 30 -Headers @{ "User-Agent" = "ReFix-Updater/2.7" } -ErrorAction Stop
-                Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
-                [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+                Expand-DlcArchive -ArchivePath $zipPath -DestinationDir $extractDir
 
                 if ($Tool -eq "smoke") {
                     # Replace any previous SmokeAPI binaries/configs cleanly before copying the new release files.
                     Get-ChildItem -LiteralPath $toolDir -File -ErrorAction SilentlyContinue |
                         Where-Object { $_.Name -match '^(smoke|smoke_api|libsmoke)' } |
+                        Remove-Item -Force -ErrorAction SilentlyContinue
+                } elseif ($Tool -eq "scream") {
+                    Get-ChildItem -LiteralPath $toolDir -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Name -match '^(EOSSDK-Win|ScreamAPI)' } |
                         Remove-Item -Force -ErrorAction SilentlyContinue
                 } else {
                     Get-ChildItem -LiteralPath $toolDir -File -ErrorAction SilentlyContinue |
@@ -163,6 +236,9 @@ function Ensure-DlcTool {
 
     if ($Tool -eq "smoke") {
         return (Resolve-CachedSmokeInfo -ToolDir $toolDir -Version $cachedVer)
+    }
+    if ($Tool -eq "scream") {
+        return (Resolve-CachedScreamInfo -ToolDir $toolDir -Version $cachedVer)
     }
     $xDll = Join-Path $toolDir "XGameRuntime.dll"
     if (Test-Path -LiteralPath $xDll) {
@@ -267,6 +343,101 @@ function Install-XStoreUnlocker {
         [System.IO.File]::WriteAllText($iniPath, ($iniLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding $false))
         Write-Host "  [OK] Generated $iniPath (unlock_all=$unlockAllNum)" -ForegroundColor Green
         $count++
+    }
+    return $count
+}
+
+function Test-UsesEOS {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    if (-not (Test-Path -LiteralPath $TargetDir)) { return $false }
+
+    if (Test-Path -LiteralPath (Join-Path $TargetDir ".egstore")) { return $true }
+    $markers = @("EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll", "EOSSDK-Win64-Shipping_o.dll", "EOSSDK-Win32-Shipping_o.dll", "EOSSDK_original.dll")
+    foreach ($m in $markers) {
+        $hit = Get-ChildItem -LiteralPath $TargetDir -Filter $m -Recurse -Depth 4 -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $true }
+    }
+    return $false
+}
+
+function Install-ScreamAPI {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$TargetDirs,
+        [Parameter(Mandatory = $true)][string]$BinDir,
+        [string]$DLCMode = "all",
+        [hashtable]$DLCList = @{}
+    )
+
+    $info = Ensure-DlcTool -Tool "scream" -BinDir $BinDir
+    if (-not $info -or ((-not $info.Dll64) -and (-not $info.Dll32))) {
+        Write-Host "  [WARN] ScreamAPI DLLs unavailable; skipping Epic Games / EOS DLC deployment." -ForegroundColor Yellow
+        return 0
+    }
+
+    $proxy64Size = if ($info.Dll64 -and (Test-Path -LiteralPath $info.Dll64)) { (Get-Item -LiteralPath $info.Dll64).Length } else { -1 }
+    $proxy32Size = if ($info.Dll32 -and (Test-Path -LiteralPath $info.Dll32)) { (Get-Item -LiteralPath $info.Dll32).Length } else { -1 }
+    $effMode = $DLCMode.ToLower()
+    $defaultStatus = if ($effMode -eq "none" -or $effMode -eq "custom") { "original" } else { "unlocked" }
+    $count = 0
+
+    foreach ($dir in ($TargetDirs | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $deployedHere = $false
+
+        $dst64 = Join-Path $dir "EOSSDK-Win64-Shipping.dll"
+        $bak64 = Join-Path $dir "EOSSDK-Win64-Shipping_o.dll"
+        if ($info.Dll64 -and ((Test-Path -LiteralPath $dst64) -or (Test-Path -LiteralPath $bak64))) {
+            if (-not (Test-Path -LiteralPath $bak64) -and (Test-Path -LiteralPath $dst64)) {
+                $curLen = (Get-Item -LiteralPath $dst64).Length
+                if ($curLen -ne $proxy64Size) {
+                    Copy-Item -LiteralPath $dst64 -Destination $bak64 -Force
+                    Write-Host "  [OK] Backed up original EOSSDK-Win64-Shipping.dll -> EOSSDK-Win64-Shipping_o.dll in $dir" -ForegroundColor Green
+                }
+            }
+            Copy-Item -LiteralPath $info.Dll64 -Destination $dst64 -Force
+            Write-Host "  [OK] Deployed ScreamAPI x64 ($($info.Version)) -> $dst64" -ForegroundColor Green
+            $deployedHere = $true
+        }
+
+        $dst32 = Join-Path $dir "EOSSDK-Win32-Shipping.dll"
+        $bak32 = Join-Path $dir "EOSSDK-Win32-Shipping_o.dll"
+        if ($info.Dll32 -and ((Test-Path -LiteralPath $dst32) -or (Test-Path -LiteralPath $bak32))) {
+            if (-not (Test-Path -LiteralPath $bak32) -and (Test-Path -LiteralPath $dst32)) {
+                $curLen = (Get-Item -LiteralPath $dst32).Length
+                if ($curLen -ne $proxy32Size) {
+                    Copy-Item -LiteralPath $dst32 -Destination $bak32 -Force
+                    Write-Host "  [OK] Backed up original EOSSDK-Win32-Shipping.dll -> EOSSDK-Win32-Shipping_o.dll in $dir" -ForegroundColor Green
+                }
+            }
+            Copy-Item -LiteralPath $info.Dll32 -Destination $dst32 -Force
+            Write-Host "  [OK] Deployed ScreamAPI x86 ($($info.Version)) -> $dst32" -ForegroundColor Green
+            $deployedHere = $true
+        }
+
+        if ($deployedHere) {
+            $overrideDlc = [ordered]@{}
+            if ($defaultStatus -eq "original" -and $DLCList) {
+                foreach ($k in $DLCList.Keys) {
+                    $overrideDlc["$k"] = "unlocked"
+                }
+            }
+            $screamCfg = [ordered]@{
+                '$version'           = 4
+                logging              = $false
+                eos_logging          = $false
+                block_metrics        = $false
+                default_game_status  = $defaultStatus
+                override_game_status = [ordered]@{}
+                override_dlc_status  = $overrideDlc
+                extra_entitlements   = [ordered]@{}
+                mitmproxy            = [ordered]@{}
+            }
+            $cfgPath = Join-Path $dir "ScreamAPI.config.json"
+            $jsonStr = ConvertTo-Json $screamCfg -Depth 6
+            [System.IO.File]::WriteAllText($cfgPath, $jsonStr + "`r`n", (New-Object System.Text.UTF8Encoding $false))
+            Write-Host "  [OK] Generated $cfgPath (default_game_status=$defaultStatus)" -ForegroundColor Green
+            $count++
+        }
     }
     return $count
 }

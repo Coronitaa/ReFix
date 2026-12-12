@@ -57,8 +57,8 @@ Get-ChildItem -LiteralPath $bin -File | Where-Object {
 foreach ($d in "lan", "lan_offline", "online", "goldberg", "valve", "bepinex", "tools") {
     if (Test-Path -LiteralPath (Join-Path $bin $d)) { Copy-Into ("bin\" + $d) }
 }
-# Do not bundle SmokeAPI or XStoreUnlocker binaries; AutoDeploy and Import_DLCs download/update them live from GitHub.
-foreach ($dlTool in "SmokeAPI", "XStoreUnlocker") {
+# Do not bundle SmokeAPI, XStoreUnlocker or ScreamAPI binaries; AutoDeploy and Import_DLCs download/update them live from GitHub.
+foreach ($dlTool in "SmokeAPI", "XStoreUnlocker", "ScreamAPI") {
     $dlToolOut = Join-Path $OutDir ("bin\tools\" + $dlTool)
     if (Test-Path -LiteralPath $dlToolOut) { Remove-Item -LiteralPath $dlToolOut -Recurse -Force }
 }

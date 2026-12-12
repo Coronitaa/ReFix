@@ -3024,9 +3024,10 @@ if ("$PortableRuntime".Trim() -match '^(?i:n|no|false|0|off)$') {
 
 Install-GameMods
 
-# Keep SmokeAPI updated from GitHub, or deploy XStoreUnlocker for Microsoft Store / XGameRuntime games.
+# Keep SmokeAPI / ScreamAPI updated from GitHub, or deploy XStoreUnlocker for Microsoft Store / XGameRuntime games.
 try {
     $isXGame = ($script:storeType -eq "msstore") -or ((Get-Command Test-UsesXGameRuntime -ErrorAction SilentlyContinue) -and (Test-UsesXGameRuntime -TargetDir $TargetDir))
+    $isEpic = ($script:storeType -eq "epic") -or ((Get-Command Test-UsesEOS -ErrorAction SilentlyContinue) -and (Test-UsesEOS -TargetDir $TargetDir))
     if ($isXGame -and (Get-Command Install-XStoreUnlocker -ErrorAction SilentlyContinue)) {
         if ("$DLCMode".ToLower() -ne "none") {
             $xDirs = @($ExeDir)
@@ -3035,6 +3036,8 @@ try {
             }
             Install-XStoreUnlocker -TargetDirs $xDirs -BinDir $BinDir -DLCMode $DLCMode | Out-Null
         }
+    } elseif ($isEpic -and (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue)) {
+        Ensure-DlcTool -Tool "scream" -BinDir $BinDir | Out-Null
     } elseif (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue) {
         Ensure-DlcTool -Tool "smoke" -BinDir $BinDir | Out-Null
     }

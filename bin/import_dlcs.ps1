@@ -62,9 +62,10 @@ if ($Action -eq "status") {
         $hasSmokeJson = Test-Path (Join-Path $dir "SmokeAPI.config.json")
         $hasSmokeZon = Test-Path (Join-Path $dir "smoke.config.zon")
         $hasXStore = (Test-Path (Join-Path $dir "XGameRuntime_o.dll")) -or (Test-Path (Join-Path $dir "xstore_unlocker.ini"))
-        $isInstalled = [bool]$reFixIni -or $hasXStore -or (($has64Bak -or $has32Bak) -and ($hasCreamIni -or $hasSmokeJson -or $hasSmokeZon))
+        $hasScream = (Test-Path (Join-Path $dir "EOSSDK-Win64-Shipping_o.dll")) -or (Test-Path (Join-Path $dir "EOSSDK-Win32-Shipping_o.dll")) -or (Test-Path (Join-Path $dir "ScreamAPI.config.json"))
+        $isInstalled = [bool]$reFixIni -or $hasXStore -or $hasScream -or (($has64Bak -or $has32Bak) -and ($hasCreamIni -or $hasSmokeJson -or $hasSmokeZon))
         
-        $unlockMode = if ($hasXStore) { "XStoreUnlocker (XGameRuntime)" } elseif ($reFixIni) { "ReFix Native (Steam / XStore / EOS)" } else { "Unknown" }
+        $unlockMode = if ($hasXStore) { "XStoreUnlocker (XGameRuntime)" } elseif ($hasScream) { "ScreamAPI (Epic Games / EOS)" } elseif ($reFixIni) { "ReFix Native (Steam / XStore / EOS)" } else { "Unknown" }
         if ($hasCreamIni) {
             $iniContent = Get-Content (Join-Path $dir "cream_api.ini") -ErrorAction SilentlyContinue
             if ($iniContent -match "unlockall\s*=\s*true") { $unlockMode = "Import All (unlock_all=true)" }
@@ -74,7 +75,7 @@ if ($Action -eq "status") {
         Write-Host "Directory: $dir" -ForegroundColor White
         Write-Host "  - Installed: $isInstalled" -ForegroundColor $(if ($isInstalled) { "Green" } else { "DarkGray" })
         Write-Host "  - Configured Mode: $unlockMode" -ForegroundColor Yellow
-        Write-Host "  - Backup x64: $has64Bak | Backup x86: $has32Bak | XStore: $hasXStore" -ForegroundColor DarkGray
+        Write-Host "  - Backup x64: $has64Bak | Backup x86: $has32Bak | XStore: $hasXStore | ScreamAPI: $hasScream" -ForegroundColor DarkGray
         Write-Host "  - cream_api.ini: $hasCreamIni | smoke.config.zon: $hasSmokeZon | SmokeAPI.config.json: $hasSmokeJson" -ForegroundColor DarkGray
     }
     exit 0
@@ -103,12 +104,29 @@ if ($Action -eq "uninstall") {
             $restoredCount++
         }
 
-        foreach ($cfg in @("cream_api.ini", "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json", "smoke.config.zon", "smoke.log.jsonl", "xstore_unlocker.ini", "xstore_unlocker.log")) {
+        foreach ($cfg in @("cream_api.ini", "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json", "smoke.config.zon", "smoke.log.jsonl", "xstore_unlocker.ini", "xstore_unlocker.log", "ScreamAPI.config.json", "ScreamAPI.log")) {
             $cfgPath = Join-Path $dir $cfg
             if (Test-Path $cfgPath) {
                 Remove-Item -Path $cfgPath -Force -ErrorAction SilentlyContinue
                 Write-Host "  [OK] Removed configuration file: $cfg" -ForegroundColor Green
             }
+        }
+    }
+
+    # Restore EOSSDK-Win*-Shipping_o.dll across the target directory tree if ScreamAPI was installed
+    foreach ($eosPair in @(@("EOSSDK-Win64-Shipping_o.dll", "EOSSDK-Win64-Shipping.dll"), @("EOSSDK-Win32-Shipping_o.dll", "EOSSDK-Win32-Shipping.dll"))) {
+        $eosBaks = @(Get-ChildItem -Path $target -Filter $eosPair[0] -Recurse -File -ErrorAction SilentlyContinue)
+        foreach ($eb in $eosBaks) {
+            $eDir = $eb.DirectoryName
+            $eDll = Join-Path $eDir $eosPair[1]
+            if (Test-Path $eDll) { Remove-Item -Path $eDll -Force -ErrorAction SilentlyContinue }
+            Move-Item -Path $eb.FullName -Destination $eDll -Force
+            Write-Host "  [OK] Restored original $($eosPair[1]) in $eDir" -ForegroundColor Green
+            foreach ($sCfg in @("ScreamAPI.config.json", "ScreamAPI.log")) {
+                $sCfgPath = Join-Path $eDir $sCfg
+                if (Test-Path $sCfgPath) { Remove-Item -Path $sCfgPath -Force -ErrorAction SilentlyContinue }
+            }
+            $restoredCount++
         }
     }
 
@@ -144,11 +162,19 @@ $usesXGameRuntime = $false
 if (Get-Command Test-UsesXGameRuntime -ErrorAction SilentlyContinue) {
     $usesXGameRuntime = Test-UsesXGameRuntime -TargetDir $target
 }
+$usesEOS = $false
+if (Get-Command Test-UsesEOS -ErrorAction SilentlyContinue) {
+    $usesEOS = Test-UsesEOS -TargetDir $target
+}
+$hasNativeSteamTop = @(Get-ChildItem -Path $target -Filter "steam_api*.dll" -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notlike "*_o.dll*" -and $_.Name -notlike "*_original.dll*" -and $_.Name -notlike "*_valve.dll*" }).Count -gt 0
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host " [ReFix Import DLCs] Target: $target" -ForegroundColor Cyan
 if ($usesXGameRuntime) {
     Write-Host " [ReFix Import DLCs] Engine: ReFix + XStoreUnlocker (XGameRuntime)" -ForegroundColor Cyan
+} elseif ($usesEOS -and (-not $hasNativeSteamTop)) {
+    Write-Host " [ReFix Import DLCs] Engine: ReFix + ScreamAPI (Epic Games / EOS)" -ForegroundColor Cyan
 } else {
     Write-Host " [ReFix Import DLCs] Engine: ReFix + BLUESTAR SmokeAPI" -ForegroundColor Cyan
 }
@@ -189,6 +215,8 @@ if ($existingReFixIni) {
         $xDirs = @($existingReFixIni.DirectoryName)
         if ($xDirs -notcontains $target -and (Test-Path (Join-Path $target "XGameRuntime.dll"))) { $xDirs += $target }
         Install-XStoreUnlocker -TargetDirs $xDirs -BinDir $BinDir -DLCMode $effMode | Out-Null
+    } elseif ($usesEOS -and (-not $hasNativeSteamTop) -and (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue)) {
+        Ensure-DlcTool -Tool "scream" -BinDir $BinDir | Out-Null
     } elseif (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue) {
         Ensure-DlcTool -Tool "smoke" -BinDir $BinDir | Out-Null
     }
@@ -216,16 +244,38 @@ if ($usesXGameRuntime -and (Get-Command Install-XStoreUnlocker -ErrorAction Sile
     }
 }
 
-# Pure Epic Games Store game (EOSSDK-Win64-Shipping.dll without ReFix or native steam_api*.dll)
-$eosDlls = @(Get-ChildItem -Path $target -Filter "EOSSDK-Win64-Shipping.dll" -Recurse -File -ErrorAction SilentlyContinue)
-$hasNativeSteam = @(Get-ChildItem -Path $target -Filter "steam_api*.dll" -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notlike "*_o.dll*" -and $_.Name -notlike "*_original.dll*" -and $_.Name -notlike "*_valve.dll*" }).Count -gt 0
+# Pure Epic Games Store game (EOSSDK-Win64/32-Shipping.dll without ReFix or native steam_api*.dll)
+$eosDlls = @(Get-ChildItem -Path $target -Filter "EOSSDK-Win*-Shipping.dll" -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notlike "*_o.dll*" -and $_.Name -notlike "*_original.dll*" })
+$hasNativeSteam = $hasNativeSteamTop
 if ($eosDlls.Count -gt 0 -and (-not $hasNativeSteam)) {
+    $effMode = if ($DLCs -eq "none") { "none" } else { $DLCMode.ToLower() }
+    $eosDirs = @()
+    foreach ($ed in $eosDlls) {
+        if ($eosDirs -notcontains $ed.DirectoryName) { $eosDirs += $ed.DirectoryName }
+    }
+    $screamDlcMap = @{}
+    if ($DLCs -and $DLCs -ne "all" -and $DLCs -ne "none" -and $DLCs -ne "custom") {
+        foreach ($it in ($DLCs -split '[,;]')) {
+            $t = $it.Trim()
+            if (-not $t) { continue }
+            if ($t -match "^([^=]+)=(.+)$") { $screamDlcMap[$Matches[1].Trim()] = $Matches[2].Trim() }
+            else { $screamDlcMap[$t] = $t }
+        }
+    }
+    if (Get-Command Install-ScreamAPI -ErrorAction SilentlyContinue) {
+        $sDeployed = Install-ScreamAPI -TargetDirs $eosDirs -BinDir $BinDir -DLCMode $effMode -DLCList $screamDlcMap
+        if ($sDeployed -gt 0) {
+            Write-Host "`n[SUCCESS] ScreamAPI (Epic Games / EOS) configured for Epic Games Store game." -ForegroundColor Green
+            exit 0
+        }
+    }
     $refixEos = Join-Path $BinDir "lan\EOSSDK-Win64-Shipping.dll"
     if (-not (Test-Path $refixEos)) { $refixEos = Join-Path $BinDir "EOSSDK-Win64-Shipping.dll" }
     if (Test-Path $refixEos) {
         $unlockVal = if ($DLCMode.ToLower() -eq "none" -or $DLCs -eq "none") { "false" } else { "true" }
         foreach ($ed in $eosDlls) {
+            if ($ed.Name -ine "EOSSDK-Win64-Shipping.dll") { continue }
             $bak = Join-Path $ed.DirectoryName "EOSSDK_original.dll"
             if (-not (Test-Path $bak)) {
                 Copy-Item -LiteralPath $ed.FullName -Destination $bak -Force
