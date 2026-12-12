@@ -28,6 +28,7 @@ void RegisterPlatformApi(Registrar&);
 void RegisterConnectApi(Registrar&);
 void RegisterAuthApi(Registrar&);
 void RegisterUserApi(Registrar&);
+void RegisterPresenceApi(Registrar&);
 void RegisterLobbyApi(Registrar&);
 void RegisterSessionsApi(Registrar&);
 void RegisterP2PApi(Registrar&);

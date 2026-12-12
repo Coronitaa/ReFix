@@ -48,8 +48,11 @@ bool LanFirewall::IsAllowedIpv4(uint32_t ip) const noexcept {
         return true;
     }
 
-    // 6. Hamachi Virtual VPN Block (25.0.0.0/8)
+    // 6. Hamachi (25.0.0.0/8) and Radmin VPN (26.0.0.0/8) virtual LAN blocks
     if ((ip & 0xFF000000) == 0x19000000) {
+        return true;
+    }
+    if ((ip & 0xFF000000u) == 0x1A000000u) {
         return true;
     }
 

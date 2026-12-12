@@ -241,6 +241,7 @@ void InitialiseModule() {
     RegisterConnectApi(reg);
     RegisterAuthApi(reg);
     RegisterUserApi(reg);
+    RegisterPresenceApi(reg);
     RegisterLobbyApi(reg);
     RegisterSessionsApi(reg);
     RegisterP2PApi(reg);

@@ -292,9 +292,54 @@ static std::unordered_map<uint64_t, uint64_t> g_peerAliases; // aliasSteamID -> 
 static std::unordered_map<uint16_t, uint16_t> g_portRemap;    // originalPort -> remappedPort
 
 namespace SteamP2PHook {
+    static std::vector<uint32_t> LoadCustomBroadcastIpv4s() {
+        std::vector<uint32_t> targets;
+        char exePath[MAX_PATH] = { 0 };
+        GetModuleFileNameA(NULL, exePath, MAX_PATH);
+        std::string p(exePath);
+        size_t pos = p.find_last_of("\\/");
+        std::string exeDir = (pos != std::string::npos) ? p.substr(0, pos + 1) : ".\\";
+
+        char cbBuf[1024] = { 0 };
+        const std::string iniCandidates[] = {
+            exeDir + "ReFix.ini",
+            exeDir + "..\\ReFix.ini",
+            exeDir + "..\\..\\ReFix.ini",
+            exeDir + "..\\..\\..\\ReFix.ini"
+        };
+        for (const auto& ini : iniCandidates) {
+            if (GetFileAttributesA(ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                GetPrivateProfileStringA("Network", "CustomBroadcasts", "", cbBuf, sizeof(cbBuf), ini.c_str());
+                if (!cbBuf[0]) {
+                    GetPrivateProfileStringA("Unreal.Networking", "CustomBroadcasts", "", cbBuf, sizeof(cbBuf), ini.c_str());
+                }
+                if (cbBuf[0]) break;
+            }
+        }
+
+        std::string raw = cbBuf;
+        size_t start = 0;
+        while (start < raw.size()) {
+            size_t end = raw.find_first_of(",;\r\n ", start);
+            if (end == std::string::npos) end = raw.size();
+            std::string tok = raw.substr(start, end - start);
+            start = end + 1;
+            if (tok.empty()) continue;
+            size_t colon = tok.find(':');
+            if (colon != std::string::npos) tok.resize(colon);
+            in_addr a{};
+            if (inet_pton(AF_INET, tok.c_str(), &a) == 1) {
+                targets.push_back(ntohl(a.s_addr));
+            }
+        }
+        return targets;
+    }
+
     uint32_t GetLocalLanIp() {
         static uint32_t s_localIp = 0;
         if (s_localIp != 0) return s_localIp;
+
+        const std::vector<uint32_t> customTargets = LoadCustomBroadcastIpv4s();
 
         ULONG size = 16 * 1024;
         std::vector<uint8_t> buf(size);
@@ -305,39 +350,71 @@ namespace SteamP2PHook {
             aa = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
         }
         if (GetAdaptersAddresses(AF_INET, flags, nullptr, aa, &size) == NO_ERROR) {
-            uint32_t fallbackIp = 0;
+            uint32_t bestIp = 0;
+            int bestScore = -1;
             for (auto* a = aa; a; a = a->Next) {
                 if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
                 std::wstring fn = a->FriendlyName ? a->FriendlyName : L"";
                 std::wstring desc = a->Description ? a->Description : L"";
                 for (auto& c : fn) c = towlower(c);
                 for (auto& c : desc) c = towlower(c);
-                const wchar_t* vkw[] = { L"vethernet", L"wsl", L"hyper-v", L"default switch", L"docker",
-                                         L"vmware", L"virtualbox", L"zerotier", L"hamachi", L"tap", L"tun",
-                                         L"tailscale", L"wireguard", L"host-only", nullptr };
-                bool isVirt = false;
-                for (int i = 0; vkw[i]; ++i) {
-                    if (fn.find(vkw[i]) != std::wstring::npos || desc.find(vkw[i]) != std::wstring::npos) {
-                        isVirt = true;
+                const wchar_t* vmKw[] = { L"vethernet", L"wsl", L"hyper-v", L"default switch", L"docker",
+                                          L"vmware", L"virtualbox", L"host-only", nullptr };
+                bool isVm = false;
+                for (int i = 0; vmKw[i]; ++i) {
+                    if (fn.find(vmKw[i]) != std::wstring::npos || desc.find(vmKw[i]) != std::wstring::npos) {
+                        isVm = true;
                         break;
                     }
                 }
-                if (isVirt) continue;
+                if (isVm) continue;
+
+                const wchar_t* vpnKw[] = { L"radmin", L"zerotier", L"hamachi", L"tailscale", L"wireguard", L"tap", L"tun", nullptr };
+                bool isGamingVpn = false;
+                for (int i = 0; vpnKw[i]; ++i) {
+                    if (fn.find(vpnKw[i]) != std::wstring::npos || desc.find(vpnKw[i]) != std::wstring::npos) {
+                        isGamingVpn = true;
+                        break;
+                    }
+                }
 
                 bool hasGateway = (a->FirstGatewayAddress != nullptr);
                 for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
                     if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
                     uint32_t ip = ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
                     if (ip == 0 || (ip >> 24) == 127 || (ip >> 16) == 0xA9FE) continue;
-                    if (hasGateway) {
-                        s_localIp = ip;
-                        return s_localIp;
+
+                    uint8_t prefixLen = (u->OnLinkPrefixLength >= 1 && u->OnLinkPrefixLength <= 32) ? u->OnLinkPrefixLength : 24;
+                    uint32_t mask = (~0u) << (32 - prefixLen);
+                    bool matchesCustom = false;
+                    for (uint32_t t : customTargets) {
+                        if ((ip & mask) == (t & mask)) {
+                            matchesCustom = true;
+                            break;
+                        }
+                        // Radmin (26/8) and Hamachi (25/8) sometimes report /24 or /32 on Windows while peers span /8.
+                        if (((t >> 24) == 26 && (ip >> 24) == 26) || ((t >> 24) == 25 && (ip >> 24) == 25)) {
+                            matchesCustom = true;
+                            break;
+                        }
                     }
-                    if (fallbackIp == 0) fallbackIp = ip;
+
+                    // Prefer adapters on the same subnet as CustomBroadcasts (e.g. gateway-less Radmin 26.x.x.x).
+                    int score = 0;
+                    if (matchesCustom) score += 500;
+                    if (!isGamingVpn && hasGateway) score += 200;
+                    else if (!isGamingVpn) score += 100;
+                    else if (hasGateway) score += 80;
+                    else score += 50;
+
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestIp = ip;
+                    }
                 }
             }
-            if (fallbackIp != 0) {
-                s_localIp = fallbackIp;
+            if (bestIp != 0) {
+                s_localIp = bestIp;
                 return s_localIp;
             }
         }

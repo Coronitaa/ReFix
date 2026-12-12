@@ -46,6 +46,7 @@ void WaitForProfileGate();
 void SignalProfileGate();
 void SetGateActive(bool active);
 void InstallFileSystemHooks();
+void UninstallFileSystemHooks();
 
 // Thread-local bypass for internal ReFix operations (sync package collection/extraction)
 // so reading/writing real save roots does not trigger game-profile redirection.

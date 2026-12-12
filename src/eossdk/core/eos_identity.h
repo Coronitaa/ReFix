@@ -67,6 +67,7 @@ public:
                                               EOS_EExternalAccountType type,
                                               const std::string& displayName);
     const UserRecord* FindByPuid(const std::string& puid) const;
+    const UserRecord* FindByEaid(const std::string& eaid) const;
 
     // The product scope every derived id is salted with, so two different games
     // never produce the same ProductUserId for the same Steam account.

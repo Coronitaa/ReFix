@@ -330,6 +330,7 @@ using PARTY_DEVICE_HANDLE = struct PARTY_DEVICE_HANDLE_T*;
 using PARTY_NETWORK_HANDLE = struct PARTY_NETWORK_HANDLE_T*;
 using PARTY_ENDPOINT_HANDLE = struct PARTY_ENDPOINT_HANDLE_T*;
 using PARTY_CHAT_CONTROL_HANDLE = struct PARTY_CHAT_CONTROL_HANDLE_T*;
+using PARTY_INVITATION_HANDLE = struct PARTY_INVITATION_HANDLE_T*;
 using PARTY_TEXT_TO_SPEECH_PROFILE_HANDLE = struct PARTY_TEXT_TO_SPEECH_PROFILE_HANDLE_T*;
 
 static constexpr uint32_t kPartyOpaqueConnInfoSize = 300;
@@ -363,8 +364,14 @@ enum PARTY_STATE_CHANGE_TYPE : uint32_t {
     PARTY_SC_CHAT_CONTROL_DESTROYED = 34,
     PARTY_SC_SET_CHAT_AUDIO_INPUT_COMPLETED = 38,
     PARTY_SC_SET_CHAT_AUDIO_OUTPUT_COMPLETED = 39,
+    PARTY_SC_SET_TEXT_TO_SPEECH_PROFILE_COMPLETED = 42,
     PARTY_SC_CONNECT_CHAT_CONTROL_COMPLETED = 48,
     PARTY_SC_POPULATE_TTS_PROFILES_COMPLETED = 50,
+    PARTY_SC_CREATE_INVITATION_COMPLETED = 51,
+    PARTY_SC_REVOKE_INVITATION_COMPLETED = 52,
+    PARTY_SC_INVITATION_CREATED = 53,
+    PARTY_SC_SET_TRANSCRIPTION_OPTIONS_COMPLETED = 56,
+    PARTY_SC_SET_TEXT_CHAT_OPTIONS_COMPLETED = 57,
 };
 
 struct PARTY_NETWORK_DESCRIPTOR {
@@ -588,6 +595,50 @@ struct PARTY_POPULATE_AVAILABLE_TTS_PROFILES_COMPLETED_STATE_CHANGE {
     PartyError errorDetail;
     PARTY_CHAT_CONTROL_HANDLE localChatControl;
     void* asyncIdentifier;
+};
+
+struct PARTY_SET_TEXT_TO_SPEECH_PROFILE_COMPLETED_STATE_CHANGE {
+    PARTY_STATE_CHANGE stateChange;
+    uint32_t result;
+    PartyError errorDetail;
+    PARTY_CHAT_CONTROL_HANDLE localChatControl;
+    uint32_t type;
+    PartyString profileIdentifier;
+    void* asyncIdentifier;
+};
+
+struct PARTY_SET_TRANSCRIPTION_OPTIONS_COMPLETED_STATE_CHANGE {
+    PARTY_STATE_CHANGE stateChange;
+    uint32_t result;
+    PartyError errorDetail;
+    PARTY_CHAT_CONTROL_HANDLE localChatControl;
+    uint32_t options;
+    void* asyncIdentifier;
+};
+
+struct PARTY_SET_TEXT_CHAT_OPTIONS_COMPLETED_STATE_CHANGE {
+    PARTY_STATE_CHANGE stateChange;
+    uint32_t result;
+    PartyError errorDetail;
+    PARTY_CHAT_CONTROL_HANDLE localChatControl;
+    uint32_t options;
+    void* asyncIdentifier;
+};
+
+struct PARTY_CREATE_INVITATION_COMPLETED_STATE_CHANGE {
+    PARTY_STATE_CHANGE stateChange;
+    uint32_t result;
+    PartyError errorDetail;
+    PARTY_NETWORK_HANDLE network;
+    PARTY_LOCAL_USER_HANDLE localUser;
+    void* asyncIdentifier;
+    PARTY_INVITATION_HANDLE invitation;
+};
+
+struct PARTY_INVITATION_CREATED_STATE_CHANGE {
+    PARTY_STATE_CHANGE stateChange;
+    PARTY_NETWORK_HANDLE network;
+    PARTY_INVITATION_HANDLE invitation;
 };
 
 } // extern "C"

@@ -1,0 +1,200 @@
+$ErrorActionPreference = "Stop"
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$binDir = Join-Path $repoRoot "bin"
+$detectScript = Join-Path $binDir "detect_game.ps1"
+$deployScript = Join-Path $binDir "deploy_helper.ps1"
+$uninstallBat = Join-Path $repoRoot "Uninstall_ReFix.bat"
+$eacBypassBin = Join-Path $binDir "refix_eac_bypass.exe"
+
+if (-not (Test-Path -LiteralPath $eacBypassBin)) {
+    throw "Missing $eacBypassBin (compile tools/eac_bypass/main.cpp first)"
+}
+
+$tmpRoot = Join-Path $env:TEMP ("refix_test_deploy_eac_" + $PID)
+if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force }
+New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+
+function Assert-True([bool]$Cond, [string]$Msg) {
+    if (-not $Cond) { throw "ASSERTION FAILED: $Msg" }
+}
+
+function Write-MinimalPe64([string]$Path, [byte[]]$TrailingMagic = @()) {
+    # Minimal valid PE x64 header (DOS + PE\0\0 + COFF Machine=0x8664 + PE32+ OptionalHeader)
+    $buf = New-Object byte[] (512 + $TrailingMagic.Length)
+    $buf[0] = 0x4D; $buf[1] = 0x5A # MZ
+    [System.BitConverter]::GetBytes([int]0x80).CopyTo($buf, 0x3C)
+    $buf[0x80] = 0x50; $buf[0x81] = 0x45 # PE\0\0
+    [System.BitConverter]::GetBytes([uint16]0x8664).CopyTo($buf, 0x84) # AMD64
+    [System.BitConverter]::GetBytes([uint16]1).CopyTo($buf, 0x86)      # NumberOfSections
+    [System.BitConverter]::GetBytes([uint16]0xF0).CopyTo($buf, 0x94)   # SizeOfOptionalHeader
+    [System.BitConverter]::GetBytes([uint16]0x20B).CopyTo($buf, 0x98)  # PE32+
+    if ($TrailingMagic.Length -gt 0) {
+        [System.Array]::Copy($TrailingMagic, 0, $buf, 512, $TrailingMagic.Length)
+    }
+    [System.IO.File]::WriteAllBytes($Path, $buf)
+}
+
+function Parse-Detect([string]$Dir) {
+    $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $detectScript -TargetDir $Dir
+    $map = @{}
+    foreach ($line in $out) {
+        if ($line -match "^([^=]+)=(.*)$") { $map[$Matches[1].Trim()] = $Matches[2].Trim() }
+    }
+    return $map
+}
+
+try {
+    # -----------------------------------------------------------------
+    # Case 1: NightReign-like EAC + unrelated Shader_Data (not Unity)
+    # -----------------------------------------------------------------
+    $c1 = Join-Path $tmpRoot "nightreign_case"
+    $c1Game = Join-Path $c1 "Game"
+    $c1Shader = Join-Path $c1Game "Shader_Data"
+    $c1Eac = Join-Path $c1Game "EasyAntiCheat"
+    New-Item -ItemType Directory -Path $c1Shader, $c1Eac -Force | Out-Null
+
+    $c1Exe = Join-Path $c1Game "nightreign.exe"
+    Write-MinimalPe64 $c1Exe
+    [System.IO.File]::WriteAllBytes((Join-Path $c1Shader "cache.bin"), [byte[]](1,2,3,4))
+    [System.IO.File]::WriteAllBytes((Join-Path $c1Game "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_VALVE_DLL_PLACEHOLDER"))
+    $origEacBytes = [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_EAC_LAUNCHER_BYTES")
+    $c1EacExe = Join-Path $c1Game "start_protected_game.exe"
+    [System.IO.File]::WriteAllBytes($c1EacExe, $origEacBytes)
+    [System.IO.File]::WriteAllText((Join-Path $c1Eac "Settings.json"), '{"executable": "nightreign.exe"}')
+
+    $d1 = Parse-Detect $c1
+    Assert-True ($d1["ENGINE_TYPE"] -eq "Native") "Case 1 expected Native, got $($d1['ENGINE_TYPE'])"
+    Assert-True ($d1["HAS_EAC"] -eq "True") "Case 1 expected HAS_EAC=True"
+    Assert-True ($d1["GAME_EXE_PATH"] -eq $c1Exe) "Case 1 expected nightreign.exe, got $($d1['GAME_EXE_PATH'])"
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c1 -BinDir $binDir -ExeDir $c1Game `
+        -OnlineMode "goldberg" -GameName "nightreign" -RealAppId "2622380" -MaskAppId "2622380" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 1 deploy_helper exited with $LASTEXITCODE"
+
+    $ini1 = Get-Content (Join-Path $c1Game "ReFix.ini") -Raw
+    Assert-True ($ini1 -match "EngineType=Native") "Case 1 ReFix.ini should have EngineType=Native"
+    Assert-True (Test-Path -LiteralPath "$c1EacExe.refix_orig") "Case 1 missing .refix_orig backup"
+    Assert-True (([System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($c1EacExe))).Contains("REFIX_EAC_BYPASS")) "Case 1 start_protected_game.exe not replaced by bypass shim"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c1Game "winhttp.dll"))) "Case 1 winhttp.dll must remain omitted when native steam_api64 hook exists"
+
+    # Physical execution check of deployed EAC bypass shim -> spawns child target & preserves args + exit code
+    $childSrc = Join-Path $tmpRoot "probe_child.cpp"
+    $childCode = @'
+#include <windows.h>
+#include <cstdio>
+#include <string>
+static std::string ToUtf8(const wchar_t* w) {
+    if (!w || !*w) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
+    wchar_t cwd[MAX_PATH] = {};
+    GetCurrentDirectoryW(MAX_PATH, cwd);
+    FILE* f = nullptr;
+    fopen_s(&f, "probe_out.txt", "wb");
+    if (f) {
+        std::string uCwd = ToUtf8(cwd);
+        std::string uCmd = ToUtf8(cmd);
+        fprintf(f, "CWD=%s\nARGS=%s\n", uCwd.c_str(), uCmd.c_str());
+        fclose(f);
+    }
+    return 42;
+}
+'@
+    [System.IO.File]::WriteAllText($childSrc, $childCode)
+    $compileCmd = "call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && cl /nologo /O2 /EHsc /utf-8 `"$childSrc`" /Fe`"$c1Exe`" user32.lib kernel32.lib /link /SUBSYSTEM:WINDOWS"
+    cmd /c $compileCmd | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Failed to compile probe_child.exe"
+
+    $p = Start-Process -FilePath $c1EacExe -ArgumentList '--foo', '"bar baz"' -Wait -PassThru
+    Assert-True ($p.ExitCode -eq 42) "EAC bypass shim expected child exit code 42, got $($p.ExitCode)"
+    $probeOut = Get-Content (Join-Path $c1Game "probe_out.txt") -Raw
+    Assert-True ($probeOut -match "ARGS=--foo `"bar baz`"") "EAC bypass shim did not preserve arguments: $probeOut"
+
+    # Uninstall must restore original start_protected_game.exe from .refix_orig
+    $env:REFIX_NON_INTERACTIVE = "1"
+    cmd /c "`"$uninstallBat`" `"$c1`"" | Out-Null
+    Remove-Item Env:REFIX_NON_INTERACTIVE -ErrorAction SilentlyContinue
+    Assert-True (-not (Test-Path -LiteralPath "$c1EacExe.refix_orig")) "Uninstall left .refix_orig behind"
+    $restoredEac = [System.IO.File]::ReadAllBytes($c1EacExe)
+    Assert-True (([System.Text.Encoding]::ASCII.GetString($restoredEac)) -eq "ORIGINAL_EAC_LAUNCHER_BYTES") "Uninstall did not restore original start_protected_game.exe"
+    Write-Output "[PASS] Case 1: NightReign-like EAC + Shader_Data detection, bypass execution, and uninstall restore"
+
+    # -----------------------------------------------------------------
+    # Case 2: Unreal UE5 Steamv164 single-DLL placement (no duplicate in ExeDir)
+    # -----------------------------------------------------------------
+    $c2 = Join-Path $tmpRoot "ue5_case"
+    $c2Bin = Join-Path $c2 "MyGame\Binaries\Win64"
+    $c2Sw = Join-Path $c2 "Engine\Binaries\ThirdParty\Steamworks\Steamv164\Win64"
+    New-Item -ItemType Directory -Path $c2Bin, $c2Sw -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c2Bin "MyGame-Win64-Shipping.exe")
+    [System.IO.File]::WriteAllBytes((Join-Path $c2Sw "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIG_UE_STEAM"))
+
+    $d2 = Parse-Detect $c2
+    Assert-True ($d2["ENGINE_TYPE"] -eq "Unreal") "Case 2 expected Unreal, got $($d2['ENGINE_TYPE'])"
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c2 -BinDir $binDir -ExeDir $c2Bin `
+        -OnlineMode "goldberg" -GameName "MyGame" -RealAppId "2870790" -MaskAppId "2870790" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 2 deploy_helper exited with $LASTEXITCODE"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c2Sw "steam_api64.dll")) "Case 2 missing Steamv164 steam_api64.dll"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c2Bin "steam_api64.dll"))) "Case 2 should NOT duplicate steam_api64.dll in ExeDir"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c2Bin "winmm.dll")) "Case 2 missing winmm.dll in ExeDir"
+    Write-Output "[PASS] Case 2: UE5 Steamv164 single-DLL placement + winmm.dll"
+
+    # -----------------------------------------------------------------
+    # Case 3: Non-Unreal game with bare Engine\ folder must stay Native
+    # -----------------------------------------------------------------
+    $c3 = Join-Path $tmpRoot "non_ue_engine_dir"
+    New-Item -ItemType Directory -Path (Join-Path $c3 "Engine") -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c3 "MyApp.exe")
+    $d3 = Parse-Detect $c3
+    Assert-True ($d3["ENGINE_TYPE"] -eq "Native") "Case 3 bare Engine folder expected Native, got $($d3['ENGINE_TYPE'])"
+    Write-Output "[PASS] Case 3: Non-Unreal bare Engine folder guard"
+
+    # -----------------------------------------------------------------
+    # Case 4: Unity with Game_Data\Managed + Plugins\x86_64 (Steam + EOS) + stray ExeDir proxy cleanup
+    # -----------------------------------------------------------------
+    $c4 = Join-Path $tmpRoot "unity_case"
+    $c4Managed = Join-Path $c4 "TestGame_Data\Managed"
+    $c4Plug = Join-Path $c4 "TestGame_Data\Plugins\x86_64"
+    New-Item -ItemType Directory -Path $c4Managed, $c4Plug -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c4 "TestGame.exe")
+    [System.IO.File]::WriteAllBytes((Join-Path $c4Plug "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIG_UNITY_STEAM"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c4Plug "EOSSDK-Win64-Shipping.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIG_UNITY_EOS"))
+    # Simulate stale ReFix copy in root ExeDir
+    [System.IO.File]::WriteAllBytes((Join-Path $c4 "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("STALE_ReFix_PROXY"))
+
+    $d4 = Parse-Detect $c4
+    Assert-True ($d4["ENGINE_TYPE"] -eq "Unity") "Case 4 expected Unity, got $($d4['ENGINE_TYPE'])"
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c4 -BinDir $binDir -ExeDir $c4 `
+        -OnlineMode "goldberg" -GameName "TestGame" -RealAppId "1478500" -MaskAppId "1478500" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 4 deploy_helper exited with $LASTEXITCODE"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c4Plug "steam_api64_original.dll")) "Case 4 missing Unity steam_api64_original.dll"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c4Plug "EOSSDK_original.dll")) "Case 4 missing Unity EOSSDK_original.dll"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c4 "steam_api64.dll"))) "Case 4 stale ReFix proxy in ExeDir should be cleaned"
+    Write-Output "[PASS] Case 4: Unity Plugins\x86_64 Steam+EOS deploy & stray proxy cleanup"
+
+    # -----------------------------------------------------------------
+    # Case 5: Godot self-contained embedded GDPC trailer
+    # -----------------------------------------------------------------
+    $c5 = Join-Path $tmpRoot "godot_embedded"
+    New-Item -ItemType Directory -Path $c5 -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c5 "DirtTownLike.exe") ([System.Text.Encoding]::ASCII.GetBytes("GDPC"))
+    $d5 = Parse-Detect $c5
+    Assert-True ($d5["ENGINE_TYPE"] -eq "Godot") "Case 5 expected Godot for embedded GDPC, got $($d5['ENGINE_TYPE'])"
+    Write-Output "[PASS] Case 5: Godot embedded GDPC detection"
+
+    Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
+} finally {
+    if (Test-Path -LiteralPath $tmpRoot) {
+        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

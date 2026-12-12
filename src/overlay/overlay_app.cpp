@@ -842,7 +842,12 @@ void App::Join(const net::RemotePlayer& p) {
         }
     }
 
-    if (targetLobbyId != 0) {
+    const std::string eosLobbyId = (targetLobbyId != 0)
+        ? UnrealSteamEmu::GetSyntheticEosBridgeLobbyId(targetLobbyId)
+        : std::string();
+    const bool hasNativeSteamLobby = (targetLobbyId != 0 && eosLobbyId.empty());
+    bool dispatchRichPresence = false;
+    if (hasNativeSteamLobby) {
         UnrealSteamEmu::ResetResidualLobbyState(targetLobbyId);
         UnrealSteamEmu::PreseedInviteLobby(targetLobbyId, p.steamId, p.connect);
         GameLobbyJoinRequested_t cb = {};
@@ -854,17 +859,26 @@ void App::Join(const net::RemotePlayer& p) {
         if (!hasJoinReq && hasLobbyEnter) {
             UnrealSteamEmu::Matchmaking_JoinLobby(targetLobbyId);
         } else if (!hasJoinReq && !hasLobbyEnter) {
-            ShowInfo(i18n::T("Join in-game", "Únete desde el juego"),
-                     i18n::T("Select the room in the game lobby list.",
-                             "Elige la sala en la lista del juego."));
+            if (!p.connect.empty()) {
+                dispatchRichPresence = true;
+            } else {
+                ShowInfo(i18n::T("Join in-game", "Únete desde el juego"),
+                         i18n::T("Select the room in the game lobby list.",
+                                 "Elige la sala en la lista del juego."));
+            }
         }
-    } else if (!p.connect.empty()) {
+    } else if (!p.connect.empty() || (!eosLobbyId.empty() && eosLobbyId != "__eos_bridge__")) {
+        dispatchRichPresence = true;
+    }
+
+    if (dispatchRichPresence) {
+        const std::string effectiveConnect = !p.connect.empty() ? p.connect : eosLobbyId;
         constexpr const char* kPhotonPrefix = "refix_photon:";
-        const std::string roomCode = ExtractInviteRoomCode(p.connect);
-        if (p.connect.rfind(kPhotonPrefix, 0) == 0 && !roomCode.empty()) {
+        const std::string roomCode = ExtractInviteRoomCode(effectiveConnect);
+        if (effectiveConnect.rfind(kPhotonPrefix, 0) == 0 && !roomCode.empty()) {
             ReFixPhotonP2P::RegisterRoomHost(roomCode, p.steamId);
         }
-        const std::string& connectPayload = roomCode.empty() ? p.connect : roomCode;
+        const std::string& connectPayload = roomCode.empty() ? effectiveConnect : roomCode;
         GameRichPresenceJoinRequested_t cb = {};
         cb.m_steamIDFriend = CSteamID(p.steamId);
         strncpy_s(cb.m_rgchConnect, connectPayload.c_str(), _TRUNCATE);
@@ -874,7 +888,7 @@ void App::Join(const net::RemotePlayer& p) {
             ShowInfo(i18n::T("Room code copied", "Código de sala copiado"),
                      std::string(i18n::T("Paste it in Join Room: ", "Pégalo en Unirse a sala: ")) + roomCode);
         }
-    } else if (p.ip != 0) {
+    } else if (!hasNativeSteamLobby && p.ip != 0) {
         // Direct IP connect without rich presence connect string: queue to main thread (satisfies R5)
         char ipBuf[64];
         snprintf(ipBuf, sizeof(ipBuf), "connect %u.%u.%u.%u:%u",

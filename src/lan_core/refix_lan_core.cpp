@@ -1607,16 +1607,19 @@ public:
                 if (token.empty()) continue;
 
                 LanEndpoint ep;
+                bool validTarget = false;
                 if (token.find(':') != std::string::npos) {
                     ep = LanEndpoint::Parse(token);
+                    validTarget = ep.IsValid();
                 } else {
                     in_addr parsed{};
                     if (inet_pton(AF_INET, token.c_str(), &parsed) == 1) {
                         ep.ipv4 = ntohl(parsed.s_addr);
-                        ep.port = discoveryPort;
+                        ep.port = 0; // Leave 0 so BroadcastDiscoveryPacket sweeps fallback ports.
+                        validTarget = (ep.ipv4 != 0);
                     }
                 }
-                if (ep.IsValid()) {
+                if (validTarget) {
                     customEndpoints.push_back(ep);
                     LanFirewall::Get().AddAllowedIp(ep.ipv4);
                 }

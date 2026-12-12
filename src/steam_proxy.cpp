@@ -4,6 +4,7 @@
 #pragma comment(lib, "user32.lib")
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -4429,7 +4430,8 @@ static int Intercepted_SteamAPI_ISteamNetworkingUtils_GetRelayNetworkStatus(void
         g_pfn_Flat_GetRelayNetworkStatus(self, pDetails);
     }
     DWORD elapsed = (g_steamInitTick != 0) ? (GetTickCount() - g_steamInitTick) : 2000;
-    int avail = (elapsed >= 1500) ? k_eRelayAvail_Current : 2;
+    // In LAN mode, SDR relay availability is immediate instead of delaying 1500ms.
+    int avail = (!ReFix::NetworkModeManager::IsOnline() || elapsed >= 1500) ? k_eRelayAvail_Current : 2;
 
     if (pDetails) {
         auto* d = static_cast<ReFix_SteamRelayNetworkStatus_t*>(pDetails);
@@ -4599,9 +4601,7 @@ static fn_SteamAPI_UnregisterCallback_t g_pfn_UnregisterCallback = nullptr;
 
 static void Intercepted_SteamAPI_UnregisterCallback(void* pCallback) {
     UntrackRelayCallback(pCallback);
-    if (g_godotIsEngine) {
-        UntrackCallback(pCallback);
-    }
+    UntrackCallback(pCallback);
     {
         std::lock_guard<std::mutex> lg(g_pendingAuthMutex);
         for (auto it = g_pendingAuthCallbacks.begin(); it != g_pendingAuthCallbacks.end(); ) {
@@ -4634,8 +4634,8 @@ static void Intercepted_SteamAPI_RegisterCallback(void* pCallback, int iCallback
     if (iCallback == 333) ReFixLog("  -> Intercepted GameLobbyJoinRequested_t (333)");
     else if (iCallback == 337) ReFixLog("  -> Intercepted GameRichPresenceJoinRequested_t (337)");
 
-    // Track callbacks for Godot LobbyEnter_t synthesis
-    if (g_godotIsEngine && (iCallback == LobbyEnter_t::k_iCallback || iCallback == 333 || iCallback == 337)) {
+    // Track join-request callbacks across all engines plus LobbyEnter_t for Godot.
+    if (iCallback == 333 || iCallback == 337 || (g_godotIsEngine && iCallback == LobbyEnter_t::k_iCallback)) {
         TrackCallback(pCallback, iCallback);
     }
 
@@ -5425,9 +5425,174 @@ static void InstallGdkExitHook() {
     });
 }
 
+struct PendingSteamUriEvent {
+    int iCallback = 0;
+    uint64_t lobbyId = 0;
+    uint64_t friendId = 0;
+    std::string connectStr;
+};
+static std::mutex g_steamUriMutex;
+static std::vector<PendingSteamUriEvent> g_pendingSteamUriEvents;
+
+static void DispatchTrackedCallback(int iCallback, const void* payload) {
+    std::vector<GodotCallbackEntry> snapshot;
+    {
+        std::lock_guard<std::mutex> lg(g_callbackMutex);
+        snapshot = g_registeredCallbacks;
+    }
+    for (const auto& entry : snapshot) {
+        if (entry.iCallback != iCallback || !entry.pCallback) continue;
+        void** vt = *(void***)entry.pCallback;
+        if (!vt || !vt[0]) continue;
+        using fn_Run_t = void(__thiscall*)(void*, const void*);
+        ((fn_Run_t)vt[0])(entry.pCallback, payload);
+    }
+}
+
+static void DispatchPendingSteamUriCallbacks() {
+    std::vector<PendingSteamUriEvent> pending;
+    {
+        std::lock_guard<std::mutex> lg(g_steamUriMutex);
+        if (g_pendingSteamUriEvents.empty()) return;
+        pending.swap(g_pendingSteamUriEvents);
+    }
+#pragma pack(push, 8)
+    struct RefixGameLobbyJoinRequested {
+        uint64_t m_steamIDLobby;
+        uint64_t m_steamIDFriend;
+    };
+    struct RefixGameRichPresenceJoinRequested {
+        uint64_t m_steamIDFriend;
+        char     m_rgchConnect[256];
+    };
+#pragma pack(pop)
+    for (const auto& ev : pending) {
+        if (ev.iCallback == 333) {
+            RefixGameLobbyJoinRequested req{};
+            req.m_steamIDLobby = ev.lobbyId;
+            req.m_steamIDFriend = ev.friendId;
+            if (!ReFix::NetworkModeManager::IsOnline()) {
+                UnrealSteamEmu::PostCallback(333, &req, sizeof(req));
+            } else {
+                DispatchTrackedCallback(333, &req);
+            }
+        } else if (ev.iCallback == 337) {
+            RefixGameRichPresenceJoinRequested req{};
+            req.m_steamIDFriend = ev.friendId;
+            strncpy_s(req.m_rgchConnect, sizeof(req.m_rgchConnect), ev.connectStr.c_str(), _TRUNCATE);
+            if (!ReFix::NetworkModeManager::IsOnline()) {
+                UnrealSteamEmu::PostCallback(337, &req, sizeof(req));
+            } else {
+                DispatchTrackedCallback(337, &req);
+            }
+        }
+    }
+}
+
+static bool TryHandleSteamUriW(const wchar_t* file) {
+    if (!file || _wcsnicmp(file, L"steam://", 8) != 0) return false;
+    const wchar_t* rest = file + 8;
+    if (_wcsnicmp(rest, L"joinlobby/", 10) == 0) {
+        const wchar_t* p = rest + 10;
+        wchar_t* end = nullptr;
+        unsigned long long appId = wcstoull(p, &end, 10);
+        uint64_t lobbyId = 0;
+        uint64_t friendId = 0;
+        if (end && *end == L'/') {
+            p = end + 1;
+            lobbyId = wcstoull(p, &end, 10);
+            if (end && *end == L'/') {
+                friendId = wcstoull(end + 1, nullptr, 10);
+            }
+        }
+        if (lobbyId != 0) {
+            ReFixLog("[ShellExecute] Intercepted steam://joinlobby/%llu/%llu/%llu -> dispatching local join",
+                     appId, (unsigned long long)lobbyId, (unsigned long long)friendId);
+            std::lock_guard<std::mutex> lg(g_steamUriMutex);
+            g_pendingSteamUriEvents.push_back({ 333, lobbyId, friendId, {} });
+            return true;
+        }
+    } else if (_wcsnicmp(rest, L"connect/", 8) == 0) {
+        std::wstring ws(rest + 8);
+        int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), nullptr, 0, nullptr, nullptr);
+        std::string utf8(len > 0 ? len : 0, '\0');
+        if (len > 0) WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), (int)ws.size(), utf8.data(), len, nullptr, nullptr);
+        ReFixLog("[ShellExecute] Intercepted steam://connect/%s -> dispatching rich presence join", utf8.c_str());
+        std::lock_guard<std::mutex> lg(g_steamUriMutex);
+        g_pendingSteamUriEvents.push_back({ 337, 0, 0, utf8 });
+        return true;
+    }
+    return false;
+}
+
+static bool TryHandleSteamUriA(const char* file) {
+    if (!file || _strnicmp(file, "steam://", 8) != 0) return false;
+    int len = MultiByteToWideChar(CP_UTF8, 0, file, -1, nullptr, 0);
+    if (len <= 0) return false;
+    std::wstring wfile((size_t)len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, file, -1, wfile.data(), len);
+    return TryHandleSteamUriW(wfile.c_str());
+}
+
+using fn_ShellExecuteW_t = HINSTANCE(WINAPI*)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+using fn_ShellExecuteA_t = HINSTANCE(WINAPI*)(HWND, LPCSTR, LPCSTR, LPCSTR, LPCSTR, INT);
+using fn_ShellExecuteExW_t = BOOL(WINAPI*)(SHELLEXECUTEINFOW*);
+using fn_ShellExecuteExA_t = BOOL(WINAPI*)(SHELLEXECUTEINFOA*);
+static fn_ShellExecuteW_t g_origShellExecuteW = nullptr;
+static fn_ShellExecuteA_t g_origShellExecuteA = nullptr;
+static fn_ShellExecuteExW_t g_origShellExecuteExW = nullptr;
+static fn_ShellExecuteExA_t g_origShellExecuteExA = nullptr;
+
+static HINSTANCE WINAPI Hook_ShellExecuteW(HWND hwnd, LPCWSTR op, LPCWSTR file, LPCWSTR params, LPCWSTR dir, INT show) {
+    if (TryHandleSteamUriW(file)) return (HINSTANCE)33;
+    return g_origShellExecuteW ? g_origShellExecuteW(hwnd, op, file, params, dir, show) : (HINSTANCE)2;
+}
+static HINSTANCE WINAPI Hook_ShellExecuteA(HWND hwnd, LPCSTR op, LPCSTR file, LPCSTR params, LPCSTR dir, INT show) {
+    if (TryHandleSteamUriA(file)) return (HINSTANCE)33;
+    return g_origShellExecuteA ? g_origShellExecuteA(hwnd, op, file, params, dir, show) : (HINSTANCE)2;
+}
+static BOOL WINAPI Hook_ShellExecuteExW(SHELLEXECUTEINFOW* info) {
+    if (info && TryHandleSteamUriW(info->lpFile)) {
+        info->hInstApp = (HINSTANCE)33;
+        info->hProcess = nullptr;
+        return TRUE;
+    }
+    return g_origShellExecuteExW ? g_origShellExecuteExW(info) : FALSE;
+}
+static BOOL WINAPI Hook_ShellExecuteExA(SHELLEXECUTEINFOA* info) {
+    if (info && TryHandleSteamUriA(info->lpFile)) {
+        info->hInstApp = (HINSTANCE)33;
+        info->hProcess = nullptr;
+        return TRUE;
+    }
+    return g_origShellExecuteExA ? g_origShellExecuteExA(info) : FALSE;
+}
+
+static void InstallShellExecuteHooks() {
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+    HMODULE shell32 = GetModuleHandleA("shell32.dll");
+    if (!shell32) shell32 = LoadLibraryA("shell32.dll");
+    if (!shell32) return;
+    MH_Initialize();
+    auto hook = [&](const char* name, void* detour, void** orig) {
+        if (void* target = (void*)GetProcAddress(shell32, name)) {
+            if (MH_CreateHook(target, detour, orig) == MH_OK) {
+                MH_EnableHook(target);
+            }
+        }
+    };
+    hook("ShellExecuteW",   (void*)&Hook_ShellExecuteW,   (void**)&g_origShellExecuteW);
+    hook("ShellExecuteA",   (void*)&Hook_ShellExecuteA,   (void**)&g_origShellExecuteA);
+    hook("ShellExecuteExW", (void*)&Hook_ShellExecuteExW, (void**)&g_origShellExecuteExW);
+    hook("ShellExecuteExA", (void*)&Hook_ShellExecuteExA, (void**)&g_origShellExecuteExA);
+}
+
 static void ReFixInitializePre() {
     if (IsHelperOrToolProcess()) return;
     InstallGdkExitHook();
+    InstallShellExecuteHooks();
     ApplySteamEnv();
     ReFix_InstallPortableXAudio2();  // before the engine starts its sound system
     InstallD3D9CompatHook();
@@ -6013,6 +6178,7 @@ extern "C" __declspec(dllexport) void SteamAPI_RunCallbacks() {
     refix::source::MainThreadQueue::Drain();
     refix::rooms::Tick();
     ReFixSteamFlat::ServiceMainThread();
+    DispatchPendingSteamUriCallbacks();
     auto provider = ReFix::ProviderFactory::GetSteamProvider();
     if (provider) {
         provider->RunCallbacks();
@@ -6047,6 +6213,7 @@ extern "C" __declspec(dllexport) void SteamAPI_ManualDispatch_RunFrame(uint32_t 
         UnrealSteamEmu::ManualDispatch_RunFrame(hSteamPipe);
     }
     ReFixSteamFlat::ServiceMainThread();
+    DispatchPendingSteamUriCallbacks();
     DispatchPendingAuthCallbacks();
 #if REFIX_LAN_EDITION
     ReFixIL2CPP::Update();
@@ -6235,6 +6402,7 @@ extern "C" __declspec(dllexport) void SteamAPI_Shutdown() {
     UnrealSteamEmu::FlushUserStats();
 #if REFIX_LAN_EDITION
     ReFixOverlay::Shutdown();   // after the stats flush, so the last achievements go up too
+    refix::overlay::saves::UninstallFileSystemHooks();
 #endif
     ReFixPhotonP2P::Shutdown();
     refix::playfab::Shutdown();
@@ -6393,11 +6561,29 @@ extern "C" __declspec(dllexport) void* SteamAPI_SteamUser_v021() {
 }
 
 extern "C" __declspec(dllexport) void* SteamAPI_SteamUser_v022() {
+    if (!ReFix::NetworkModeManager::IsOnline()) {
+        return UnrealSteamEmu::GetGenericInterface("SteamUser022");
+    }
+    if (EnsureOriginal()) {
+        typedef void* (*fn_t)();
+        static fn_t pfn = nullptr;
+        if (!pfn && g_hOriginalDll) pfn = (fn_t)GetProcAddress(g_hOriginalDll, "SteamAPI_SteamUser_v022");
+        if (pfn) return pfn();
+    }
     auto provider = ReFix::ProviderFactory::GetSteamProvider();
     return provider ? provider->GetSteamUser() : nullptr;
 }
 
 extern "C" __declspec(dllexport) void* SteamAPI_SteamUser_v023() {
+    if (!ReFix::NetworkModeManager::IsOnline()) {
+        return UnrealSteamEmu::GetGenericInterface("SteamUser023");
+    }
+    if (EnsureOriginal()) {
+        typedef void* (*fn_t)();
+        static fn_t pfn = nullptr;
+        if (!pfn && g_hOriginalDll) pfn = (fn_t)GetProcAddress(g_hOriginalDll, "SteamAPI_SteamUser_v023");
+        if (pfn) return pfn();
+    }
     auto provider = ReFix::ProviderFactory::GetSteamProvider();
     return provider ? provider->GetSteamUser() : nullptr;
 }
@@ -6475,7 +6661,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamGenericInt
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUser(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamUser();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamUser021");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6488,7 +6674,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUser(void*
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamFriends(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamFriends();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamFriends017");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6501,7 +6687,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamFriends(vo
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUtils(void* self, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamUtils();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamUtils010");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, const char*);
@@ -6514,7 +6700,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamUtils(void
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmaking(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamMatchmaking();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamMatchMaking009");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6527,7 +6713,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmakin
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmakingServers(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamMatchmakingServers();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamMatchMakingServers002");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6540,7 +6726,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamMatchmakin
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamApps(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamApps();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "STEAMAPPS_INTERFACE_VERSION008");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -6553,7 +6739,7 @@ extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamApps(void*
 
 extern "C" __declspec(dllexport) void* SteamAPI_ISteamClient_GetISteamNetworking(void* self, int32_t hSteamUser, int32_t hSteamPipe, const char* pchVersion) {
     if (!ReFix::NetworkModeManager::IsOnline()) {
-        return UnrealSteamEmu::GetSteamNetworking();
+        return UnrealSteamEmu::GetGenericInterface(pchVersion ? pchVersion : "SteamNetworking006");
     }
     if (EnsureOriginal()) {
         typedef void* (*fn_t)(void*, int32_t, int32_t, const char*);
@@ -7179,6 +7365,10 @@ extern "C" __declspec(dllexport) uint64_t ReFix_GetLastRemoteClientSteamID() {
     return g_lastRemoteClientSteamID.load();
 }
 
+extern "C" __declspec(dllexport) void ReFix_SetExternalLobbyState(uint64_t lobbyId, uint32_t members, uint32_t maxMembers, bool joinable) {
+    UnrealSteamEmu::SetExternalLobbyState(lobbyId, members, maxMembers, joinable);
+}
+
 extern "C" __declspec(dllexport) bool ReFix_PromptPurchase(uint32_t appId, const char* itemName, const char* itemDesc, void (*onComplete)(bool approved, void* ctx), void* ctx) {
 #if REFIX_LAN_EDITION
     if (!ReFixOverlay::IsEnabled()) return false;
@@ -7410,6 +7600,7 @@ static FARPROC LookupLanExport(const char* name) {
         { "SteamAPI_ISteamFriends_ClearRichPresence", (FARPROC)SteamAPI_ISteamFriends_ClearRichPresence },
         { "SteamAPI_ISteamUser_GetSteamID", (FARPROC)SteamAPI_ISteamUser_GetSteamID },
         { "SteamAPI_ISteamUser_BLoggedOn", (FARPROC)SteamAPI_ISteamUser_BLoggedOn },
+        { "SteamAPI_ISteamUser_GetAuthSessionTicket", (FARPROC)SteamAPI_ISteamUser_GetAuthSessionTicket },
         { "SteamAPI_ISteamUtils_GetImageSize", (FARPROC)SteamAPI_ISteamUtils_GetImageSize },
         { "SteamAPI_ISteamUtils_GetImageRGBA", (FARPROC)SteamAPI_ISteamUtils_GetImageRGBA },
         { "SteamAPI_ISteamUserStats_RequestCurrentStats", (FARPROC)SteamAPI_ISteamUserStats_RequestCurrentStats },

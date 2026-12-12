@@ -561,8 +561,26 @@ void BecomePopup() {
     g_childOf = nullptr;
 }
 
-void SetStyles(Mode m) {
-    LONG_PTR ex = BaseExStyle() | WS_EX_TOPMOST;
+HWND PickInsertAfterForForeignForeground(HWND gameHwnd, HWND overlayHwnd, HWND fg) {
+    const HWND prevGame = gameHwnd ? GetWindow(gameHwnd, GW_HWNDPREV) : nullptr;
+    if (prevGame && prevGame != overlayHwnd && (GetWindowLongPtrW(prevGame, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        return prevGame;
+    }
+    if (fg && (GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        return fg;
+    }
+    return nullptr;
+}
+
+bool ShouldUseTopmostOverlay(Mode m, const GameWindow& gw, bool fgOurs) {
+    if (m == Mode::Hidden || g_childOf) return false;
+    const bool gameTopmost = gw.hwnd && (GetWindowLongPtrW(gw.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    return fgOurs && gameTopmost;
+}
+
+void SetStyles(Mode m, bool wantTopmost) {
+    LONG_PTR ex = BaseExStyle();
+    if (wantTopmost) ex |= WS_EX_TOPMOST;
     if (m == Mode::Toast) {
         ex |= (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
     } else if (!ReFixIsWine()) {
@@ -645,14 +663,26 @@ void ApplyMode(Mode m, const GameWindow& gw) {
                 SetForegroundWindow(gw.hwnd);
             }
         }
+        const HWND fgBefore = GetForegroundWindow();
+        const bool fgOursBefore = !fgBefore || IsOurProcessWindow(fgBefore);
+        const bool wantTopmostBefore = ShouldUseTopmostOverlay(m, gw, fgOursBefore);
         if ((m == Mode::Overlay || m == Mode::Dialog) && CanHostAsChild(gw)) {
             BecomeChild(gw.hwnd);
         } else if (m == Mode::Hidden) {
             ShowWindow(g_hwnd, SW_HIDE);
+            if ((GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                SetWindowPos(g_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (!g_childOf && GetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT) != 0) {
+                SetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT, 0);
+            }
         } else {
-            SetStyles(m);
-            if (wine && (m == Mode::Overlay || m == Mode::Dialog) && gw.hwnd) {
+            SetStyles(m, wantTopmostBefore);
+            if (gw.hwnd && !gw.minimized && IsWindow(gw.hwnd) &&
+                GetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT) != (LONG_PTR)gw.hwnd) {
                 SetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT, (LONG_PTR)gw.hwnd);
+            }
+            if (wine && (m == Mode::Overlay || m == Mode::Dialog) && gw.hwnd) {
                 ReleaseCapture();
                 SuspendGameRawInput();
                 DWORD gameThread = GetWindowThreadProcessId(gw.hwnd, NULL);
@@ -670,34 +700,57 @@ void ApplyMode(Mode m, const GameWindow& gw) {
     } else if (!g_childOf && (m == Mode::Overlay || m == Mode::Dialog) && CanHostAsChild(gw)) {
         BecomeChild(gw.hwnd);
     }
-    if (!g_childOf && (m == Mode::Overlay || m == Mode::Dialog)) {
-        const HWND fg = GetForegroundWindow();
-        const bool fgOurs = !fg || IsOurProcessWindow(fg);
-        static bool placedTopmost = true;
-        const bool gameTopmost = gw.hwnd && (GetWindowLongPtrW(gw.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-        const bool wantTopmost = fgOurs || gameTopmost;
-        if (wantTopmost != placedTopmost) {
-            SetWindowPos(g_hwnd, wantTopmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            placedTopmost = wantTopmost;
+
+    if (m == Mode::Hidden) return;
+
+    if (!g_childOf) {
+        // Own the popup by gw.hwnd on Windows too so Windows DWM/User32 keeps it
+        // bound above its own game window and behind any other focused window.
+        const HWND desiredOwner = (gw.hwnd && !gw.minimized && IsWindow(gw.hwnd)) ? gw.hwnd : nullptr;
+        if ((HWND)GetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT) != desiredOwner) {
+            SetWindowLongPtrW(g_hwnd, GWLP_HWNDPARENT, (LONG_PTR)desiredOwner);
         }
     }
 
-    if (m == Mode::Hidden) return;
+    const HWND fg = GetForegroundWindow();
+    const bool fgOurs = !fg || IsOurProcessWindow(fg);
+    const bool wantTopmost = ShouldUseTopmostOverlay(m, gw, fgOurs);
+
+    if (!g_childOf) {
+        const bool isTopmostNow = (GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (wantTopmost != isTopmostNow) {
+            SetWindowPos(g_hwnd, wantTopmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (!wantTopmost && fg && !fgOurs) {
+            const HWND prevGame = gw.hwnd ? GetWindow(gw.hwnd, GW_HWNDPREV) : nullptr;
+            if (prevGame != g_hwnd) {
+                const HWND insertAfter = PickInsertAfterForForeignForeground(gw.hwnd, g_hwnd, fg);
+                if (insertAfter && GetWindow(g_hwnd, GW_HWNDPREV) != insertAfter) {
+                    SetWindowPos(g_hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+    }
+
     const RECT r = TargetRect(m, gw);
     static RECT placed{};
     ResizeSurface((UINT)(r.right - r.left), (UINT)(r.bottom - r.top));
     static Mode placedMode = Mode::Hidden;
     static HWND placedChildOf = nullptr;
 
-    const HWND fg = GetForegroundWindow();
-    const bool fgOurs = !fg || IsOurProcessWindow(fg);
-
     bool justShown = false;
     if (!EqualRect(&r, &placed) || placedMode != m || placedChildOf != g_childOf || !IsWindowVisible(g_hwnd)) {
         justShown = !IsWindowVisible(g_hwnd);
-        const bool gameTopmost = gw.hwnd && (GetWindowLongPtrW(gw.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-        const HWND zAfter = g_childOf ? HWND_TOP : ((fgOurs || gameTopmost || m == Mode::Toast) ? HWND_TOPMOST : HWND_NOTOPMOST);
+        HWND zAfter = HWND_TOP;
+        if (g_childOf) {
+            zAfter = HWND_TOP;
+        } else if (wantTopmost) {
+            zAfter = HWND_TOPMOST;
+        } else if (!fgOurs) {
+            const HWND insertAfter = PickInsertAfterForForeignForeground(gw.hwnd, g_hwnd, fg);
+            zAfter = insertAfter ? insertAfter : HWND_NOTOPMOST;
+        }
         const bool noActivate = (m == Mode::Toast) || !fgOurs;
         const UINT flags = SWP_FRAMECHANGED | (noActivate ? SWP_NOACTIVATE : 0) | SWP_SHOWWINDOW;
         SetWindowPos(g_hwnd, zAfter, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
@@ -798,7 +851,7 @@ void Render(const GameWindow& gw, const pad::State& padState) {
     g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
     g_ctx->ClearRenderTargetView(g_rtv, clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    const HRESULT hr = PresentFrame(1);
+    const HRESULT hr = PresentFrame(0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) g_deviceLost = true;
 }
 
@@ -845,7 +898,7 @@ bool InitThread() {
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc);
-    g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | (ReFixIsWine() ? 0 : WS_EX_TOOLWINDOW), kClassName, L"ReFix LAN",
+    g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | (ReFixIsWine() ? 0 : WS_EX_TOOLWINDOW), kClassName, L"ReFix LAN",
                              WS_POPUP, 0, 0, std::max(64, GetSystemMetrics(SM_CXSCREEN)), std::max(64, GetSystemMetrics(SM_CYSCREEN)), nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_hwnd || !CreateDeviceAndSurface((UINT)std::max(64, GetSystemMetrics(SM_CXSCREEN)), (UINT)std::max(64, GetSystemMetrics(SM_CYSCREEN)))) return false;
 
@@ -975,7 +1028,7 @@ DWORD WINAPI HostThread(LPVOID) {
             lastRenderedMode = g_mode;
         }
         const ULONGLONG elapsed = GetTickCount64() - lastRenderMs;
-        const DWORD waitMs = (elapsed < kFrameBudgetMs) ? (DWORD)(kFrameBudgetMs - elapsed) : 1;
+        const DWORD waitMs = (elapsed < kFrameBudgetMs) ? (DWORD)(kFrameBudgetMs - elapsed) : 0;
         MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
     }
     ResumeGameRawInput();

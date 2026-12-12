@@ -59,7 +59,7 @@ std::string TrimAscii(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-std::string ReadNetworkIniSetting(const char* key) {
+std::string ReadNetworkIniSetting(const char* key, const char* fallbackSection = nullptr) {
     std::vector<std::string> iniCandidates;
     auto pushDirIni = [&](const std::string& dir) {
         if (!dir.empty()) iniCandidates.push_back(dir + "ReFix.ini");
@@ -89,13 +89,54 @@ std::string ReadNetworkIniSetting(const char* key) {
 
     for (const auto& cand : iniCandidates) {
         if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            char buf[128] = {};
+            char buf[1024] = {};
             GetPrivateProfileStringA("Network", key, "", buf, sizeof(buf), cand.c_str());
+            if (!buf[0] && fallbackSection) {
+                GetPrivateProfileStringA(fallbackSection, key, "", buf, sizeof(buf), cand.c_str());
+            }
             std::string val = TrimAscii(buf);
             if (!val.empty()) return val;
         }
     }
     return "";
+}
+
+std::vector<uint32_t> ReadCustomBroadcastTargets() {
+    std::string raw;
+    char envBuf[1024] = {};
+    DWORD n = GetEnvironmentVariableA("REFIX_NETWORK_CUSTOMBROADCASTS", envBuf, sizeof(envBuf));
+    if (n > 0 && n < sizeof(envBuf)) raw = TrimAscii(std::string(envBuf, n));
+    if (raw.empty()) raw = ReadNetworkIniSetting("CustomBroadcasts", "Unreal.Networking");
+
+    std::vector<uint32_t> out;
+    size_t start = 0;
+    while (start < raw.size()) {
+        size_t end = raw.find_first_of(",;\r\n", start);
+        if (end == std::string::npos) end = raw.size();
+        std::string tok = TrimAscii(raw.substr(start, end - start));
+        start = end + 1;
+        if (tok.empty()) continue;
+        size_t colon = tok.find(':');
+        if (colon != std::string::npos) tok = tok.substr(0, colon);
+        in_addr addr{};
+        if (inet_pton(AF_INET, tok.c_str(), &addr) == 1 && addr.s_addr != 0 && addr.s_addr != INADDR_NONE) {
+            out.push_back(ntohl(addr.s_addr));
+        }
+    }
+    return out;
+}
+
+bool MatchesCustomBroadcastSubnet(uint32_t ip, uint8_t prefixLen, const std::vector<uint32_t>& targets) {
+    if (targets.empty()) return false;
+    uint32_t mask = (prefixLen >= 1 && prefixLen < 32) ? (~0u << (32 - prefixLen)) : 0xFFFFFFFFu;
+    for (uint32_t target : targets) {
+        if ((ip & mask) == (target & mask)) return true;
+        // Gaming VPNs share a fixed overlay block even when Windows reports a tighter adapter mask.
+        if ((ip & 0xFF000000u) == 0x1A000000u && (target & 0xFF000000u) == 0x1A000000u) return true;
+        if ((ip & 0xFF000000u) == 0x19000000u && (target & 0xFF000000u) == 0x19000000u) return true;
+        if ((ip & 0xFFC00000u) == 0x64400000u && (target & 0xFFC00000u) == 0x64400000u) return true;
+    }
+    return false;
 }
 
 uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
@@ -162,6 +203,7 @@ uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
         std::string reason;
     };
     std::vector<Candidate> candidates;
+    const std::vector<uint32_t> customTargets = ReadCustomBroadcastTargets();
     uint8_t explicitPrefixLen = 24;
     bool foundExplicitOnAdapter = false;
 
@@ -289,6 +331,11 @@ uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
                 if (isVBoxDefault) {
                     score -= 150;
                     reason += " (VirtualBox Subnet)";
+                }
+
+                if (MatchesCustomBroadcastSubnet(ip, prefixLen, customTargets)) {
+                    score += 250;
+                    reason += " (Matches CustomBroadcasts)";
                 }
 
                 Candidate cand;
@@ -1692,8 +1739,8 @@ bool LanTransport::BroadcastDiscoveryPacket(MsgType type, const void* data, size
     }
 
     // 5. Custom broadcast targets (e.g. ZeroTier, Tailscale, Radmin VPN endpoints)
-    // Dispatched strictly to each endpoint's designated port (or targetPort/discoveryPort)
-    // without multiplying across 16 local fallback ports, avoiding socket buffer exhaustion.
+    // Port-less entries sweep the primary discovery port and the first 6 fallback ports
+    // so multi-instance or occupied-port peers still receive discovery packets.
     std::vector<LanEndpoint> customTargets;
     {
         std::lock_guard<std::mutex> lock(m_customBroadcastMutex);
@@ -1701,19 +1748,30 @@ bool LanTransport::BroadcastDiscoveryPacket(MsgType type, const void* data, size
     }
     if (!customTargets.empty()) {
         std::unordered_set<uint64_t> sentKeys;
-        for (const auto& ep : customTargets) {
-            if (ep.ipv4 == 0) continue;
-            uint16_t dstPort = (ep.port != 0) ? ep.port : ((targetPort != 0) ? targetPort : m_discoveryPort);
-            uint64_t key = (static_cast<uint64_t>(ep.ipv4) << 16) | dstPort;
-            if (!sentKeys.insert(key).second) continue;
-
+        auto sendCustom = [&](uint32_t ipv4, uint16_t dstPort) {
+            uint64_t key = (static_cast<uint64_t>(ipv4) << 16) | dstPort;
+            if (!sentKeys.insert(key).second) return;
             sockaddr_in sin{};
             sin.sin_family = AF_INET;
-            sin.sin_addr.s_addr = htonl(ep.ipv4);
+            sin.sin_addr.s_addr = htonl(ipv4);
             sin.sin_port = htons(dstPort);
             WireSend(reinterpret_cast<const char*>(buffer.data()),
                      static_cast<int>(buffer.size()),
                      reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+        };
+        for (const auto& ep : customTargets) {
+            if (ep.ipv4 == 0) continue;
+            if (ep.port != 0) {
+                sendCustom(ep.ipv4, ep.port);
+            } else if (targetPort != 0) {
+                sendCustom(ep.ipv4, targetPort);
+            } else {
+                sendCustom(ep.ipv4, m_discoveryPort);
+                constexpr size_t kCustomFallbackSweep = 6;
+                for (size_t i = 0; i < kCustomFallbackSweep && i < (sizeof(REFIX_FALLBACK_DISCOVERY_PORTS) / sizeof(REFIX_FALLBACK_DISCOVERY_PORTS[0])); ++i) {
+                    sendCustom(ep.ipv4, REFIX_FALLBACK_DISCOVERY_PORTS[i]);
+                }
+            }
         }
     }
 

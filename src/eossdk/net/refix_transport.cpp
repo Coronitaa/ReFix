@@ -74,6 +74,45 @@ std::string ResolveConfiguredLocalIp(const char*& outSource) {
     return "";
 }
 
+std::vector<uint32_t> ParseCustomBroadcastIps() {
+    std::string raw;
+    char envBuf[1024] = {};
+    DWORD n = GetEnvironmentVariableA("REFIX_NETWORK_CUSTOMBROADCASTS", envBuf, (DWORD)sizeof(envBuf));
+    if (n > 0 && n < sizeof(envBuf)) raw = Trim(std::string(envBuf, n));
+    if (raw.empty()) raw = Trim(Config::Get().GetString("Network", "CustomBroadcasts", ""));
+    if (raw.empty()) raw = Trim(Config::Get().GetString("Unreal.Networking", "CustomBroadcasts", ""));
+
+    std::vector<uint32_t> out;
+    size_t start = 0;
+    while (start < raw.size()) {
+        size_t end = raw.find_first_of(",;\r\n", start);
+        if (end == std::string::npos) end = raw.size();
+        std::string tok = Trim(raw.substr(start, end - start));
+        start = end + 1;
+        if (tok.empty()) continue;
+        size_t colon = tok.find(':');
+        if (colon != std::string::npos) tok = tok.substr(0, colon);
+        in_addr addr{};
+        if (inet_pton(AF_INET, tok.c_str(), &addr) == 1 && addr.s_addr != 0 && addr.s_addr != INADDR_NONE) {
+            out.push_back(ntohl(addr.s_addr));
+        }
+    }
+    return out;
+}
+
+bool MatchesCustomBroadcastSubnet(uint32_t ip, uint8_t prefixLen, const std::vector<uint32_t>& targets) {
+    if (targets.empty()) return false;
+    uint32_t mask = (prefixLen >= 1 && prefixLen < 32) ? (~0u << (32 - prefixLen)) : 0xFFFFFFFFu;
+    for (uint32_t target : targets) {
+        if ((ip & mask) == (target & mask)) return true;
+        // Gaming VPNs share a fixed overlay block even when Windows reports a tighter adapter mask.
+        if ((ip & 0xFF000000u) == 0x1A000000u && (target & 0xFF000000u) == 0x1A000000u) return true;
+        if ((ip & 0xFF000000u) == 0x19000000u && (target & 0xFF000000u) == 0x19000000u) return true;
+        if ((ip & 0xFFC00000u) == 0x64400000u && (target & 0xFFC00000u) == 0x64400000u) return true;
+    }
+    return false;
+}
+
 // Best-effort local IPv4 with [Network] LocalIP override and adapter scoring.
 LocalIpv4Info DiscoverLocalIpv4() {
     ULONG outBufLen = 15000;
@@ -110,6 +149,7 @@ LocalIpv4Info DiscoverLocalIpv4() {
         int      score;
     };
     std::vector<Candidate> candidates;
+    const std::vector<uint32_t> customTargets = ParseCustomBroadcastIps();
 
     if (ret == NO_ERROR) {
         for (PIP_ADAPTER_ADDRESSES curr = pAddresses; curr != nullptr; curr = curr->Next) {
@@ -210,6 +250,7 @@ LocalIpv4Info DiscoverLocalIpv4() {
 
                 if (isApipa) score -= 100;
                 if (isVBoxDefault) score -= 150;
+                if (MatchesCustomBroadcastSubnet(ip, prefixLen, customTargets)) score += 250;
 
                 candidates.push_back({ip, prefixLen, score});
             }
@@ -341,17 +382,38 @@ bool Transport::Start() {
     }
 
     // Additional broadcast targets for VPNs and multi-subnet setups.
+    m_extraBroadcasts.clear();
     std::string extras = cfg.GetString("Network", "CustomBroadcasts", "");
+    if (extras.empty()) extras = cfg.GetString("Unreal.Networking", "CustomBroadcasts", "");
+    if (extras.empty()) {
+        char envBuf[1024] = {};
+        DWORD n = GetEnvironmentVariableA("REFIX_NETWORK_CUSTOMBROADCASTS", envBuf, (DWORD)sizeof(envBuf));
+        if (n > 0 && n < sizeof(envBuf)) extras.assign(envBuf, n);
+    }
     size_t start = 0;
     while (start < extras.size()) {
-        size_t comma = extras.find(',', start);
-        std::string one = Trim(extras.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
-        if (!one.empty()) {
-            uint32_t addr = inet_addr(one.c_str());
-            if (addr != INADDR_NONE) m_extraBroadcasts.push_back(addr);
+        size_t end = extras.find_first_of(",;\r\n", start);
+        if (end == std::string::npos) end = extras.size();
+        std::string one = Trim(extras.substr(start, end - start));
+        start = end + 1;
+        if (one.empty()) continue;
+        Endpoint ep;
+        bool ok = false;
+        if (one.find(':') != std::string::npos) {
+            ep = Endpoint::Parse(one);
+            ok = ep.Valid();
+        } else {
+            in_addr parsed{};
+            if (inet_pton(AF_INET, one.c_str(), &parsed) == 1 && parsed.s_addr != 0 && parsed.s_addr != INADDR_NONE) {
+                ep.Ipv4 = parsed.s_addr;
+                ep.Port = 0; // Port-less entries sweep discovery fallback ports in SendToGroup.
+                ok = true;
+            }
         }
-        if (comma == std::string::npos) break;
-        start = comma + 1;
+        if (ok) {
+            m_extraBroadcasts.push_back(ep);
+            refix::lan::LanFirewall::Get().AddAllowedIp(ntohl(ep.Ipv4));
+        }
     }
 
     m_socket      = (uintptr_t)s;
@@ -441,7 +503,10 @@ bool Transport::SendToGroup(const void* data, size_t len) {
             blast(htonl(hostIp | ~mask));
         }
     }
-    for (uint32_t extra : m_extraBroadcasts) any = blast(extra) || any;
+    for (const Endpoint& extra : m_extraBroadcasts) {
+        if (extra.Port != 0) any = blastPort(extra.Ipv4, extra.Port) || any;
+        else any = blast(extra.Ipv4) || any;
+    }
     return any;
 }
 

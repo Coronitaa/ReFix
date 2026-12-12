@@ -115,7 +115,10 @@ __declspec(dllexport) EResult SteamAPI_ISteamNetworkingSockets_GetConnectionReal
 }
 
 __declspec(dllexport) bool SteamAPI_ISteamNetworkingSockets_GetQuickConnectionStatus(void* self, HSteamNetConnection hConn, SteamNetworkingQuickConnectionStatus* pStats) {
-    return false;
+    auto* s = ResolveSockets(self);
+    if (!s || !pStats) return false;
+    // SteamNetworkingQuickConnectionStatus is #defined to SteamNetConnectionRealTimeStatus_t in Valve headers.
+    return s->GetConnectionRealTimeStatus(hConn, pStats, 0, nullptr) == k_EResultOK;
 }
 
 __declspec(dllexport) int SteamAPI_ISteamNetworkingSockets_GetDetailedConnectionStatus(void* self, HSteamNetConnection hConn, char* pszBuf, int cbBuf) {

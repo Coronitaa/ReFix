@@ -24,9 +24,9 @@ $ignorePatterns = @(
     "*.unpacked.exe*", "*.steamstub.exe*", "*.original.exe*", "*redist*",
     "*EasyAntiCheat*", "*eac_server*", "*BEService*", "*BattlEye*", "*cefprocess*",
     "*CefSharp*", "*QtWebEngineProcess*", "*createdump*",
-    "*EOSBootstrapper*", "*gamelaunchhelper*",
+    "*EOSBootstrapper*", "*gamelaunchhelper*", "*.refix_orig*",
     # ReFix's own helpers (Steam host, Fusion Shared server, mods tool) are never the game
-    "*refix_steamhost*", "*ReFixFusionShared*", "*refixmod*"
+    "*refix_steamhost*", "*ReFixFusionShared*", "*refixmod*", "*refix_eac_bypass*"
 )
 
 $deprioritizePatterns = @(
@@ -40,19 +40,27 @@ $deprioritizePatterns = @(
 # 1. Detect Engine Type
 $engineType = "Native"
 
-# Unity detection
-$unityData = Get-ChildItem -LiteralPath $target -Directory -Filter "*_Data" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+# Unity detection: validate *_Data contains Unity assets so unrelated *_Data folders (e.g. NightReign) don't false-match
+$unityData = $null
+$dataDirs = Get-ChildItem -LiteralPath $target -Directory -Filter "*_Data" -Recurse -ErrorAction SilentlyContinue
+foreach ($d in $dataDirs) {
+    if ((Test-Path -LiteralPath (Join-Path $d.FullName "globalgamemanagers")) -or
+        (Test-Path -LiteralPath (Join-Path $d.FullName "data.unity3d")) -or
+        (Test-Path -LiteralPath (Join-Path $d.FullName "Managed")) -or
+        (Test-Path -LiteralPath (Join-Path $d.FullName "il2cpp_data"))) {
+        $unityData = $d
+        break
+    }
+}
 $unityDll = Get-ChildItem -LiteralPath $target -File -Filter "UnityPlayer.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($unityData -or $unityDll) {
+$gameAssembly = Get-ChildItem -LiteralPath $target -File -Filter "GameAssembly.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($unityData -or $unityDll -or $gameAssembly) {
     $engineType = "Unity"
 }
 
-# Unreal detection
-if (Test-Path -LiteralPath (Join-Path $target "Engine")) {
-    $engineType = "Unreal"
-}
+# Unreal detection: require Engine\Binaries or *-Win64-Shipping.exe (bare Engine folders can exist in non-UE games)
 $unrealShipping = Get-ChildItem -LiteralPath $target -File -Filter "*-Win64-Shipping.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($unrealShipping) {
+if ($unrealShipping -or (Test-Path -LiteralPath (Join-Path $target "Engine\Binaries"))) {
     $engineType = "Unreal"
 }
 
@@ -187,6 +195,21 @@ if ($gameName -like "*_Windows") {
     $gameName = $gameName.Substring(0, $gameName.Length - 8)
 } elseif ($gameName -like "*_Win64") {
     $gameName = $gameName.Substring(0, $gameName.Length - 6)
+}
+
+# Self-contained Godot exports append the PCK and end with a 4-byte "GDPC" trailer
+if ($engineType -eq "Native" -and $chosenExe -and (Test-Path -LiteralPath $chosenExe.FullName)) {
+    try {
+        $fs = [System.IO.File]::OpenRead($chosenExe.FullName)
+        if ($fs.Length -ge 4) {
+            $fs.Seek(-4, [System.IO.SeekOrigin]::End) | Out-Null
+            $tail = New-Object byte[] 4
+            if ($fs.Read($tail, 0, 4) -eq 4 -and [System.Text.Encoding]::ASCII.GetString($tail) -eq "GDPC") {
+                $engineType = "Godot"
+            }
+        }
+        $fs.Close()
+    } catch {}
 }
 
 # 3. Detect Original AppID across all potential files

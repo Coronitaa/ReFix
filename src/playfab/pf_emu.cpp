@@ -8,6 +8,7 @@
 #include "../minhook/MinHook.h"
 #include "../overlay/overlay_settings.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -451,6 +452,7 @@ struct PartyEndpointObj {
     uint64_t ownerSteamId = 0;
     std::string entityId;
     bool isLocal = false;
+    bool destroyed = false;
     struct PartyNetworkObj* network = nullptr;
     struct PartyUserObj* localUser = nullptr;
 };
@@ -472,8 +474,17 @@ struct PartyChatObj {
     std::string lang = "en-US";
     bool isLocal = true;
     bool muted = false;
+    bool incomingAudioMuted = false;
+    bool incomingTextMuted = false;
+    float renderVolume = 1.0f;
     PartyUserObj* localUser = nullptr;
     PartyDeviceObj* device = nullptr;
+};
+
+struct PartyInvitationObj {
+    std::string id;
+    std::string creatorEntityId;
+    PARTY_INVITATION_CONFIGURATION cfg{};
 };
 
 struct PartyNetworkObj {
@@ -483,10 +494,17 @@ struct PartyNetworkObj {
     PARTY_NETWORK_CONFIGURATION config{};
     std::vector<PartyUserObj*> localUsers;
     std::vector<PartyDeviceObj*> devices;
+    std::vector<PartyChatObj*> chatControls;
     std::vector<std::unique_ptr<PartyEndpointObj>> endpoints;
+    std::vector<std::unique_ptr<PartyInvitationObj>> invitations;
+    std::vector<PARTY_ENDPOINT_HANDLE> cachedEpHandles;
+    std::vector<PARTY_INVITATION_HANDLE> cachedInvHandles;
+    std::vector<PARTY_CHAT_CONTROL_HANDLE> cachedChatHandles;
+    std::vector<PARTY_LOCAL_USER_HANDLE> cachedUserHandles;
     uint16_t nextHostEpId = 1;
     uint16_t nextClientEpId = 0;
     bool isHost = false;
+    bool destroyed = false;
 };
 
 struct PartyBatch {
@@ -519,9 +537,15 @@ std::vector<std::unique_ptr<PartyUserObj>> g_partyUsers;
 std::vector<std::unique_ptr<PartyDeviceObj>> g_partyDevices;
 PartyDeviceObj* g_localPartyDevice = nullptr;
 std::vector<std::unique_ptr<PartyNetworkObj>> g_partyNetworks;
+std::vector<std::unique_ptr<PartyEndpointObj>> g_retiredPartyEndpoints;
 std::vector<std::unique_ptr<PartyChatObj>> g_partyChats;
 std::vector<std::unique_ptr<PartyBatch>> g_pendingPartyEvents;
 std::unordered_map<const void*, std::unique_ptr<PartyBatch>> g_inflightPartyBatches;
+
+PartyError PartyFail(const char* fn, const char* reason = "") {
+    ReFixLog("[PlayFab-Party] Warning: %s returned 1%s%s", fn, (reason && reason[0]) ? " - " : "", reason ? reason : "");
+    return 1;
+}
 
 PartyBatch* NextPartyBatchLocked() {
     auto b = std::make_unique<PartyBatch>();
@@ -544,7 +568,7 @@ PartyDeviceObj* GetOrCreateDeviceLocked(uint64_t steamId, bool isLocal) {
 
 PartyNetworkObj* FindPartyNetworkLocked(const std::string& netId) {
     for (auto& n : g_partyNetworks) {
-        if (n->networkId == netId) return n.get();
+        if (!n->destroyed && n->networkId == netId) return n.get();
     }
     return nullptr;
 }
@@ -554,11 +578,36 @@ bool ValidPartyNetworkLocked(PARTY_NETWORK_HANDLE h) {
     return false;
 }
 
-PartyEndpointObj* FindEndpointByHandleLocked(PARTY_ENDPOINT_HANDLE h, PartyNetworkObj** outNet = nullptr) {
+bool ValidActivePartyNetworkLocked(PARTY_NETWORK_HANDLE h) {
+    for (auto& n : g_partyNetworks) if ((PARTY_NETWORK_HANDLE)n.get() == h && !n->destroyed) return true;
+    return false;
+}
+
+bool IsDeviceInAnyActiveNetworkLocked(PartyDeviceObj* dev) {
+    for (const auto& n : g_partyNetworks) {
+        if (n->destroyed) continue;
+        for (PartyDeviceObj* d : n->devices) {
+            if (d == dev) return true;
+        }
+    }
+    return false;
+}
+
+PartyEndpointObj* FindEndpointByHandleLocked(PARTY_ENDPOINT_HANDLE h, PartyNetworkObj** outNet = nullptr, bool includeRetired = true) {
     for (auto& n : g_partyNetworks) {
         for (auto& e : n->endpoints) {
-            if ((PARTY_ENDPOINT_HANDLE)e.get() == h) {
+            if ((PARTY_ENDPOINT_HANDLE)e.get() == h && (includeRetired || !e->destroyed)) {
                 if (outNet) *outNet = n.get();
+                return e.get();
+            }
+        }
+    }
+    if (includeRetired) {
+        for (auto& e : g_retiredPartyEndpoints) {
+            if ((PARTY_ENDPOINT_HANDLE)e.get() == h) {
+                if (outNet) {
+                    *outNet = (e->network && ValidPartyNetworkLocked((PARTY_NETWORK_HANDLE)e->network)) ? e->network : nullptr;
+                }
                 return e.get();
             }
         }
@@ -566,14 +615,103 @@ PartyEndpointObj* FindEndpointByHandleLocked(PARTY_ENDPOINT_HANDLE h, PartyNetwo
     return nullptr;
 }
 
+void RetirePeerEndpointsLocked(PartyNetworkObj* net, uint64_t peerSteamId, bool allEndpoints, bool emitDestroyed) {
+    if (!net) return;
+    PartyBatch* b = nullptr;
+    for (auto it = net->endpoints.begin(); it != net->endpoints.end();) {
+        PartyEndpointObj* ep = it->get();
+        const bool match = allEndpoints || (!ep->isLocal && ep->ownerSteamId == peerSteamId);
+        if (match) {
+            ep->destroyed = true;
+            if (emitDestroyed) {
+                if (!b) b = NextPartyBatchLocked();
+                auto* sc = b->Alloc<PARTY_ENDPOINT_DESTROYED_STATE_CHANGE>();
+                sc->stateChange.stateChangeType = PARTY_SC_ENDPOINT_DESTROYED;
+                sc->network = (PARTY_NETWORK_HANDLE)net;
+                sc->endpoint = (PARTY_ENDPOINT_HANDLE)ep;
+                sc->reason = 1; // Disconnected
+                b->ptrs.push_back(&sc->stateChange);
+            }
+            g_retiredPartyEndpoints.push_back(std::move(*it));
+            it = net->endpoints.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void RemoveRemoteDeviceLocked(PartyNetworkObj* net, uint64_t peerSteamId, bool allRemote, bool emitEvents) {
+    if (!net) return;
+    PartyBatch* b = nullptr;
+    for (auto dit = net->devices.begin(); dit != net->devices.end();) {
+        PartyDeviceObj* d = *dit;
+        if (d && !d->isLocal && (allRemote || d->steamId == peerSteamId)) {
+            dit = net->devices.erase(dit);
+            if (emitEvents) {
+                if (!b) b = NextPartyBatchLocked();
+                auto* sc = b->Alloc<PARTY_REMOTE_DEVICE_LEFT_NETWORK_STATE_CHANGE>();
+                sc->stateChange.stateChangeType = PARTY_SC_REMOTE_DEVICE_LEFT_NETWORK;
+                sc->reason = 1;
+                sc->device = (PARTY_DEVICE_HANDLE)d;
+                sc->network = (PARTY_NETWORK_HANDLE)net;
+                b->ptrs.push_back(&sc->stateChange);
+                if (!IsDeviceInAnyActiveNetworkLocked(d)) {
+                    auto* sc2 = b->Alloc<PARTY_REMOTE_DEVICE_DESTROYED_STATE_CHANGE>();
+                    sc2->stateChange.stateChangeType = PARTY_SC_REMOTE_DEVICE_DESTROYED;
+                    sc2->device = (PARTY_DEVICE_HANDLE)d;
+                    b->ptrs.push_back(&sc2->stateChange);
+                }
+            }
+        } else {
+            ++dit;
+        }
+    }
+}
+
+PartyInvitationObj* AddInvitationLocked(PartyNetworkObj* net, const std::string& id, const std::string& creatorEntId, uint32_t revocability = 0) {
+    if (!net) return nullptr;
+    for (auto& existing : net->invitations) {
+        if (existing->id == id) return existing.get();
+    }
+    auto inv = std::make_unique<PartyInvitationObj>();
+    inv->id = id.empty() ? net->networkId : id;
+    inv->creatorEntityId = creatorEntId;
+    inv->cfg.identifier = inv->id.c_str();
+    inv->cfg.revocability = revocability;
+    inv->cfg.entityIdCount = 0;
+    inv->cfg.entityIds = nullptr;
+    PartyInvitationObj* raw = inv.get();
+    net->invitations.push_back(std::move(inv));
+    return raw;
+}
+
+PartyInvitationObj* FindInvitationByHandleLocked(PARTY_INVITATION_HANDLE h) {
+    for (auto& n : g_partyNetworks) {
+        for (auto& inv : n->invitations) {
+            if ((PARTY_INVITATION_HANDLE)inv.get() == h) return inv.get();
+        }
+    }
+    return nullptr;
+}
+
+PartyChatObj* FindChatControlByHandleLocked(PARTY_CHAT_CONTROL_HANDLE h) {
+    for (auto& c : g_partyChats) {
+        if ((PARTY_CHAT_CONTROL_HANDLE)c.get() == h) return c.get();
+    }
+    return nullptr;
+}
+
 void SendPartyEndpointsToPeer(PartyNetworkObj* net, uint64_t targetSteamId) {
+    if (!net || net->destroyed) return;
     std::vector<uint8_t> pkt;
     WriteStr(pkt, net->networkId);
     uint32_t localCount = 0;
-    for (const auto& ep : net->endpoints) if (ep->ownerSteamId == transport::LocalSteamId()) ++localCount;
+    for (const auto& ep : net->endpoints) {
+        if (!ep->destroyed && ep->ownerSteamId == transport::LocalSteamId()) ++localCount;
+    }
     WriteU32(pkt, localCount);
     for (const auto& ep : net->endpoints) {
-        if (ep->ownerSteamId == transport::LocalSteamId()) {
+        if (!ep->destroyed && ep->ownerSteamId == transport::LocalSteamId()) {
             WriteU16(pkt, ep->uniqueId);
             WriteU64(pkt, ep->ownerSteamId);
             WriteStr(pkt, ep->entityId);
@@ -583,6 +721,7 @@ void SendPartyEndpointsToPeer(PartyNetworkObj* net, uint64_t targetSteamId) {
 }
 
 void BroadcastPartyEndpointsLocked(PartyNetworkObj* net) {
+    if (!net || net->destroyed) return;
     bool sentToHost = false;
     const uint64_t selfSid = transport::LocalSteamId();
     for (PartyDeviceObj* d : net->devices) {
@@ -597,8 +736,9 @@ void BroadcastPartyEndpointsLocked(PartyNetworkObj* net) {
 }
 
 void RegisterRemoteEndpointLocked(PartyNetworkObj* net, uint16_t uniqueId, uint64_t ownerSteamId, const std::string& entityId) {
+    if (!net || net->destroyed) return;
     for (const auto& ep : net->endpoints) {
-        if (ep->uniqueId == uniqueId && ep->ownerSteamId == ownerSteamId) return;
+        if (!ep->destroyed && ep->uniqueId == uniqueId && ep->ownerSteamId == ownerSteamId) return;
     }
     bool newDev = true;
     for (PartyDeviceObj* d : net->devices) {
@@ -825,6 +965,8 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             std::lock_guard<std::mutex> lock(g_partyMu);
             PartyNetworkObj* net = FindPartyNetworkLocked(netId);
             if (!net) break;
+            // Clean up any stale remote endpoints left over from a prior connection by this peer.
+            RetirePeerEndpointsLocked(net, senderSteamId, false, true);
             PartyDeviceObj* rd = GetOrCreateDeviceLocked(senderSteamId, false);
             bool devAdded = true;
             for (auto* d : net->devices) if (d == rd) { devAdded = false; break; }
@@ -842,16 +984,20 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
                 sc2->network = (PARTY_NETWORK_HANDLE)net;
                 b->ptrs.push_back(&sc2->stateChange);
             }
+            std::vector<const PartyEndpointObj*> activeEps;
+            for (const auto& ep : net->endpoints) {
+                if (!ep->destroyed) activeEps.push_back(ep.get());
+            }
             std::vector<uint8_t> ack;
             WriteStr(ack, net->networkId);
-            WriteU32(ack, (uint32_t)net->endpoints.size());
-            for (const auto& ep : net->endpoints) {
+            WriteU32(ack, (uint32_t)activeEps.size());
+            for (const auto* ep : activeEps) {
                 WriteU16(ack, ep->uniqueId);
                 WriteU64(ack, ep->ownerSteamId);
                 WriteStr(ack, ep->entityId);
             }
             ReFixLog("[PlayFab-Party] MSG_PARTY_JOIN from %llu net=%s (localEps=%zu)",
-                     (unsigned long long)senderSteamId, net->networkId.c_str(), net->endpoints.size());
+                     (unsigned long long)senderSteamId, net->networkId.c_str(), activeEps.size());
             transport::SendToPeer(senderSteamId, transport::MSG_PARTY_JOIN_ACK, ack.data(), (uint32_t)ack.size(), true);
             break;
         }
@@ -893,7 +1039,7 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             if (!net) break;
             PartyEndpointObj* senderEp = nullptr;
             for (const auto& ep : net->endpoints) {
-                if (!ep->isLocal && ep->ownerSteamId == senderSteamId && ep->uniqueId == senderUid) {
+                if (!ep->destroyed && !ep->isLocal && ep->ownerSteamId == senderSteamId && ep->uniqueId == senderUid) {
                     senderEp = ep.get();
                     break;
                 }
@@ -901,7 +1047,7 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             if (!senderEp) {
                 RegisterRemoteEndpointLocked(net, senderUid, senderSteamId, "");
                 for (const auto& ep : net->endpoints) {
-                    if (!ep->isLocal && ep->ownerSteamId == senderSteamId && ep->uniqueId == senderUid) {
+                    if (!ep->destroyed && !ep->isLocal && ep->ownerSteamId == senderSteamId && ep->uniqueId == senderUid) {
                         senderEp = ep.get();
                         break;
                     }
@@ -909,7 +1055,7 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             }
             std::vector<PARTY_ENDPOINT_HANDLE> receivers;
             for (const auto& ep : net->endpoints) {
-                if (ep->isLocal && (targetUid == 0 || ep->uniqueId == targetUid)) {
+                if (!ep->destroyed && ep->isLocal && (targetUid == 0 || ep->uniqueId == targetUid)) {
                     receivers.push_back((PARTY_ENDPOINT_HANDLE)ep.get());
                 }
             }
@@ -935,34 +1081,13 @@ void OnPlayFabPacket(uint64_t senderSteamId, uint8_t msgType, const uint8_t* pay
             std::lock_guard<std::mutex> lock(g_partyMu);
             PartyNetworkObj* net = FindPartyNetworkLocked(netId);
             if (!net) break;
-            for (auto it = net->endpoints.begin(); it != net->endpoints.end();) {
-                if (!(*it)->isLocal && (*it)->ownerSteamId == senderSteamId) {
-                    PartyBatch* b = NextPartyBatchLocked();
-                    auto* sc = b->Alloc<PARTY_ENDPOINT_DESTROYED_STATE_CHANGE>();
-                    sc->stateChange.stateChangeType = PARTY_SC_ENDPOINT_DESTROYED;
-                    sc->network = (PARTY_NETWORK_HANDLE)net;
-                    sc->endpoint = (PARTY_ENDPOINT_HANDLE)it->get();
-                    sc->reason = 1; // Disconnected
-                    b->ptrs.push_back(&sc->stateChange);
-                    it = net->endpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            for (auto dit = net->devices.begin(); dit != net->devices.end();) {
-                if (!(*dit)->isLocal && (*dit)->steamId == senderSteamId) {
-                    PartyBatch* b = NextPartyBatchLocked();
-                    auto* sc = b->Alloc<PARTY_REMOTE_DEVICE_LEFT_NETWORK_STATE_CHANGE>();
-                    sc->stateChange.stateChangeType = PARTY_SC_REMOTE_DEVICE_LEFT_NETWORK;
-                    sc->reason = 1;
-                    sc->device = (PARTY_DEVICE_HANDLE)(*dit);
-                    sc->network = (PARTY_NETWORK_HANDLE)net;
-                    b->ptrs.push_back(&sc->stateChange);
-                    dit = net->devices.erase(dit);
-                } else {
-                    ++dit;
-                }
-            }
+            // Keep retired endpoints alive until FinishProcessingStateChanges so
+            // PARTY_SC_ENDPOINT_DESTROYED handlers can query PartyEndpointGetEntityId/etc.
+            RetirePeerEndpointsLocked(net, senderSteamId, false, true);
+            RemoveRemoteDeviceLocked(net, senderSteamId, false, true);
+            ReFixLog("[PlayFab-Party] MSG_PARTY_LEAVE from %llu net=%s (remainingEps=%zu, remainingDevs=%zu)",
+                     (unsigned long long)senderSteamId, net->networkId.c_str(),
+                     net->endpoints.size(), net->devices.size());
             break;
         }
     }
@@ -1593,11 +1718,14 @@ PartyError __stdcall Hook_PartyInitialize(PartyString, PARTY_HANDLE* handle) {
 PartyError __stdcall Hook_PartyCleanup(PARTY_HANDLE) {
     std::lock_guard<std::mutex> lock(g_partyMu);
     for (const auto& n : g_partyNetworks) {
-        std::vector<uint8_t> pkt;
-        WriteStr(pkt, n->networkId);
-        transport::Broadcast(transport::MSG_PARTY_LEAVE, pkt.data(), (uint32_t)pkt.size(), true);
+        if (!n->destroyed) {
+            std::vector<uint8_t> pkt;
+            WriteStr(pkt, n->networkId);
+            transport::Broadcast(transport::MSG_PARTY_LEAVE, pkt.data(), (uint32_t)pkt.size(), true);
+        }
     }
     g_partyNetworks.clear();
+    g_retiredPartyEndpoints.clear();
     g_partyChats.clear();
     g_partyUsers.clear();
     g_pendingPartyEvents.clear();
@@ -1642,6 +1770,9 @@ PartyError __stdcall Hook_PartyFinishProcessingStateChanges(
     if (!stateChanges) return kPartyErrorSuccess;
     std::lock_guard<std::mutex> lock(g_partyMu);
     g_inflightPartyBatches.erase(stateChanges);
+    if (g_retiredPartyEndpoints.size() > 256 && g_pendingPartyEvents.empty() && g_inflightPartyBatches.empty()) {
+        g_retiredPartyEndpoints.clear();
+    }
     return kPartyErrorSuccess;
 }
 
@@ -1716,6 +1847,7 @@ PartyError __stdcall Hook_PartyCreateNewNetwork(
     std::lock_guard<std::mutex> lock(g_partyMu);
     if (!g_localPartyDevice) g_localPartyDevice = GetOrCreateDeviceLocked(selfSid, true);
     net->devices.push_back(g_localPartyDevice);
+    AddInvitationLocked(net.get(), invite, localUser ? ((PartyUserObj*)localUser)->entityId : http::EntityIdFromSteamId(selfSid), invCfg ? invCfg->revocability : 0);
     PARTY_NETWORK_DESCRIPTOR descCopy = net->descriptor;
     g_partyNetworks.push_back(std::move(net));
 
@@ -1761,6 +1893,7 @@ PartyError __stdcall Hook_PartyConnectToNetwork(
         created->config.maxEndpointsPerDeviceCount = 4;
         if (!g_localPartyDevice) g_localPartyDevice = GetOrCreateDeviceLocked(transport::LocalSteamId(), true);
         created->devices.push_back(g_localPartyDevice);
+        AddInvitationLocked(created.get(), netId, http::EntityIdFromSteamId(hostSid));
         net = created.get();
         g_partyNetworks.push_back(std::move(created));
     }
@@ -1824,9 +1957,9 @@ PartyError __stdcall Hook_PartyDeserializeNetworkDescriptor(PartyString str, PAR
 }
 
 PartyError __stdcall Hook_PartyNetworkGetNetworkDescriptor(PARTY_NETWORK_HANDLE network, PARTY_NETWORK_DESCRIPTOR* outDesc) {
-    if (!outDesc) return 1;
+    if (!outDesc) return PartyFail("PartyNetworkGetNetworkDescriptor", "null outDesc");
     std::lock_guard<std::mutex> lock(g_partyMu);
-    if (!ValidPartyNetworkLocked(network)) return 1;
+    if (!ValidPartyNetworkLocked(network)) return PartyFail("PartyNetworkGetNetworkDescriptor", "invalid net");
     *outDesc = ((PartyNetworkObj*)network)->descriptor;
     return kPartyErrorSuccess;
 }
@@ -1834,7 +1967,7 @@ PartyError __stdcall Hook_PartyNetworkGetNetworkDescriptor(PARTY_NETWORK_HANDLE 
 PartyError __stdcall Hook_PartyNetworkAuthenticateLocalUser(
     PARTY_NETWORK_HANDLE network, PARTY_LOCAL_USER_HANDLE localUser, PartyString inviteId, void* asyncId) {
     std::lock_guard<std::mutex> lock(g_partyMu);
-    if (!ValidPartyNetworkLocked(network)) return 1;
+    if (!ValidActivePartyNetworkLocked(network)) return PartyFail("PartyNetworkAuthenticateLocalUser", "inactive/invalid net");
     auto* net = (PartyNetworkObj*)network;
     if (localUser) net->localUsers.push_back((PartyUserObj*)localUser);
     PartyBatch* b = NextPartyBatchLocked();
@@ -1850,11 +1983,23 @@ PartyError __stdcall Hook_PartyNetworkAuthenticateLocalUser(
 
 PartyError __stdcall Hook_PartyNetworkLeaveNetwork(PARTY_NETWORK_HANDLE network, void* asyncId) {
     std::lock_guard<std::mutex> lock(g_partyMu);
-    if (!ValidPartyNetworkLocked(network)) return 1;
+    if (!ValidPartyNetworkLocked(network)) return PartyFail("PartyNetworkLeaveNetwork", "invalid net");
     auto* net = (PartyNetworkObj*)network;
+    if (net->destroyed) return kPartyErrorSuccess;
+    net->destroyed = true;
+
     std::vector<uint8_t> pkt;
     WriteStr(pkt, net->networkId);
     transport::Broadcast(transport::MSG_PARTY_LEAVE, pkt.data(), (uint32_t)pkt.size(), true);
+
+    ReFixLog("[PlayFab-Party] LeaveNetwork net=%s handle=%p (eps=%zu, devs=%zu)",
+             net->networkId.c_str(), net, net->endpoints.size(), net->devices.size());
+
+    RetirePeerEndpointsLocked(net, 0, true, true);
+    RemoveRemoteDeviceLocked(net, 0, true, true);
+    net->devices.clear();
+    net->localUsers.clear();
+    net->chatControls.clear();
 
     PartyBatch* b = NextPartyBatchLocked();
     auto* sc1 = b->Alloc<PARTY_LEAVE_NETWORK_COMPLETED_STATE_CHANGE>();
@@ -1875,7 +2020,7 @@ PartyError __stdcall Hook_PartyNetworkCreateEndpoint(
     PARTY_NETWORK_HANDLE network, PARTY_LOCAL_USER_HANDLE localUser, uint32_t, const PartyString*,
     const PARTY_DATA_BUFFER*, void* asyncId, PARTY_ENDPOINT_HANDLE* outEp) {
     std::lock_guard<std::mutex> lock(g_partyMu);
-    if (!ValidPartyNetworkLocked(network)) return 1;
+    if (!ValidActivePartyNetworkLocked(network)) return PartyFail("PartyNetworkCreateEndpoint", "inactive/invalid net");
     auto* net = (PartyNetworkObj*)network;
     const uint64_t selfSid = transport::LocalSteamId();
 
@@ -1914,9 +2059,9 @@ PartyError __stdcall Hook_PartyNetworkCreateEndpoint(
 
 PartyError __stdcall Hook_PartyNetworkGetDevices(
     PARTY_NETWORK_HANDLE network, uint32_t* deviceCount, const PARTY_DEVICE_HANDLE** devices) {
-    if (!deviceCount || !devices) return 1;
+    if (!deviceCount || !devices) return PartyFail("PartyNetworkGetDevices", "null arg");
     std::lock_guard<std::mutex> lock(g_partyMu);
-    if (!ValidPartyNetworkLocked(network)) return 1;
+    if (!ValidPartyNetworkLocked(network)) return PartyFail("PartyNetworkGetDevices", "invalid net");
     auto* net = (PartyNetworkObj*)network;
     *deviceCount = (uint32_t)net->devices.size();
     *devices = (const PARTY_DEVICE_HANDLE*)net->devices.data();
@@ -1925,16 +2070,16 @@ PartyError __stdcall Hook_PartyNetworkGetDevices(
 
 PartyError __stdcall Hook_PartyNetworkGetDeviceConnectionType(
     PARTY_NETWORK_HANDLE, PARTY_DEVICE_HANDLE, uint32_t* connType) {
-    if (!connType) return 1;
+    if (!connType) return PartyFail("PartyNetworkGetDeviceConnectionType", "null arg");
     *connType = 1; // PARTY_DEVICE_CONNECTION_TYPE_DIRECT_PEER_CONNECTION
     return kPartyErrorSuccess;
 }
 
 PartyError __stdcall Hook_PartyEndpointGetUniqueIdentifier(PARTY_ENDPOINT_HANDLE ep, uint16_t* uid) {
-    if (!uid) return 1;
+    if (!uid) return PartyFail("PartyEndpointGetUniqueIdentifier", "null arg");
     std::lock_guard<std::mutex> lock(g_partyMu);
     PartyEndpointObj* obj = FindEndpointByHandleLocked(ep);
-    if (!obj) return 1;
+    if (!obj) return PartyFail("PartyEndpointGetUniqueIdentifier", "unknown ep");
     *uid = obj->uniqueId;
     return kPartyErrorSuccess;
 }
@@ -1952,8 +2097,8 @@ PartyError __stdcall Hook_PartyEndpointSendMessage(
 
     std::lock_guard<std::mutex> lock(g_partyMu);
     PartyNetworkObj* net = nullptr;
-    PartyEndpointObj* src = FindEndpointByHandleLocked(ep, &net);
-    if (!src || !net) return 1;
+    PartyEndpointObj* src = FindEndpointByHandleLocked(ep, &net, false);
+    if (!src || !net || net->destroyed) return PartyFail("PartyEndpointSendMessage", "invalid/destroyed endpoint or net");
 
     const bool reliable = (options & 0x0001u) != 0;
     const uint32_t recvOpts = options & 0x0003u;
@@ -1978,7 +2123,7 @@ PartyError __stdcall Hook_PartyEndpointSendMessage(
         }
     } else {
         for (uint32_t i = 0; i < targetCount; ++i) {
-            PartyEndpointObj* dst = FindEndpointByHandleLocked(targets[i]);
+            PartyEndpointObj* dst = FindEndpointByHandleLocked(targets[i], nullptr, false);
             if (!dst || dst->isLocal) continue;
             std::vector<uint8_t> pkt;
             WriteStr(pkt, net->networkId);
@@ -2052,12 +2197,19 @@ PartyError __stdcall Hook_PartyDeviceDestroyChatControl(
 }
 
 PartyError __stdcall Hook_PartyNetworkConnectChatControl(
-    PARTY_NETWORK_HANDLE net, PARTY_CHAT_CONTROL_HANDLE chatControl, void* asyncId) {
+    PARTY_NETWORK_HANDLE netH, PARTY_CHAT_CONTROL_HANDLE chatControl, void* asyncId) {
     std::lock_guard<std::mutex> lock(g_partyMu);
+    if (ValidPartyNetworkLocked(netH) && chatControl) {
+        auto* net = (PartyNetworkObj*)netH;
+        auto* ch = (PartyChatObj*)chatControl;
+        if (std::find(net->chatControls.begin(), net->chatControls.end(), ch) == net->chatControls.end()) {
+            net->chatControls.push_back(ch);
+        }
+    }
     PartyBatch* b = NextPartyBatchLocked();
     auto* sc = b->Alloc<PARTY_CONNECT_CHAT_CONTROL_COMPLETED_STATE_CHANGE>();
     sc->stateChange.stateChangeType = PARTY_SC_CONNECT_CHAT_CONTROL_COMPLETED;
-    sc->network = net;
+    sc->network = netH;
     sc->localChatControl = chatControl;
     sc->asyncIdentifier = asyncId;
     b->ptrs.push_back(&sc->stateChange);
@@ -2122,6 +2274,361 @@ PartyError __stdcall Hook_PartyChatControlSetPermissions(PARTY_CHAT_CONTROL_HAND
     return kPartyErrorSuccess;
 }
 
+PartyError __stdcall Hook_PartyEndpointGetEntityId(PARTY_ENDPOINT_HANDLE ep, PartyString* entityId) {
+    if (!entityId || !ep) return PartyFail("PartyEndpointGetEntityId", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyEndpointObj* obj = FindEndpointByHandleLocked(ep);
+    if (!obj) return PartyFail("PartyEndpointGetEntityId", "unknown ep");
+    *entityId = obj->entityId.c_str();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyEndpointGetEntityType(PARTY_ENDPOINT_HANDLE ep, PartyString* entityType) {
+    if (!entityType || !ep) return PartyFail("PartyEndpointGetEntityType", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (!FindEndpointByHandleLocked(ep)) return PartyFail("PartyEndpointGetEntityType", "unknown ep");
+    *entityType = kTitlePlayerType;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyEndpointIsLocal(PARTY_ENDPOINT_HANDLE ep, PartyBool* isLocal) {
+    if (!isLocal || !ep) return PartyFail("PartyEndpointIsLocal", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyEndpointObj* obj = FindEndpointByHandleLocked(ep);
+    if (!obj) return PartyFail("PartyEndpointIsLocal", "unknown ep");
+    *isLocal = obj->isLocal ? 1 : 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyEndpointGetDevice(PARTY_ENDPOINT_HANDLE ep, PARTY_DEVICE_HANDLE* device) {
+    if (!device || !ep) return PartyFail("PartyEndpointGetDevice", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyNetworkObj* net = nullptr;
+    PartyEndpointObj* obj = FindEndpointByHandleLocked(ep, &net);
+    if (!obj) return PartyFail("PartyEndpointGetDevice", "unknown ep");
+    PartyDeviceObj* found = nullptr;
+    if (net) {
+        for (PartyDeviceObj* d : net->devices) {
+            if (d && d->steamId == obj->ownerSteamId) { found = d; break; }
+        }
+    }
+    if (!found) found = GetOrCreateDeviceLocked(obj->ownerSteamId, obj->isLocal);
+    *device = (PARTY_DEVICE_HANDLE)found;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyEndpointGetLocalUser(PARTY_ENDPOINT_HANDLE ep, PARTY_LOCAL_USER_HANDLE* localUser) {
+    if (!localUser || !ep) return PartyFail("PartyEndpointGetLocalUser", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyEndpointObj* obj = FindEndpointByHandleLocked(ep);
+    if (!obj) return PartyFail("PartyEndpointGetLocalUser", "unknown ep");
+    *localUser = (PARTY_LOCAL_USER_HANDLE)obj->localUser;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyEndpointGetNetwork(PARTY_ENDPOINT_HANDLE ep, PARTY_NETWORK_HANDLE* network) {
+    if (!network || !ep) return PartyFail("PartyEndpointGetNetwork", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyNetworkObj* net = nullptr;
+    if (!FindEndpointByHandleLocked(ep, &net) || !net) return PartyFail("PartyEndpointGetNetwork", "unknown ep/net");
+    *network = (PARTY_NETWORK_HANDLE)net;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyDeviceIsLocal(PARTY_DEVICE_HANDLE dev, PartyBool* isLocal) {
+    if (!isLocal || !dev) return PartyFail("PartyDeviceIsLocal", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    for (const auto& d : g_partyDevices) {
+        if ((PARTY_DEVICE_HANDLE)d.get() == dev) {
+            *isLocal = d->isLocal ? 1 : 0;
+            return kPartyErrorSuccess;
+        }
+    }
+    return PartyFail("PartyDeviceIsLocal", "unknown dev");
+}
+
+PartyError __stdcall Hook_PartyGetRegions(PARTY_HANDLE, uint32_t* count, const PARTY_REGION** regions) {
+    if (!count || !regions) return 1;
+    static const PARTY_REGION kRegions[] = {
+        { "EastUs", 12 },
+        { "WestUs", 25 },
+        { "WestEurope", 42 }
+    };
+    *count = 3;
+    *regions = kRegions;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyNetworkGetEndpoints(PARTY_NETWORK_HANDLE netH, uint32_t* count, const PARTY_ENDPOINT_HANDLE** endpoints) {
+    if (!count || !endpoints) return PartyFail("PartyNetworkGetEndpoints", "null arg");
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (!ValidPartyNetworkLocked(netH)) return PartyFail("PartyNetworkGetEndpoints", "invalid net");
+    auto* net = (PartyNetworkObj*)netH;
+    net->cachedEpHandles.clear();
+    for (const auto& ep : net->endpoints) {
+        if (!ep->destroyed) net->cachedEpHandles.push_back((PARTY_ENDPOINT_HANDLE)ep.get());
+    }
+    *count = (uint32_t)net->cachedEpHandles.size();
+    *endpoints = net->cachedEpHandles.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyNetworkGetLocalUsers(PARTY_NETWORK_HANDLE netH, uint32_t* count, const PARTY_LOCAL_USER_HANDLE** users) {
+    if (!count || !users) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (!ValidPartyNetworkLocked(netH)) return 1;
+    auto* net = (PartyNetworkObj*)netH;
+    net->cachedUserHandles.clear();
+    for (PartyUserObj* u : net->localUsers) net->cachedUserHandles.push_back((PARTY_LOCAL_USER_HANDLE)u);
+    *count = (uint32_t)net->cachedUserHandles.size();
+    *users = net->cachedUserHandles.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyNetworkGetChatControls(PARTY_NETWORK_HANDLE netH, uint32_t* count, const PARTY_CHAT_CONTROL_HANDLE** chats) {
+    if (!count || !chats) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (!ValidPartyNetworkLocked(netH)) return 1;
+    auto* net = (PartyNetworkObj*)netH;
+    net->cachedChatHandles.clear();
+    for (PartyChatObj* c : net->chatControls) net->cachedChatHandles.push_back((PARTY_CHAT_CONTROL_HANDLE)c);
+    *count = (uint32_t)net->cachedChatHandles.size();
+    *chats = net->cachedChatHandles.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyNetworkGetInvitations(PARTY_NETWORK_HANDLE netH, uint32_t* count, const PARTY_INVITATION_HANDLE** invitations) {
+    if (!count || !invitations) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (!ValidPartyNetworkLocked(netH)) return 1;
+    auto* net = (PartyNetworkObj*)netH;
+    net->cachedInvHandles.clear();
+    for (const auto& inv : net->invitations) net->cachedInvHandles.push_back((PARTY_INVITATION_HANDLE)inv.get());
+    *count = (uint32_t)net->cachedInvHandles.size();
+    *invitations = net->cachedInvHandles.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyNetworkCreateInvitation(
+    PARTY_NETWORK_HANDLE netH, PARTY_LOCAL_USER_HANDLE localUser, const PARTY_INVITATION_CONFIGURATION* cfg,
+    void* asyncId, PARTY_INVITATION_HANDLE* outInv) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (!ValidPartyNetworkLocked(netH)) return 1;
+    auto* net = (PartyNetworkObj*)netH;
+    const std::string invId = (cfg && cfg->identifier && cfg->identifier[0]) ? cfg->identifier : MakeGuidString(transport::LocalSteamId());
+    const std::string creator = localUser ? ((PartyUserObj*)localUser)->entityId : http::EntityIdFromSteamId(transport::LocalSteamId());
+    PartyInvitationObj* inv = AddInvitationLocked(net, invId, creator, cfg ? cfg->revocability : 0);
+    if (outInv) *outInv = (PARTY_INVITATION_HANDLE)inv;
+
+    PartyBatch* b = NextPartyBatchLocked();
+    auto* sc1 = b->Alloc<PARTY_CREATE_INVITATION_COMPLETED_STATE_CHANGE>();
+    sc1->stateChange.stateChangeType = PARTY_SC_CREATE_INVITATION_COMPLETED;
+    sc1->network = netH;
+    sc1->localUser = localUser;
+    sc1->asyncIdentifier = asyncId;
+    sc1->invitation = (PARTY_INVITATION_HANDLE)inv;
+    b->ptrs.push_back(&sc1->stateChange);
+
+    auto* sc2 = b->Alloc<PARTY_INVITATION_CREATED_STATE_CHANGE>();
+    sc2->stateChange.stateChangeType = PARTY_SC_INVITATION_CREATED;
+    sc2->network = netH;
+    sc2->invitation = (PARTY_INVITATION_HANDLE)inv;
+    b->ptrs.push_back(&sc2->stateChange);
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyInvitationGetInvitationConfiguration(PARTY_INVITATION_HANDLE invH, const PARTY_INVITATION_CONFIGURATION** cfg) {
+    if (!cfg || !invH) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyInvitationObj* inv = FindInvitationByHandleLocked(invH);
+    if (!inv) return 1;
+    *cfg = &inv->cfg;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyInvitationGetCreatorEntityId(PARTY_INVITATION_HANDLE invH, PartyString* entityId) {
+    if (!entityId || !invH) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyInvitationObj* inv = FindInvitationByHandleLocked(invH);
+    if (!inv) return 1;
+    *entityId = inv->creatorEntityId.c_str();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyGetNetworks(PARTY_HANDLE, uint32_t* count, const PARTY_NETWORK_HANDLE** networks) {
+    if (!count || !networks) return 1;
+    static std::vector<PARTY_NETWORK_HANDLE> s_nets;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    s_nets.clear();
+    for (const auto& n : g_partyNetworks) {
+        if (!n->destroyed) s_nets.push_back((PARTY_NETWORK_HANDLE)n.get());
+    }
+    *count = (uint32_t)s_nets.size();
+    *networks = s_nets.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyGetLocalUsers(PARTY_HANDLE, uint32_t* count, const PARTY_LOCAL_USER_HANDLE** users) {
+    if (!count || !users) return 1;
+    static std::vector<PARTY_LOCAL_USER_HANDLE> s_users;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    s_users.clear();
+    for (const auto& u : g_partyUsers) s_users.push_back((PARTY_LOCAL_USER_HANDLE)u.get());
+    *count = (uint32_t)s_users.size();
+    *users = s_users.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyGetChatControls(PARTY_HANDLE, uint32_t* count, const PARTY_CHAT_CONTROL_HANDLE** chats) {
+    if (!count || !chats) return 1;
+    static std::vector<PARTY_CHAT_CONTROL_HANDLE> s_chats;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    s_chats.clear();
+    for (const auto& c : g_partyChats) s_chats.push_back((PARTY_CHAT_CONTROL_HANDLE)c.get());
+    *count = (uint32_t)s_chats.size();
+    *chats = s_chats.data();
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetLocalUser(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_LOCAL_USER_HANDLE* localUser) {
+    if (!localUser || !ch) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyChatObj* obj = FindChatControlByHandleLocked(ch);
+    if (!obj) return 1;
+    *localUser = (PARTY_LOCAL_USER_HANDLE)obj->localUser;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetEntityType(PARTY_CHAT_CONTROL_HANDLE ch, PartyString* entityType) {
+    if (!entityType || !ch) return 1;
+    *entityType = kTitlePlayerType;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetLanguage(PARTY_CHAT_CONTROL_HANDLE ch, PartyString* lang) {
+    if (!lang || !ch) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyChatObj* obj = FindChatControlByHandleLocked(ch);
+    *lang = obj ? obj->lang.c_str() : "en-US";
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSetAudioRenderVolume(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_CHAT_CONTROL_HANDLE, float volume) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (PartyChatObj* obj = FindChatControlByHandleLocked(ch)) obj->renderVolume = volume;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetAudioRenderVolume(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_CHAT_CONTROL_HANDLE, float* volume) {
+    if (!volume) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyChatObj* obj = FindChatControlByHandleLocked(ch);
+    *volume = obj ? obj->renderVolume : 1.0f;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSetIncomingAudioMuted(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_CHAT_CONTROL_HANDLE, PartyBool muted) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (PartyChatObj* obj = FindChatControlByHandleLocked(ch)) obj->incomingAudioMuted = muted != 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetIncomingAudioMuted(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_CHAT_CONTROL_HANDLE, PartyBool* muted) {
+    if (!muted) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyChatObj* obj = FindChatControlByHandleLocked(ch);
+    *muted = (obj && obj->incomingAudioMuted) ? 1 : 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSetIncomingTextMuted(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_CHAT_CONTROL_HANDLE, PartyBool muted) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    if (PartyChatObj* obj = FindChatControlByHandleLocked(ch)) obj->incomingTextMuted = muted != 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetIncomingTextMuted(PARTY_CHAT_CONTROL_HANDLE ch, PARTY_CHAT_CONTROL_HANDLE, PartyBool* muted) {
+    if (!muted) return 1;
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyChatObj* obj = FindChatControlByHandleLocked(ch);
+    *muted = (obj && obj->incomingTextMuted) ? 1 : 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSetTextChatOptions(PARTY_CHAT_CONTROL_HANDLE ch, uint32_t options, void* asyncId) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyBatch* b = NextPartyBatchLocked();
+    auto* sc = b->Alloc<PARTY_SET_TEXT_CHAT_OPTIONS_COMPLETED_STATE_CHANGE>();
+    sc->stateChange.stateChangeType = PARTY_SC_SET_TEXT_CHAT_OPTIONS_COMPLETED;
+    sc->localChatControl = ch;
+    sc->options = options;
+    sc->asyncIdentifier = asyncId;
+    b->ptrs.push_back(&sc->stateChange);
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSetTranscriptionOptions(PARTY_CHAT_CONTROL_HANDLE ch, uint32_t options, void* asyncId) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyBatch* b = NextPartyBatchLocked();
+    auto* sc = b->Alloc<PARTY_SET_TRANSCRIPTION_OPTIONS_COMPLETED_STATE_CHANGE>();
+    sc->stateChange.stateChangeType = PARTY_SC_SET_TRANSCRIPTION_OPTIONS_COMPLETED;
+    sc->localChatControl = ch;
+    sc->options = options;
+    sc->asyncIdentifier = asyncId;
+    b->ptrs.push_back(&sc->stateChange);
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetLocalChatIndicator(PARTY_CHAT_CONTROL_HANDLE, uint32_t* indicator) {
+    if (!indicator) return 1;
+    *indicator = 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetChatIndicator(PARTY_CHAT_CONTROL_HANDLE, PARTY_CHAT_CONTROL_HANDLE, uint32_t* indicator) {
+    if (!indicator) return 1;
+    *indicator = 0;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlGetAvailableTextToSpeechProfiles(
+    PARTY_CHAT_CONTROL_HANDLE, uint32_t* count, const PARTY_TEXT_TO_SPEECH_PROFILE_HANDLE** profiles) {
+    if (!count || !profiles) return 1;
+    *count = 0;
+    *profiles = nullptr;
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSetTextToSpeechProfile(
+    PARTY_CHAT_CONTROL_HANDLE ch, uint32_t type, PartyString profileId, void* asyncId) {
+    std::lock_guard<std::mutex> lock(g_partyMu);
+    PartyBatch* b = NextPartyBatchLocked();
+    auto* sc = b->Alloc<PARTY_SET_TEXT_TO_SPEECH_PROFILE_COMPLETED_STATE_CHANGE>();
+    sc->stateChange.stateChangeType = PARTY_SC_SET_TEXT_TO_SPEECH_PROFILE_COMPLETED;
+    sc->localChatControl = ch;
+    sc->type = type;
+    sc->profileIdentifier = b->KeepStr(profileId ? profileId : "");
+    sc->asyncIdentifier = asyncId;
+    b->ptrs.push_back(&sc->stateChange);
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSendText(
+    PARTY_CHAT_CONTROL_HANDLE, uint32_t, const PARTY_CHAT_CONTROL_HANDLE*, PartyString, uint32_t, const PARTY_DATA_BUFFER*) {
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartyChatControlSynthesizeTextToSpeech(PARTY_CHAT_CONTROL_HANDLE, uint32_t, PartyString, void*) {
+    return kPartyErrorSuccess;
+}
+
+PartyError __stdcall Hook_PartySetWorkMode(uint32_t, uint32_t) { return kPartyErrorSuccess; }
+PartyError __stdcall Hook_PartyGetWorkMode(uint32_t, uint32_t* mode) { if (mode) *mode = 0; return kPartyErrorSuccess; }
+PartyError __stdcall Hook_PartyDoWork(PARTY_HANDLE, uint32_t) { return kPartyErrorSuccess; }
+PartyError __stdcall Hook_PartySetOption(void*, uint32_t, const void*) { return kPartyErrorSuccess; }
+PartyError __stdcall Hook_PartyGetOption(void*, uint32_t, void*) { return kPartyErrorSuccess; }
+PartyError __stdcall Hook_PartySetThreadAffinityMask(uint32_t, uint64_t) { return kPartyErrorSuccess; }
+
 void HookExport(HMODULE mod, const char* name, void* detour) {
     if (!mod) return;
     void* target = (void*)GetProcAddress(mod, name);
@@ -2133,21 +2640,76 @@ void HookExport(HMODULE mod, const char* name, void* detour) {
     }
 }
 
+std::string DirOfPath(const std::string& path) {
+    const size_t slash = path.find_last_of("\\/");
+    return (slash != std::string::npos) ? path.substr(0, slash + 1) : ".\\";
+}
+
+std::vector<std::string> GetPlayFabSearchDirs(const std::string& iniPath) {
+    std::vector<std::string> dirs;
+    auto addUnique = [&dirs](const std::string& d) {
+        if (d.empty()) return;
+        for (const auto& existing : dirs) {
+            if (_stricmp(existing.c_str(), d.c_str()) == 0) return;
+        }
+        dirs.push_back(d);
+    };
+
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&GetPlayFabSearchDirs, &hm) && hm) {
+        char dllBuf[MAX_PATH] = {};
+        if (GetModuleFileNameA(hm, dllBuf, MAX_PATH) > 0) {
+            addUnique(DirOfPath(dllBuf));
+        }
+    }
+    if (!iniPath.empty()) addUnique(DirOfPath(iniPath));
+
+    char exeBuf[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exeBuf, MAX_PATH) > 0) {
+        addUnique(DirOfPath(exeBuf));
+    }
+    return dirs;
+}
+
+bool HasAnyPlayFabModule(const std::vector<std::string>& dirs, std::initializer_list<const char*> names) {
+    for (const char* name : names) {
+        if (GetModuleHandleA(name) != nullptr) return true;
+        for (const auto& dir : dirs) {
+            if (GetFileAttributesA((dir + name).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+HMODULE LoadOrFindPlayFabModule(const std::vector<std::string>& dirs, std::initializer_list<const char*> names) {
+    for (const char* name : names) {
+        if (HMODULE h = GetModuleHandleA(name)) return h;
+    }
+    for (const char* name : names) {
+        for (const auto& dir : dirs) {
+            const std::string full = dir + name;
+            if (GetFileAttributesA(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                if (HMODULE h = LoadLibraryA(full.c_str())) return h;
+            }
+        }
+    }
+    return nullptr;
+}
+
 std::string ResolvePlayFabIniPath() {
     char iniPath[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, iniPath, MAX_PATH);
-    std::string ini(iniPath);
-    size_t slash = ini.find_last_of("\\/");
-    std::string cand = (slash != std::string::npos ? ini.substr(0, slash + 1) : ".\\") + "ReFix.ini";
+    std::string cand = DirOfPath(iniPath) + "ReFix.ini";
     if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
     HMODULE hm = nullptr;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            (LPCSTR)&ResolvePlayFabIniPath, &hm) && hm) {
         char dllBuf[MAX_PATH] = {};
         if (GetModuleFileNameA(hm, dllBuf, MAX_PATH) > 0) {
-            std::string dp(dllBuf);
-            size_t dpos = dp.find_last_of("\\/");
-            std::string dc = (dpos != std::string::npos ? dp.substr(0, dpos + 1) : ".\\") + "ReFix.ini";
+            std::string dc = DirOfPath(dllBuf) + "ReFix.ini";
             if (GetFileAttributesA(dc.c_str()) != INVALID_FILE_ATTRIBUTES) return dc;
         }
     }
@@ -2160,8 +2722,7 @@ bool ShouldActivatePlayFab() {
         ReFixLog("[PlayFab] Official servers active; skipping PlayFab/Party emulation");
         return false;
     }
-    std::string ini = ResolvePlayFabIniPath();
-    size_t slash = ini.find_last_of("\\/");
+    const std::string ini = ResolvePlayFabIniPath();
 
     char backend[64] = {};
     GetPrivateProfileStringA("PlayFab", "Backend", "auto", backend, sizeof(backend), ini.c_str());
@@ -2171,11 +2732,10 @@ bool ShouldActivatePlayFab() {
     }
     if (_stricmp(backend, "ReFixPlayFab") == 0) return true;
 
-    // Auto-detect PlayFabMultiplayerWin.dll or PartyWin.dll loaded or next to game exe / ini dir
-    if (GetModuleHandleW(L"PlayFabMultiplayerWin.dll") || GetModuleHandleW(L"PartyWin.dll")) return true;
-    std::string dir = (slash != std::string::npos ? ini.substr(0, slash + 1) : ".\\");
-    return GetFileAttributesA((dir + "PlayFabMultiplayerWin.dll").c_str()) != INVALID_FILE_ATTRIBUTES ||
-           GetFileAttributesA((dir + "PartyWin.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
+    // Auto-detect PlayFabMultiplayerWin.dll, PartyWin.dll, or Unity's PartyWin32.dll
+    // across our own DLL folder (e.g. <Game>_Data\Plugins\x86_64\), ini dir, and exe dir.
+    const auto dirs = GetPlayFabSearchDirs(ini);
+    return HasAnyPlayFabModule(dirs, { "PlayFabMultiplayerWin.dll", "PartyWin.dll", "PartyWin32.dll" });
 }
 
 } // namespace
@@ -2187,20 +2747,14 @@ void Initialize() {
     MH_Initialize();
 
     char persona[128] = "Player";
-    std::string ini = ResolvePlayFabIniPath();
-    size_t slash = ini.find_last_of("\\/");
+    const std::string ini = ResolvePlayFabIniPath();
     GetPrivateProfileStringA("User", "Name", "Player", persona, sizeof(persona), ini.c_str());
 
     transport::Init(OnPlayFabPacket);
     http::Install(transport::LocalSteamId(), persona);
 
-    HMODULE hMp = GetModuleHandleW(L"PlayFabMultiplayerWin.dll");
-    if (!hMp) {
-        std::string dir = (slash != std::string::npos ? ini.substr(0, slash + 1) : ".\\");
-        if (GetFileAttributesA((dir + "PlayFabMultiplayerWin.dll").c_str()) != INVALID_FILE_ATTRIBUTES) {
-            hMp = LoadLibraryA((dir + "PlayFabMultiplayerWin.dll").c_str());
-        }
-    }
+    const auto searchDirs = GetPlayFabSearchDirs(ini);
+    HMODULE hMp = LoadOrFindPlayFabModule(searchDirs, { "PlayFabMultiplayerWin.dll" });
     if (hMp) {
 #define HMP(fn) HookExport(hMp, #fn, (void*)&Hook_##fn)
         HMP(PFMultiplayerInitialize);
@@ -2238,13 +2792,7 @@ void Initialize() {
         ReFixLog("[PlayFab-MP] Hooked PlayFabMultiplayerWin.dll (31 exports)");
     }
 
-    HMODULE hParty = GetModuleHandleW(L"PartyWin.dll");
-    if (!hParty) {
-        std::string dir = (slash != std::string::npos ? ini.substr(0, slash + 1) : ".\\");
-        if (GetFileAttributesA((dir + "PartyWin.dll").c_str()) != INVALID_FILE_ATTRIBUTES) {
-            hParty = LoadLibraryA((dir + "PartyWin.dll").c_str());
-        }
-    }
+    HMODULE hParty = LoadOrFindPlayFabModule(searchDirs, { "PartyWin.dll", "PartyWin32.dll" });
     if (hParty) {
 #define HPT(fn) HookExport(hParty, #fn, (void*)&Hook_##fn)
         HPT(PartyInitialize);
@@ -2280,8 +2828,49 @@ void Initialize() {
         HPT(PartyChatControlSetAudioOutput);
         HPT(PartyChatControlSetAudioInput);
         HPT(PartyChatControlSetPermissions);
+        HPT(PartyEndpointGetEntityId);
+        HPT(PartyEndpointGetEntityType);
+        HPT(PartyEndpointIsLocal);
+        HPT(PartyEndpointGetDevice);
+        HPT(PartyEndpointGetLocalUser);
+        HPT(PartyEndpointGetNetwork);
+        HPT(PartyDeviceIsLocal);
+        HPT(PartyGetRegions);
+        HPT(PartyNetworkGetEndpoints);
+        HPT(PartyNetworkGetLocalUsers);
+        HPT(PartyNetworkGetChatControls);
+        HPT(PartyNetworkGetInvitations);
+        HPT(PartyNetworkCreateInvitation);
+        HPT(PartyInvitationGetInvitationConfiguration);
+        HPT(PartyInvitationGetCreatorEntityId);
+        HPT(PartyGetNetworks);
+        HPT(PartyGetLocalUsers);
+        HPT(PartyGetChatControls);
+        HPT(PartyChatControlGetLocalUser);
+        HPT(PartyChatControlGetEntityType);
+        HPT(PartyChatControlGetLanguage);
+        HPT(PartyChatControlSetAudioRenderVolume);
+        HPT(PartyChatControlGetAudioRenderVolume);
+        HPT(PartyChatControlSetIncomingAudioMuted);
+        HPT(PartyChatControlGetIncomingAudioMuted);
+        HPT(PartyChatControlSetIncomingTextMuted);
+        HPT(PartyChatControlGetIncomingTextMuted);
+        HPT(PartyChatControlSetTextChatOptions);
+        HPT(PartyChatControlSetTranscriptionOptions);
+        HPT(PartyChatControlGetLocalChatIndicator);
+        HPT(PartyChatControlGetChatIndicator);
+        HPT(PartyChatControlGetAvailableTextToSpeechProfiles);
+        HPT(PartyChatControlSetTextToSpeechProfile);
+        HPT(PartyChatControlSendText);
+        HPT(PartyChatControlSynthesizeTextToSpeech);
+        HPT(PartySetWorkMode);
+        HPT(PartyGetWorkMode);
+        HPT(PartyDoWork);
+        HPT(PartySetOption);
+        HPT(PartyGetOption);
+        HPT(PartySetThreadAffinityMask);
 #undef HPT
-        ReFixLog("[PlayFab-Party] Hooked PartyWin.dll (33 exports)");
+        ReFixLog("[PlayFab-Party] Hooked Party DLL (74 exports)");
     }
 
     g_hooksInstalled.store(true);

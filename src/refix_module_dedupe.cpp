@@ -1,10 +1,10 @@
 #include "refix_module_dedupe.h"
-#include "minhook/MinHook.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -12,7 +12,8 @@ const char* const kEnvName = "REFIX_PRIMARY_MODULE";
 bool g_isSecondary = false;
 bool g_isPrimary = false;
 HANDLE g_primaryMutex = nullptr;
-bool g_hooksInstalled = false;
+void* g_stubBlock = nullptr;
+size_t g_stubBlockSize = 0;
 
 // Format: "<pid>:<hex HMODULE>". Env is inherited by child processes, so the pid is always compared.
 HMODULE ReadValidPrimary() {
@@ -63,35 +64,134 @@ bool IsExecutableRva(const IMAGE_NT_HEADERS* nt, DWORD rva) {
     return false;
 }
 
-// Redirects every named code export of `self` to the primary's same-named export.
+// Allocates executable stub memory within +2GB of the secondary module so 32-bit EAT RVAs reach it without MinHook/SuspendThread in DllMain.
+void* AllocStubBlock(uintptr_t minAddr, uintptr_t maxAddr, size_t size) {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    uintptr_t cur = (minAddr + gran - 1) & ~(gran - 1);
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (cur < maxAddr && VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        uintptr_t regEnd = regBase + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            uintptr_t cand = (regBase + gran - 1) & ~(gran - 1);
+            if (cand < cur) cand = cur;
+            if (cand >= regBase && cand + size <= regEnd && cand + size <= maxAddr) {
+                void* p = VirtualAlloc(reinterpret_cast<LPVOID>(cand), size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                if (p) return p;
+            }
+        }
+        if (regEnd <= cur) break;
+        cur = (regEnd + gran - 1) & ~(gran - 1);
+    }
+#ifndef _WIN64
+    return VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+#else
+    return nullptr;
+#endif
+}
+
+// Redirects the secondary module's EAT entries via near jump stubs so zero threads are suspended under the loader lock.
 void RedirectExports(HMODULE self, HMODULE primary, int& redirected, int& unhookable) {
     auto base = reinterpret_cast<BYTE*>(self);
     auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     const IMAGE_DATA_DIRECTORY& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (dd.VirtualAddress == 0) return;
+    if (dd.VirtualAddress == 0 || dd.Size == 0) return;
     auto exp = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(base + dd.VirtualAddress);
+    if (exp->NumberOfNames == 0 || exp->NumberOfFunctions == 0) return;
+
     auto names = reinterpret_cast<DWORD*>(base + exp->AddressOfNames);
     auto ords = reinterpret_cast<WORD*>(base + exp->AddressOfNameOrdinals);
     auto funcs = reinterpret_cast<DWORD*>(base + exp->AddressOfFunctions);
 
-    MH_STATUS init = MH_Initialize();
-    if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
+    const size_t kStubStride = 16;
+    const size_t neededSize = static_cast<size_t>(exp->NumberOfNames) * kStubStride;
+    uintptr_t minAddr = reinterpret_cast<uintptr_t>(base) + nt->OptionalHeader.SizeOfImage;
+#ifdef _WIN64
+    uintptr_t maxAddr = reinterpret_cast<uintptr_t>(base) + 0x7FFF0000ULL;
+#else
+    uintptr_t maxAddr = 0xFFFFFFFFUL;
+#endif
+    g_stubBlock = AllocStubBlock(minAddr, maxAddr, neededSize);
+    if (!g_stubBlock) {
+        unhookable = static_cast<int>(exp->NumberOfNames);
+        return;
+    }
+    g_stubBlockSize = neededSize;
+
+    DWORD oldEatProt = 0;
+    if (!VirtualProtect(funcs, exp->NumberOfFunctions * sizeof(DWORD), PAGE_READWRITE, &oldEatProt)) {
+        VirtualFree(g_stubBlock, 0, MEM_RELEASE);
+        g_stubBlock = nullptr;
+        g_stubBlockSize = 0;
+        unhookable = static_cast<int>(exp->NumberOfNames);
+        return;
+    }
+
+    auto stubCursor = reinterpret_cast<BYTE*>(g_stubBlock);
+    std::vector<bool> patchedOrd(exp->NumberOfFunctions, false);
 
     for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
         const char* name = reinterpret_cast<const char*>(base + names[i]);
         if (strcmp(name, "ReFix_ModuleMarker") == 0) continue;
-        DWORD rva = funcs[ords[i]];
+        WORD ord = ords[i];
+        if (ord >= exp->NumberOfFunctions) { ++unhookable; continue; }
+        if (patchedOrd[ord]) { ++redirected; continue; }
+        DWORD rva = funcs[ord];
         if (rva >= dd.VirtualAddress && rva < dd.VirtualAddress + dd.Size) continue;  // forwarded
-        if (!IsExecutableRva(nt, rva)) continue;                                      // data export
+
         FARPROC theirs = GetProcAddress(primary, name);
         void* ours = base + rva;
         if (!theirs || reinterpret_cast<void*>(theirs) == ours) continue;
-        MH_STATUS st = MH_CreateHook(ours, reinterpret_cast<void*>(theirs), nullptr);
-        if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) ++redirected;  // ALREADY_CREATED: alias of a hooked function
-        else ++unhookable;
+
+        if (!IsExecutableRva(nt, rva)) {
+            // Data export (e.g. g_pSteamClientGameServer): only redirectable via EAT if primary sits in +2GB RVA range.
+            uintptr_t targetAddr = reinterpret_cast<uintptr_t>(theirs);
+            uintptr_t selfAddr = reinterpret_cast<uintptr_t>(base);
+#ifdef _WIN64
+            if (targetAddr >= selfAddr && (targetAddr - selfAddr) <= 0x7FFFFFFFULL) {
+                funcs[ord] = static_cast<DWORD>(targetAddr - selfAddr);
+                patchedOrd[ord] = true;
+                ++redirected;
+            }
+#else
+            funcs[ord] = static_cast<DWORD>(targetAddr - selfAddr);
+            patchedOrd[ord] = true;
+            ++redirected;
+#endif
+            continue;
+        }
+
+#ifdef _WIN64
+        // ff 25 00 00 00 00 <8-byte target>: indirect absolute jump with zero register clobber
+        stubCursor[0] = 0xFF;
+        stubCursor[1] = 0x25;
+        stubCursor[2] = 0x00;
+        stubCursor[3] = 0x00;
+        stubCursor[4] = 0x00;
+        stubCursor[5] = 0x00;
+        uint64_t target64 = reinterpret_cast<uintptr_t>(theirs);
+        memcpy(stubCursor + 6, &target64, sizeof(target64));
+#else
+        // b8 <imm32> ff e0: mov eax, target; jmp eax
+        stubCursor[0] = 0xB8;
+        uint32_t target32 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(theirs));
+        memcpy(stubCursor + 1, &target32, sizeof(target32));
+        stubCursor[5] = 0xFF;
+        stubCursor[6] = 0xE0;
+#endif
+        funcs[ord] = static_cast<DWORD>(reinterpret_cast<uintptr_t>(stubCursor) - reinterpret_cast<uintptr_t>(base));
+        patchedOrd[ord] = true;
+        stubCursor += kStubStride;
+        ++redirected;
     }
-    if (redirected > 0 && MH_EnableHook(MH_ALL_HOOKS) == MH_OK) g_hooksInstalled = true;
+
+    DWORD dummy = 0;
+    VirtualProtect(funcs, exp->NumberOfFunctions * sizeof(DWORD), oldEatProt, &dummy);
+    VirtualProtect(g_stubBlock, g_stubBlockSize, PAGE_EXECUTE_READ, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), g_stubBlock, g_stubBlockSize);
 }
 
 }  // namespace
@@ -124,10 +224,10 @@ bool ReFix_ModuleDedupeAttach(HMODULE self) {
 
 bool ReFix_ModuleDedupeDetach(HMODULE self, bool processTerminating) {
     if (g_isSecondary) {
-        if (!processTerminating && g_hooksInstalled) {
-            MH_DisableHook(MH_ALL_HOOKS);
-            MH_Uninitialize();
-            g_hooksInstalled = false;
+        if (!processTerminating && g_stubBlock) {
+            VirtualFree(g_stubBlock, 0, MEM_RELEASE);
+            g_stubBlock = nullptr;
+            g_stubBlockSize = 0;
         }
         return true;
     }
