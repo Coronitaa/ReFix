@@ -69,6 +69,13 @@ fn_Bridge_GetBool_t g_orig_Bridge_IsLaunchAnimationDone = nullptr;
 typedef void (*fn_TrailBlazer_Start_t)(void* self, void* a1, void* a2, void* a3, void* a4, void* method);
 fn_TrailBlazer_Start_t g_orig_TrailBlazer_Start = nullptr;
 
+typedef void (*fn_ConnectRoomHelper_InvokeOnCreateRoomFinished_t)(void* self, void* statusObj, void* method);
+fn_ConnectRoomHelper_InvokeOnCreateRoomFinished_t g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished = nullptr;
+
+std::atomic<bool> s_pendingLocalGameUiShow{ false };
+std::atomic<bool> s_localGameUiShown{ false };
+void TryShowLocalGameUiOnMainThread();
+
 bool ReadIniBool(const char* section, const char* key, bool defaultValue) {
     char dir[MAX_PATH] = {};
     if (!Backend() || !Backend()->GetExeDir(dir, sizeof(dir))) return defaultValue;
@@ -397,6 +404,7 @@ void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
         ConnectToP2PAndEnterMainMenu(g_pSelectServerPaneUiInstance.load());
     }
     pa::offline::MainThreadTick();
+    TryShowLocalGameUiOnMainThread();
     RunPostTransitionProbes();
 }
 
@@ -488,6 +496,462 @@ void HookBridgeLaunchAnimationDone() {
     }
 }
 
+void SyncRoomInfoMapsForLocalRoom() {
+    auto* rt = Il2cpp();
+    if (!rt) return;
+    void* kSgi = rt->FindClass("", "StaticGameInfo");
+    void* mGetRoom = kSgi ? rt->FindMethod(kSgi, "get_currentRoomInfo", 0) : nullptr;
+    void* exc = nullptr;
+    void* roomInfo = mGetRoom ? rt->InvokeMethod(mGetRoom, nullptr, nullptr, &exc) : nullptr;
+    if (!roomInfo) {
+        PaLog("[PA-Hooks] StaticGameInfo.get_currentRoomInfo returned null (exc=%p)", exc);
+        return;
+    }
+
+    auto readStrField = [&](const char* name) -> std::string {
+        void* sObj = nullptr;
+        if (!rt->GetField(roomInfo, name, &sObj) || !sObj) return {};
+        char buf[256] = {};
+        rt->StringToUtf8(sObj, buf, sizeof(buf));
+        return std::string(buf);
+    };
+
+    std::string mapStr = readStrField("m_MapIndexListStr");
+    std::string dispStr = readStrField("m_MapIndexListStrForDisplay");
+    PaLog("[PA-Hooks] currentRoomInfo(%p) maps='%s' displayMaps='%s'", roomInfo, mapStr.c_str(), dispStr.c_str());
+
+    if (mapStr.empty() && !dispStr.empty()) {
+        rt->CallMethodWithObject(roomInfo, "SetMapIndexListStr", rt->NewString(dispStr.c_str()));
+    } else if (mapStr.empty() && dispStr.empty()) {
+        void* fallback = rt->NewString("29");
+        rt->CallMethodWithObject(roomInfo, "SetMapIndexListStr", fallback);
+        rt->CallMethodWithObject(roomInfo, "SetMapIndexListStrForDisplay", fallback);
+    }
+}
+
+void* GetLocalGameUiSingleton() {
+    auto* rt = Il2cpp();
+    if (!rt) return nullptr;
+    if (void* ui = AutoSingleton("HeoUi.LocalGame", "LocalGameUi")) return ui;
+    void* kLocal = rt->FindClass("HeoUi.LocalGame", "LocalGameUi");
+    void* mGet = kLocal ? rt->FindMethod(kLocal, "get_singleton", 0) : nullptr;
+    if (!mGet && kLocal) {
+        void* parent = rt->GetParentClass(kLocal);
+        mGet = parent ? rt->FindMethod(parent, "get_singleton", 0) : nullptr;
+    }
+    if (!mGet) return nullptr;
+    void* exc = nullptr;
+    return rt->InvokeMethod(mGet, nullptr, nullptr, &exc);
+}
+
+void CopyStructProp(void* dst, void* src, const char* getter, const char* setter) {
+    auto* rt = Il2cpp();
+    if (!rt || !dst || !src) return;
+    void* k = rt->GetObjectClass(src);
+    void* mGet = k ? rt->FindMethod(k, getter, 0) : nullptr;
+    void* mSet = k ? rt->FindMethod(k, setter, 1) : nullptr;
+    if (!mGet || !mSet) return;
+    void* exc = nullptr;
+    void* boxed = rt->InvokeMethod(mGet, src, nullptr, &exc);
+    if (!boxed || exc) return;
+    void* arg[1] = { reinterpret_cast<uint8_t*>(boxed) + 16 };
+    rt->InvokeMethod(mSet, dst, arg, &exc);
+}
+
+void* GetOrCreateLocalGamePanelData(void* kDirector, void* panelDict) {
+    auto* rt = Il2cpp();
+    if (!rt || !kDirector || !panelDict) return nullptr;
+    void* kDict = rt->GetObjectClass(panelDict);
+    void* mContains = kDict ? rt->FindMethod(kDict, "ContainsKey", 1) : nullptr;
+    void* mGetItem = kDict ? rt->FindMethod(kDict, "get_Item", 1) : nullptr;
+    void* mAdd = kDict ? rt->FindMethod(kDict, "Add", 2) : nullptr;
+    if (!mContains || !mGetItem || !mAdd) return nullptr;
+
+    int32_t localZone = 5;
+    void* exc = nullptr;
+    void* hasArgs[1] = { &localZone };
+    void* hasBox = rt->InvokeMethod(mContains, panelDict, hasArgs, &exc);
+    if (hasBox && !exc && (*reinterpret_cast<const uint8_t*>(reinterpret_cast<const char*>(hasBox) + 16) != 0)) {
+        return rt->InvokeMethod(mGetItem, panelDict, hasArgs, &exc);
+    }
+
+    int32_t roomInsideZone = 3;
+    void* sampleArgs[1] = { &roomInsideZone };
+    void* sampleData = rt->InvokeMethod(mGetItem, panelDict, sampleArgs, &exc);
+    if (!sampleData || exc) return nullptr;
+
+    void* sRect = nullptr;
+    void* sNav = nullptr;
+    void* sCg = nullptr;
+    rt->GetField(sampleData, "rectTransform", &sRect);
+    rt->GetField(sampleData, "autoNavigatePanel", &sNav);
+    rt->GetField(sampleData, "canvasGroup", &sCg);
+    if (!sRect || !sNav || !sCg) return nullptr;
+
+    void* parentTf = rt->CallObjectGetter(sRect, "get_parent");
+    void* kGo = rt->FindClass("UnityEngine", "GameObject");
+    void* mGoCtor = kGo ? rt->FindMethod(kGo, ".ctor", 1) : nullptr;
+    void* mAddComp = kGo ? rt->FindMethod(kGo, "AddComponent", 1) : nullptr;
+    void* go = (kGo && mGoCtor && mAddComp) ? rt->NewObject(kGo) : nullptr;
+    if (!go) return nullptr;
+    void* nameArg[1] = { rt->NewString("5.LocalGame") };
+    rt->InvokeMethod(mGoCtor, go, nameArg, &exc);
+    if (exc) return nullptr;
+
+    void* tRect = rt->CallObjectGetter(sRect, "GetType");
+    void* tNav = rt->CallObjectGetter(sNav, "GetType");
+    void* tCg = rt->CallObjectGetter(sCg, "GetType");
+    void* rectArg[1] = { tRect };
+    void* navArg[1] = { tNav };
+    void* cgArg[1] = { tCg };
+    void* rect = tRect ? rt->InvokeMethod(mAddComp, go, rectArg, &exc) : nullptr;
+    void* nav = tNav ? rt->InvokeMethod(mAddComp, go, navArg, &exc) : nullptr;
+    void* cg = tCg ? rt->InvokeMethod(mAddComp, go, cgArg, &exc) : nullptr;
+    if (!rect || !nav || !cg) return nullptr;
+
+    if (void* mSetParent = rt->FindMethod(rt->GetObjectClass(rect), "SetParent", 2)) {
+        bool worldPosStays = false;
+        void* pArgs[2] = { parentTf, &worldPosStays };
+        rt->InvokeMethod(mSetParent, rect, pArgs, &exc);
+    }
+    CopyStructProp(rect, sRect, "get_sizeDelta", "set_sizeDelta");
+    CopyStructProp(rect, sRect, "get_localPosition", "set_localPosition");
+    CopyStructProp(rect, sRect, "get_localEulerAngles", "set_localEulerAngles");
+    CopyStructProp(rect, sRect, "get_localScale", "set_localScale");
+
+    bool bTrue = true, bFalse = false;
+    float zeroF = 0.0f;
+    rt->SetField(nav, "navigateInEnabled", &bTrue);
+    rt->SetField(nav, "canBeAttached", &bTrue);
+    if (void* mFst = rt->FindMethod(rt->GetObjectClass(nav), "SetForceSelectTarget", 1)) {
+        void* a[1] = { &bFalse };
+        rt->InvokeMethod(mFst, nav, a, &exc);
+    }
+    if (void* mAst = rt->FindMethod(rt->GetObjectClass(nav), "SetAlwaysSelectTarget", 1)) {
+        void* a[1] = { &bFalse };
+        rt->InvokeMethod(mAst, nav, a, &exc);
+    }
+    if (void* mEn = rt->FindMethod(rt->GetObjectClass(nav), "set_enabled", 1)) {
+        void* a[1] = { &bFalse };
+        rt->InvokeMethod(mEn, nav, a, &exc);
+    }
+    void* kCg = rt->GetObjectClass(cg);
+    if (void* mA = rt->FindMethod(kCg, "set_alpha", 1)) {
+        void* a[1] = { &zeroF };
+        rt->InvokeMethod(mA, cg, a, &exc);
+    }
+    if (void* mBr = rt->FindMethod(kCg, "set_blocksRaycasts", 1)) {
+        void* a[1] = { &bFalse };
+        rt->InvokeMethod(mBr, cg, a, &exc);
+    }
+    if (void* mInt = rt->FindMethod(kCg, "set_interactable", 1)) {
+        void* a[1] = { &bFalse };
+        rt->InvokeMethod(mInt, cg, a, &exc);
+    }
+
+    void* kData = rt->GetObjectClass(sampleData);
+    void* newData = kData ? rt->NewObject(kData) : nullptr;
+    if (!newData) return nullptr;
+    rt->SetFieldReference(newData, "rectTransform", rect);
+    rt->SetFieldReference(newData, "autoNavigatePanel", nav);
+    rt->SetFieldReference(newData, "canvasGroup", cg);
+    void* addArgs[2] = { &localZone, newData };
+    rt->InvokeMethod(mAdd, panelDict, addArgs, &exc);
+    PaLog("[PA-Hooks] Created 5.LocalGame panel container in UiPanelDirector (exc=%p)", exc);
+    return newData;
+}
+
+void EnsureLocalGamePanelLoaded() {
+    auto* rt = Il2cpp();
+    if (!rt) return;
+    void* kDirector = rt->FindClass("HeoUi.NemoLand", "UiPanelDirector");
+    void* director = nullptr;
+    void* panelDict = nullptr;
+    if (!kDirector || !rt->GetStaticField(kDirector, "s_SingletonMonoBehaviour", &director) ||
+        !rt->GetStaticField(kDirector, "s_PanelContainerDict", &panelDict) || !director || !panelDict) {
+        PaLog("[PA-Hooks] UiPanelDirector state unavailable (k=%p dir=%p dict=%p)", kDirector, director, panelDict);
+        return;
+    }
+
+    void* panelData = GetOrCreateLocalGamePanelData(kDirector, panelDict);
+    void* localUi = GetLocalGameUiSingleton();
+    if (!panelData || !localUi) {
+        PaLog("[PA-Hooks] LocalGame panel prepare failed (data=%p ui=%p)", panelData, localUi);
+        return;
+    }
+
+    s_localGameUiShown.store(false);
+    s_pendingLocalGameUiShow.store(true);
+    if (ReadBoolGetter(localUi, "get_isLoadingOrVisible") == 1) return;
+
+    void* mGetCfg = rt->FindMethod(kDirector, "GetUiPanelTransformConfig", 2);
+    void* rectCfgs = nullptr;
+    void* exc = nullptr;
+    if (mGetCfg) {
+        int32_t z5 = 5, id1 = 1;
+        void* args1[2] = { &z5, &id1 };
+        rectCfgs = rt->InvokeMethod(mGetCfg, director, args1, &exc);
+        if (!rectCfgs || exc) {
+            exc = nullptr;
+            int32_t z3 = 3, id3 = 3;
+            void* args3[2] = { &z3, &id3 };
+            rectCfgs = rt->InvokeMethod(mGetCfg, director, args3, &exc);
+        }
+    }
+
+    void* rect = nullptr;
+    void* nav = nullptr;
+    rt->GetField(panelData, "rectTransform", &rect);
+    rt->GetField(panelData, "autoNavigatePanel", &nav);
+    void* mLoad = rt->FindMethod(rt->GetObjectClass(localUi), "LoadAsync", 3);
+    if (mLoad && rect && rectCfgs) {
+        void* args[3] = { rect, rectCfgs, nav };
+        rt->InvokeMethod(mLoad, localUi, args, &exc);
+        PaLog("[PA-Hooks] LocalGameUi.LoadAsync started (cfgs=%p exc=%p)", rectCfgs, exc);
+    } else {
+        PaLog("[PA-Hooks] LocalGameUi.LoadAsync skipped (mLoad=%p rect=%p cfgs=%p)", mLoad, rect, rectCfgs);
+    }
+}
+
+void TryShowLocalGameUiOnMainThread() {
+    auto* rt = Il2cpp();
+    if (!rt) return;
+
+    bool pending = s_pendingLocalGameUiShow.load();
+    bool shown = s_localGameUiShown.load();
+    if (!pending && !shown) return;
+
+    void* kNav = rt->FindClass("HeoUi", "NemoLandNavigator");
+    int32_t currZone = -1;
+    if (kNav) rt->GetStaticField(kNav, "s_CurrZoneConnected", &currZone);
+    void* kSgiAot = rt->FindClass("Recreate", "StaticGameInfoAot");
+    void* mScene = kSgiAot ? rt->FindMethod(kSgiAot, "get_currentActiveScene", 0) : nullptr;
+    void* exc = nullptr;
+    void* sceneObj = mScene ? rt->InvokeMethod(mScene, nullptr, nullptr, &exc) : nullptr;
+    char sceneBuf[64] = {};
+    if (sceneObj) rt->StringToUtf8(sceneObj, sceneBuf, sizeof(sceneBuf));
+
+    void* localUi = GetLocalGameUiSingleton();
+    if (shown && (currZone != 5 || strcmp(sceneBuf, "RoomScene") != 0)) {
+        s_localGameUiShown.store(false);
+        if (localUi) {
+            rt->CallObjectGetter(localUi, "OnHideStart");
+            rt->CallObjectGetter(localUi, "OnHideComplete");
+            void* view = nullptr;
+            if (rt->GetField(localUi, "m_View", &view) && view) {
+                rt->SetObjectActive(view, false);
+            }
+        }
+        return;
+    }
+
+    if (!pending || currZone != 5 || strcmp(sceneBuf, "RoomScene") != 0) return;
+    if (!localUi || ReadBoolGetter(localUi, "get_isLoaded") != 1) return;
+
+    s_pendingLocalGameUiShow.store(false);
+    s_localGameUiShown.store(true);
+
+    void* view = nullptr;
+    if (rt->GetField(localUi, "m_View", &view) && view) {
+        rt->SetObjectActive(view, true);
+    }
+    rt->CallObjectGetter(localUi, "OnReset");
+    rt->CallMethodWithObject(localUi, "OnShowStart", nullptr);
+    rt->CallObjectGetter(localUi, "OnShowComplete");
+
+    void* kDirector = rt->FindClass("HeoUi.NemoLand", "UiPanelDirector");
+    void* panelDict = nullptr;
+    if (kDirector && rt->GetStaticField(kDirector, "s_PanelContainerDict", &panelDict) && panelDict) {
+        void* mGetItem = rt->FindMethod(rt->GetObjectClass(panelDict), "get_Item", 1);
+        int32_t localZone = 5;
+        void* args[1] = { &localZone };
+        void* localData = mGetItem ? rt->InvokeMethod(mGetItem, panelDict, args, &exc) : nullptr;
+        void* mToggle = rt->FindMethod(kDirector, "ToggleEnabled", 2);
+        if (localData && mToggle) {
+            bool on = true;
+            void* tArgs[2] = { localData, &on };
+            rt->InvokeMethod(mToggle, nullptr, tArgs, &exc);
+        }
+    }
+    PaLog("[PA-Hooks] LocalGameUi shown cleanly in RoomScene (view=%p)", view);
+}
+
+void EnsureLocalGameZoneRegistered() {
+    auto* rt = Il2cpp();
+    if (!rt) return;
+    void* kNav = rt->FindClass("HeoUi", "NemoLandNavigator");
+    void* dict = nullptr;
+    bool gotDict = kNav && rt->GetStaticField(kNav, "s_ZoneConfigDict", &dict);
+    if (!kNav || !gotDict || !dict) {
+        PaLog("[PA-Hooks] EnsureLocalGameZoneRegistered skipped: kNav=%p gotDict=%d dict=%p", kNav, gotDict ? 1 : 0, dict);
+        return;
+    }
+    void* kDict = rt->GetObjectClass(dict);
+    void* mContains = kDict ? rt->FindMethod(kDict, "ContainsKey", 1) : nullptr;
+    void* mGetItem = kDict ? rt->FindMethod(kDict, "get_Item", 1) : nullptr;
+    void* mAdd = kDict ? rt->FindMethod(kDict, "Add", 2) : nullptr;
+    if (!mContains || !mGetItem || !mAdd) return;
+
+    int32_t localZone = 5; // UiZone.LocalGame
+    void* hasArgs[1] = { &localZone };
+    void* exc = nullptr;
+    void* hasBox = rt->InvokeMethod(mContains, dict, hasArgs, &exc);
+    bool exists = hasBox && !exc && (*reinterpret_cast<const uint8_t*>(reinterpret_cast<const char*>(hasBox) + 16) != 0);
+    if (exists) return;
+
+    int32_t roomListZone = 2; // UiZone.RoomList
+    int32_t roomInsideZone = 3; // UiZone.RoomInside
+    int32_t homeZone = 1; // UiZone.HomeMenu
+    void* excItem = nullptr;
+    void* parentArgs[1] = { &roomListZone };
+    void* parentCfg = rt->InvokeMethod(mGetItem, dict, parentArgs, &excItem);
+    if (!parentCfg || excItem) {
+        excItem = nullptr;
+        void* homeArgs[1] = { &homeZone };
+        parentCfg = rt->InvokeMethod(mGetItem, dict, homeArgs, &excItem);
+    }
+    void* sampleArgs[1] = { &roomInsideZone };
+    void* sampleCfg = rt->InvokeMethod(mGetItem, dict, sampleArgs, &excItem);
+    if (!sampleCfg) sampleCfg = parentCfg;
+    void* kZc = sampleCfg ? rt->GetObjectClass(sampleCfg) : nullptr;
+    void* mCtor = kZc ? rt->FindMethod(kZc, ".ctor", 0) : nullptr;
+    if (!kZc || !mCtor) return;
+
+    void* localCfg = rt->NewObject(kZc);
+    if (!localCfg) return;
+    rt->InvokeMethod(mCtor, localCfg, nullptr, &exc);
+    int32_t connConnected = 0; // ConnectType.Connected
+    rt->SetField(localCfg, "uiZone", &localZone);
+    rt->SetField(localCfg, "connectType", &connConnected);
+    if (parentCfg) {
+        rt->SetFieldReference(localCfg, "parentZoneConfig", parentCfg);
+        void* childList = nullptr;
+        if (rt->GetField(parentCfg, "childZoneConfigList", &childList) && childList) {
+            rt->CallMethodWithObject(childList, "Add", localCfg);
+        }
+    }
+    void* addArgs[2] = { &localZone, localCfg };
+    rt->InvokeMethod(mAdd, dict, addArgs, &exc);
+    PaLog("[PA-Hooks] Registered UiZone.LocalGame in NemoLandNavigator.s_ZoneConfigDict (exc=%p)", exc);
+}
+
+void LaunchLocalRoomFromCreateRoom() {
+    auto* rt = Il2cpp();
+    if (!rt) return;
+
+    EnsureLocalGameZoneRegistered();
+    EnsureLocalGamePanelLoaded();
+    SyncRoomInfoMapsForLocalRoom();
+
+    void* roomList = AutoSingleton("HeoUi.RoomList", "RoomListUi");
+    if (!roomList) roomList = rt->FindFirstObjectOfType("HeoUi.RoomList", "RoomListUi");
+    if (roomList) {
+        void* kRl = rt->GetObjectClass(roomList);
+        void* mHide = kRl ? rt->FindMethod(kRl, "HideLoadingBox", 1) : nullptr;
+        if (mHide) {
+            int32_t uiTransition = 1;
+            void* args[1] = { &uiTransition };
+            void* exc = nullptr;
+            rt->InvokeMethod(mHide, roomList, args, &exc);
+            PaLog("[PA-Hooks] RoomListUi.HideLoadingBox(1) exc=%p", exc);
+        }
+    }
+
+    void* offline = rt->FindFirstObjectOfType("", "OfflineManager");
+    if (!offline) {
+        void* kType = rt->FindClass("System", "Type");
+        void* mGetType = kType ? rt->FindMethod(kType, "GetType", 1) : nullptr;
+        void* excType = nullptr;
+        void* typeArg[1] = { rt->NewString("OfflineManager, Recreate.PartyAnimals") };
+        void* offlineType = (mGetType && typeArg[0]) ? rt->InvokeMethod(mGetType, nullptr, typeArg, &excType) : nullptr;
+
+        void* kGo = rt->FindClass("UnityEngine", "GameObject");
+        void* mGoCtor = kGo ? rt->FindMethod(kGo, ".ctor", 1) : nullptr;
+        void* mAddComp = kGo ? rt->FindMethod(kGo, "AddComponent", 1) : nullptr;
+        void* go = (kGo && mGoCtor && mAddComp && offlineType) ? rt->NewObject(kGo) : nullptr;
+        if (go) {
+            void* excCtor = nullptr;
+            void* nameArg[1] = { rt->NewString("OfflineManager") };
+            rt->InvokeMethod(mGoCtor, go, nameArg, &excCtor);
+            void* kUnityObj = rt->FindClass("UnityEngine", "Object");
+            void* mDontDestroy = kUnityObj ? rt->FindMethod(kUnityObj, "DontDestroyOnLoad", 1) : nullptr;
+            void* excDdol = nullptr;
+            if (!excCtor && mDontDestroy) {
+                void* ddolArg[1] = { go };
+                rt->InvokeMethod(mDontDestroy, nullptr, ddolArg, &excDdol);
+            }
+            void* excComp = nullptr;
+            void* compArg[1] = { offlineType };
+            offline = excCtor ? nullptr : rt->InvokeMethod(mAddComp, go, compArg, &excComp);
+            PaLog("[PA-Hooks] Spawned OfflineManager=%p (type=%p excCtor=%p excDdol=%p excComp=%p)",
+                  offline, offlineType, excCtor, excDdol, excComp);
+        } else {
+            PaLog("[PA-Hooks] Failed to prepare OfflineManager spawn (kGo=%p type=%p exc=%p)",
+                  kGo, offlineType, excType);
+        }
+    } else {
+        PaLog("[PA-Hooks] OfflineManager already active at %p", offline);
+    }
+
+    void* ls = AutoSingleton("", "LoadingScene");
+    if (!ls) ls = rt->FindFirstObjectOfType("", "LoadingScene");
+    void* kLs = ls ? rt->GetObjectClass(ls) : nullptr;
+    void* mShow = kLs ? rt->FindMethod(kLs, "ShowLoadingSceneUi", 3) : nullptr;
+    if (ls && mShow) {
+        rt->CallMethodWithObject(ls, "set_nextSceneName", rt->NewString("RoomScene"));
+        bool showMask = false;
+        void* args[3] = { rt->NewString("RoomScene"), &showMask, nullptr };
+        void* exc = nullptr;
+        rt->InvokeMethod(mShow, ls, args, &exc);
+        if (void* mMigrate = rt->FindMethod(kLs, "set_isMigrateReadyGo", 1)) {
+            bool ready = true;
+            void* migrateArgs[1] = { &ready };
+            void* excMig = nullptr;
+            rt->InvokeMethod(mMigrate, ls, migrateArgs, &excMig);
+        }
+        PaLog("[PA-Hooks] LoadingScene.ShowLoadingSceneUi(RoomScene) invoked (exc=%p)", exc);
+    } else {
+        PaLog("[PA-Hooks] LoadingScene unavailable (ls=%p mShow=%p)", ls, mShow);
+    }
+
+    void* aa = AutoSingleton("", "AALoader");
+    if (!aa) aa = rt->FindFirstObjectOfType("", "AALoader");
+    void* kAa = aa ? rt->GetObjectClass(aa) : nullptr;
+    void* mLoadScene = kAa ? rt->FindMethod(kAa, "LoadSceneAsyncV", 5) : nullptr;
+    if (aa && mLoadScene) {
+        bool additive = false;
+        bool activateOnLoad = true;
+        void* args[5] = {
+            rt->NewString("scene"),
+            rt->NewString("RoomScene"),
+            &additive,
+            &activateOnLoad,
+            nullptr
+        };
+        void* exc = nullptr;
+        rt->InvokeMethod(mLoadScene, aa, args, &exc);
+        PaLog("[PA-Hooks] AALoader.LoadSceneAsyncV(scene, RoomScene) invoked (exc=%p)", exc);
+    } else {
+        PaLog("[PA-Hooks] AALoader unavailable (aa=%p mLoadScene=%p)", aa, mLoadScene);
+    }
+}
+
+void Hooked_ConnectRoomHelper_InvokeOnCreateRoomFinished(void* self, void* statusObj, void* method) {
+    if (g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished) {
+        g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished(self, statusObj, method);
+    }
+    auto* rt = Il2cpp();
+    if (!rt || !statusObj) return;
+    int32_t status = -1;
+    void* roomProp = nullptr;
+    rt->GetField(statusObj, "status", &status);
+    rt->GetField(statusObj, "roomProperty", &roomProp);
+    PaLog("[PA-Hooks] ConnectRoomHelper.InvokeOnCreateRoomFinished(status=%d, roomProperty=%p)", status, roomProp);
+    if (status == 1 && roomProp == nullptr) {
+        LaunchLocalRoomFromCreateRoom();
+    }
+}
+
 void InstallHooks() {
     auto* rt = Il2cpp();
     if (!rt) return;
@@ -512,6 +976,9 @@ void InstallHooks() {
     queue("Recreate.Scripts.Network.Account", "TrailBlazer", "Start", 4, (void*)&Hooked_TrailBlazer_Start, (void**)&g_orig_TrailBlazer_Start);
     queue("", "SoundManager", "FixedUpdate", 0, (void*)&Hooked_SoundManager_FixedUpdate, (void**)&g_orig_SoundManager_FixedUpdate);
     queue("Recreate", "SoundManager", "FixedUpdate", 0, (void*)&Hooked_SoundManager_FixedUpdate, (void**)&g_orig_SoundManager_FixedUpdate);
+    queue("Network", "ConnectRoomHelper", "InvokeOnCreateRoomFinished", 1,
+          (void*)&Hooked_ConnectRoomHelper_InvokeOnCreateRoomFinished,
+          (void**)&g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished);
 
     HookBridgeLaunchAnimationDone();
 

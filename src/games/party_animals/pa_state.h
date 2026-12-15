@@ -8,11 +8,15 @@ namespace pa::state {
 struct ProductMeta {
     std::string productId;
     std::string itemId;
+    int32_t itemType = 0;
     int32_t priceType = 0;
     int32_t price = 0;
     int32_t quantity = 1;
     bool purchasable = false;
     bool presentable = true;
+    bool isKart = false;
+    bool bundleValid = false;
+    std::vector<std::pair<std::string, int32_t>> bundleItems;
 };
 
 struct OrderRecord {
@@ -73,6 +77,11 @@ bool SaveLastEquippedSeriesId(const std::string& seriesId);
 // Store catalog & products
 bool LookupProduct(const std::string& productId, ProductMeta& out);
 std::string BuildProductPartitionsJson();
+
+// Gacha draws & expectation progress
+std::string GetGachaExpectationJson(const std::string& gachaId);
+std::string SetGachaExpectationJson(const std::string& gachaId, const std::string& itemSn);
+std::string DrawGachaJson(const std::string& gachaId, int32_t drawCount, bool useTickets);
 
 // Transactions / Steam MicroTxn / Orders
 uint64_t CreatePendingCashOrder(const std::string& orderType,

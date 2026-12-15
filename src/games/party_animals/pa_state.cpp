@@ -31,9 +31,23 @@ struct HeroSeed {
     int32_t sortingOrder = 0;
 };
 
+struct GachaItemMeta {
+    std::string itemSn;
+    std::string itemId;
+    std::string gachaId;
+    int32_t qty = 1;
+    int32_t refundAmount = 100;
+};
+
 struct OwnItemEntry {
     int32_t quantity = 1;
     int64_t ownTime = 0;
+};
+
+struct EquippedHeroEntry {
+    std::string selectedOcc;
+    std::map<std::string, std::string> selectedVarByOcc;
+    std::map<std::string, std::set<std::string>> varsByOcc;
 };
 
 std::mutex g_stateMutex;
@@ -69,6 +83,19 @@ std::vector<ProductMeta> g_productList;
 std::map<std::string, ProductMeta> g_productById;
 std::vector<HeroSeed> g_heroes;
 std::set<std::string> g_defaultItemIds;
+std::map<std::string, std::vector<GachaItemMeta>> g_gachaPools;
+std::map<std::string, std::pair<std::string, int32_t>> g_gachaExpectation;
+std::atomic<int64_t> g_lastFinanceTs{ 0 };
+
+int64_t NextMonotonicTs() {
+    int64_t nowSec = (int64_t)time(nullptr);
+    int64_t prev = g_lastFinanceTs.load();
+    int64_t next = (nowSec > prev) ? nowSec : (prev + 1);
+    while (!g_lastFinanceTs.compare_exchange_weak(prev, next)) {
+        next = (nowSec > prev) ? nowSec : (prev + 1);
+    }
+    return next;
+}
 
 // Transaction ledger
 std::mutex g_orderMutex;
@@ -237,12 +264,12 @@ void AddItemLocked(const std::string& itemId, int32_t qty) {
 }
 
 std::string FinanceJsonLocked() {
-    uint64_t nowSec = (uint64_t)time(nullptr);
+    int64_t ts = NextMonotonicTs();
     return "{\"currency\":" + std::to_string(g_currency) +
            ",\"nemoBuck\":" + std::to_string(g_nemoBuck) +
            ",\"kartCoin\":" + std::to_string(g_kartCoin) +
            ",\"miniGameCoin\":" + std::to_string(g_miniGameCoin) +
-           ",\"timestamp\":" + std::to_string(nowSec) + "}";
+           ",\"timestamp\":" + std::to_string(ts) + "}";
 }
 
 // IL2CPP runtime reflection helpers (main thread only)
@@ -517,11 +544,11 @@ void SeedStarterInventoryFromConfig(const std::vector<HeroSeed>& heroes, const s
 std::string MakePartitionJson(const std::string& partitionId,
                               const std::string& name,
                               int sortingOrder,
-                              const std::vector<std::string>& productIds) {
-    int64_t nowSec = (int64_t)time(nullptr);
-    int64_t startSec = nowSec - 3600;
-    int64_t endSec = nowSec + 30LL * 86400LL;
-    int64_t roundSec = 30LL * 86400LL;
+                              const std::vector<std::string>& productIds,
+                              bool isHidden = false) {
+    // Use roundStartTime=0 and roundTime=0 so StoreManager keeps currentRound=0 permanently
+    // without int32 overflow or out-of-range round resets.
+    int64_t endSec = 1893456000LL; // 2030-01-01
 
     std::string pList = "[[";
     std::string aList = "[[";
@@ -542,11 +569,11 @@ std::string MakePartitionJson(const std::string& partitionId,
     aList += "]]";
 
     return "{\"partitionId\":" + ReFixGql::JsonString(partitionId) +
-           ",\"roundStartTime\":" + std::to_string(startSec) +
+           ",\"roundStartTime\":0"
            ",\"roundEndTime\":" + std::to_string(endSec) +
-           ",\"roundTime\":" + std::to_string(roundSec) +
+           ",\"roundTime\":0"
            ",\"showRoundTime\":false"
-           ",\"isHidden\":false"
+           ",\"isHidden\":" + std::string(isHidden ? "true" : "false") +
            ",\"name\":" + ReFixGql::JsonString(name) +
            ",\"sortingOrder\":" + std::to_string(sortingOrder) +
            ",\"productList\":" + pList +
@@ -625,9 +652,15 @@ void SyncRuntimeCatalogOnMainThread() {
         PaLog("[PA-State] ConfigDataManager ready (%p)", cfgMgr);
     }
 
-    // Read all ConfigData.Product
     std::vector<ProductMeta> products;
     std::map<std::string, ProductMeta> productById;
+    void* kCfgMgr = rt->GetObjectClass(cfgMgr);
+    void* mGetItemBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemBy", 1) : nullptr;
+    void* mGetBundleBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemBundleBy", 1) : nullptr;
+    void* mIsKartType = nullptr;
+    if (void* kItemCls = rt->FindClass("ConfigData", "Item")) {
+        mIsKartType = rt->FindMethod(kItemCls, "IsKartItemType", 1);
+    }
     void* prodCol = rt->CallObjectGetter(cfgMgr, "GetAllProduct");
     if (prodCol) {
         IterateEnumerable(prodCol, [&](void* item) {
@@ -636,13 +669,79 @@ void SyncRuntimeCatalogOnMainThread() {
             if (pm.productId.empty()) return;
             pm.itemId = ReadStringPropOrField(item, "get_itemId", "itemId");
             pm.priceType = ReadIntPropOrField(item, "get_priceType", "priceType", 0);
-            pm.price = ReadIntPropOrField(item, "get_price", "price", 0);
+            int32_t disc = ReadIntPropOrField(item, "get_discountPrice", "discountPrice", 0);
+            int32_t basePrice = ReadIntPropOrField(item, "get_price", "price", 0);
+            pm.price = disc > 0 ? disc : basePrice;
             pm.quantity = ReadIntPropOrField(item, "get_quantity", "quantity", 1);
             if (pm.quantity <= 0) pm.quantity = 1;
             pm.purchasable = ReadBoolPropOrField(item, "get_purchasable", "purchasable", true);
             pm.presentable = ReadBoolPropOrField(item, "get_presentable", "presentable", true);
+
+            if (mGetItemBy && !pm.itemId.empty()) {
+                void* arg = rt->NewString(pm.itemId.c_str());
+                void* exc = nullptr;
+                void* itemObj = arg ? rt->InvokeMethod(mGetItemBy, cfgMgr, &arg, &exc) : nullptr;
+                if (!exc && itemObj) {
+                    int32_t it = 0;
+                    if (!rt->CallInt32Getter(itemObj, "GetItemType", &it)) {
+                        it = ReadIntPropOrField(itemObj, "get_itemType", "itemType", 0);
+                    }
+                    pm.itemType = it;
+                    if (mIsKartType) {
+                        void* kArg = &it;
+                        void* kExc = nullptr;
+                        void* kRet = rt->InvokeMethod(mIsKartType, nullptr, &kArg, &kExc);
+                        if (!kExc && kRet) pm.isKart = UnboxBool(kRet);
+                    }
+                } else {
+                    // Item missing from ConfigData: ShopUiBase treats null itemConf as invalid.
+                    pm.isKart = true;
+                }
+            }
             products.push_back(pm);
             productById[pm.productId] = pm;
+        });
+    }
+
+    // Resolve bundle child products after full product map is built
+    if (mGetBundleBy) {
+        for (auto& pm : products) {
+            if (pm.itemType != 13 || pm.itemId.empty()) continue;
+            void* arg = rt->NewString(pm.itemId.c_str());
+            void* exc = nullptr;
+            void* bundleObj = arg ? rt->InvokeMethod(mGetBundleBy, cfgMgr, &arg, &exc) : nullptr;
+            if (exc || !bundleObj) continue;
+            void* childList = rt->CallObjectGetter(bundleObj, "get_productList");
+            if (!childList) continue;
+            bool allValid = true;
+            IterateEnumerable(childList, [&](void* strObj) {
+                std::string childPid = ReadIl2cppString(strObj);
+                auto it = productById.find(childPid);
+                if (it == productById.end() || it->second.itemId.empty()) {
+                    allValid = false;
+                } else {
+                    pm.bundleItems.emplace_back(it->second.itemId, it->second.quantity);
+                }
+            });
+            pm.bundleValid = allValid && !pm.bundleItems.empty();
+            productById[pm.productId] = pm;
+        }
+    }
+
+    std::map<std::string, std::vector<GachaItemMeta>> gachaPools;
+    if (void* gachaCol = rt->CallObjectGetter(cfgMgr, "GetAllGachaItem")) {
+        IterateEnumerable(gachaCol, [&](void* gi) {
+            GachaItemMeta gm;
+            gm.itemSn = ReadStringPropOrField(gi, "get_itemSn", "itemSn");
+            gm.itemId = ReadStringPropOrField(gi, "get_itemId", "itemId");
+            gm.gachaId = ReadStringPropOrField(gi, "get_belongedGachaId", "belongedGachaId");
+            gm.qty = ReadIntPropOrField(gi, "get_itemQuantity", "itemQuantity", 1);
+            if (gm.qty <= 0) gm.qty = 1;
+            gm.refundAmount = ReadIntPropOrField(gi, "get_itemRefundAmount", "itemRefundAmount", 100);
+            if (gm.refundAmount <= 0) gm.refundAmount = 100;
+            if (!gm.itemSn.empty() && !gm.gachaId.empty()) {
+                gachaPools[gm.gachaId].push_back(std::move(gm));
+            }
         });
     }
 
@@ -687,9 +786,10 @@ void SyncRuntimeCatalogOnMainThread() {
         g_productById = std::move(productById);
         g_heroes = std::move(heroes);
         g_defaultItemIds = std::move(defaults);
+        if (!gachaPools.empty()) g_gachaPools = std::move(gachaPools);
         g_catalogReady.store(true);
-        PaLog("[PA-State] Loaded runtime catalog: %zu products, %zu heroes, %zu defaults",
-              g_productList.size(), g_heroes.size(), g_defaultItemIds.size());
+        PaLog("[PA-State] Loaded runtime catalog: %zu products, %zu heroes, %zu defaults, %zu gacha pools",
+              g_productList.size(), g_heroes.size(), g_defaultItemIds.size(), g_gachaPools.size());
     }
 }
 
@@ -787,12 +887,60 @@ bool EquipForCharacter(const std::string& heroId, const std::string& occupationI
     LoadLocked();
     std::string occ = occupationId.empty() ? (heroId + "_Default") : occupationId;
     std::string var = variantId.empty() ? occ : variantId;
-    g_equippedInfoJson =
-        "{\"SelectedHero\":" + ReFixGql::JsonString(heroId) +
-        ",\"Hero\":{" + ReFixGql::JsonString(heroId) + ":{\"SelectedOccupation\":" +
+
+    // Preserve SelectedHero and other heroes already inside g_equippedInfoJson while updating target hero.
+    std::string selectedHero = ReFixGql::JsonStringMember(g_equippedInfoJson, "SelectedHero");
+    if (selectedHero.empty()) selectedHero = heroId;
+
+    std::string heroEntry = ReFixGql::JsonString(heroId) + ":{\"SelectedOccupation\":" +
         ReFixGql::JsonString(occ) + ",\"Occupation\":{" + ReFixGql::JsonString(occ) +
         ":{\"SelectedVariant\":" + ReFixGql::JsonString(var) + ",\"Variant\":{" +
-        ReFixGql::JsonString(var) + ":{}}}}}}}";
+        ReFixGql::JsonString(var) + ":{}}}}}";
+
+    std::string rebuiltHeroes = "{";
+    size_t heroObjPos = g_equippedInfoJson.find("\"Hero\":{");
+    bool appendedTarget = false;
+    if (heroObjPos != std::string::npos) {
+        size_t p = heroObjPos + 8;
+        int depth = 1;
+        while (p < g_equippedInfoJson.size() && depth > 0) {
+            while (p < g_equippedInfoJson.size() && (g_equippedInfoJson[p] == ',' || g_equippedInfoJson[p] == ' ')) ++p;
+            if (p >= g_equippedInfoJson.size() || g_equippedInfoJson[p] == '}') break;
+            if (g_equippedInfoJson[p] != '"') break;
+            std::string hKey;
+            size_t kEnd = 0;
+            if (!ReFixGql::ReadQuoted(g_equippedInfoJson, p, hKey, &kEnd)) break;
+            size_t valStart = g_equippedInfoJson.find('{', kEnd);
+            if (valStart == std::string::npos) break;
+            int d = 1;
+            size_t q = valStart + 1;
+            bool inStr = false;
+            while (q < g_equippedInfoJson.size() && d > 0) {
+                char c = g_equippedInfoJson[q++];
+                if (c == '"' && (q < 2 || g_equippedInfoJson[q - 2] != '\\')) inStr = !inStr;
+                else if (!inStr) {
+                    if (c == '{') ++d;
+                    else if (c == '}') --d;
+                }
+            }
+            if (d != 0) break;
+            if (rebuiltHeroes.size() > 1) rebuiltHeroes += ",";
+            if (hKey == heroId) {
+                rebuiltHeroes += heroEntry;
+                appendedTarget = true;
+            } else {
+                rebuiltHeroes += ReFixGql::JsonString(hKey) + ":" + g_equippedInfoJson.substr(valStart, q - valStart);
+            }
+            p = q;
+        }
+    }
+    if (!appendedTarget) {
+        if (rebuiltHeroes.size() > 1) rebuiltHeroes += ",";
+        rebuiltHeroes += heroEntry;
+    }
+    rebuiltHeroes += "}";
+
+    g_equippedInfoJson = "{\"SelectedHero\":" + ReFixGql::JsonString(selectedHero) + ",\"Hero\":" + rebuiltHeroes + "}";
     WriteWholeFile(EnsureStateDir() + "\\equipped.json", g_equippedInfoJson);
     return true;
 }
@@ -860,79 +1008,59 @@ std::string BuildProductPartitionsJson() {
     }
     if (products.empty()) return "[]";
 
-    // Partition purchasable products cleanly across every discovered ShopTab prefix so all store tabs
-    // show valid catalog items with proper "group|row|col|size" layout axes.
-    std::vector<std::string> generalIds;
+    // ItemType: 3=Nemoji, 4=Avatar, 7=Variant, 8=Emote, 10=Frame, 13=Bundle, 19=CardBg.
+    // PriceType: 0=Currency, 1=NemoBuck, 2=Cash, 4=KartCoin, 5=MiniGameCoin.
+    std::vector<std::string> featuredIds;
     std::vector<std::string> variantIds;
     std::vector<std::string> nemojiIds;
-    std::vector<std::string> cashIds;
-    std::vector<std::string> kartIds;
-    std::vector<std::string> fragmentIds;
+    std::vector<std::string> allShopValidIds;
     for (const auto& pm : products) {
-        if (!pm.purchasable) continue;
-        std::string lowPid = pm.productId;
-        for (char& c : lowPid) c = (char)std::tolower((unsigned char)c);
-        std::string lowIid = pm.itemId;
-        for (char& c : lowIid) c = (char)std::tolower((unsigned char)c);
-        if (lowPid.find("nemobuck") != std::string::npos || lowPid.find("cash") != std::string::npos || pm.priceType == 0) {
-            cashIds.push_back(pm.productId);
-        } else if (lowPid.find("fragment") != std::string::npos || lowIid.find("fragment") != std::string::npos) {
-            fragmentIds.push_back(pm.productId);
-        } else if (lowPid.find("kart") != std::string::npos || lowIid.find("kart") != std::string::npos) {
-            kartIds.push_back(pm.productId);
-        } else if (lowIid.find("nemoji") != std::string::npos || lowIid.find("emote") != std::string::npos ||
-                   lowPid.find("nemoji") != std::string::npos || lowPid.find("emote") != std::string::npos) {
-            nemojiIds.push_back(pm.productId);
-        } else if (lowIid.find("variant") != std::string::npos || lowIid.find("skin") != std::string::npos ||
-                   variantIds.size() < 20) {
+        if (!pm.purchasable || pm.isKart || pm.itemId.empty()) continue;
+        // Skip Cash packs (NemoBuck packs like P0026..P0029 have priceType==2 && itemType==5 currency)
+        if (pm.priceType == 2 && pm.itemType == 5) continue;
+        if (pm.itemType == 13) {
+            if (!pm.bundleValid) continue;
+            featuredIds.push_back(pm.productId);
+            allShopValidIds.push_back(pm.productId);
+        } else if (pm.itemType == 7) {
             variantIds.push_back(pm.productId);
-        } else {
-            generalIds.push_back(pm.productId);
+            allShopValidIds.push_back(pm.productId);
+        } else if (pm.itemType == 3 || pm.itemType == 8) {
+            nemojiIds.push_back(pm.productId);
+            allShopValidIds.push_back(pm.productId);
+        } else if (pm.itemType == 4 || pm.itemType == 10 || pm.itemType == 19) {
+            allShopValidIds.push_back(pm.productId);
         }
     }
-    if (generalIds.empty() && !variantIds.empty()) generalIds = variantIds;
-    if (nemojiIds.empty()) nemojiIds = generalIds;
-    if (kartIds.empty()) kartIds = generalIds;
-    if (fragmentIds.empty()) fragmentIds = variantIds.empty() ? generalIds : variantIds;
+    if (featuredIds.empty()) {
+        for (size_t i = 0; i < variantIds.size() && featuredIds.size() < 10; ++i) {
+            featuredIds.push_back(variantIds[i]);
+        }
+    }
 
-    constexpr size_t kMaxPerPartition = 20;
-    auto cap = [&](std::vector<std::string>& v) { if (v.size() > kMaxPerPartition) v.resize(kMaxPerPartition); };
-    cap(generalIds); cap(variantIds); cap(nemojiIds); cap(cashIds); cap(kartIds); cap(fragmentIds);
+    auto cappedCopy = [](const std::vector<std::string>& src, size_t maxCount) {
+        if (src.size() <= maxCount) return src;
+        return std::vector<std::string>(src.begin(), src.begin() + maxCount);
+    };
+    auto featuredShow = cappedCopy(featuredIds, 20);
+    auto variantShow = cappedCopy(variantIds, 30);
+    auto nemojiShow = cappedCopy(nemojiIds, 30);
+    auto hiddenAll = cappedCopy(allShopValidIds, 250);
 
     std::vector<std::string> partJsons;
-    std::set<std::string> usedPrefixes;
     int sortOrder = 1;
-
-    auto emitForPrefix = [&](const std::string& pfx, const std::string& suffix, const std::string& title, const std::vector<std::string>& ids) {
-        if (pfx.empty() || ids.empty() || !usedPrefixes.insert(pfx).second) return;
-        partJsons.push_back(MakePartitionJson(pfx + suffix, title, sortOrder++, ids));
-    };
-
-    if (!prefixes.empty()) {
-        for (const auto& [tab, pfx] : prefixes) {
-            std::string lowPfx = pfx;
-            for (char& c : lowPfx) c = (char)std::tolower((unsigned char)c);
-            const std::vector<std::string>* chosen = &generalIds;
-            if ((lowPfx.find("cash") != std::string::npos || lowPfx.find("nemo") != std::string::npos) && !cashIds.empty()) {
-                chosen = &cashIds;
-            } else if (lowPfx.find("nemoji") != std::string::npos) {
-                chosen = &nemojiIds;
-            } else if (lowPfx.find("variant") != std::string::npos || tab == 1) {
-                chosen = &variantIds;
-            } else if (lowPfx.find("kart") != std::string::npos) {
-                chosen = &kartIds;
-            }
-            if (chosen->empty()) chosen = &generalIds;
-            emitForPrefix(pfx, "ReFix_1", "Store Tab " + std::to_string(tab), *chosen);
-        }
+    if (!featuredShow.empty()) {
+        partJsons.push_back(MakePartitionJson("Featured_ReFix_1", "Featured", sortOrder++, featuredShow, false));
     }
-
-    // Ensure all canonical Store partition prefixes from PartyAnimals.Service.Store are always present
-    emitForPrefix("Featured_", "ReFix_1", "Featured", generalIds);
-    emitForPrefix("Variant_", "ReFix_1", "Outfits", variantIds.empty() ? generalIds : variantIds);
-    emitForPrefix("Nemoji_", "ReFix_1", "Nemoji", nemojiIds.empty() ? cashIds : nemojiIds);
-    emitForPrefix("KartLivery_", "ReFix_1", "Kart Livery", kartIds);
-    emitForPrefix("FragmentShop_", "ReFix_1", "Fragment Shop", fragmentIds);
+    if (!variantShow.empty()) {
+        partJsons.push_back(MakePartitionJson("Variant_ReFix_1", "Outfits", sortOrder++, variantShow, false));
+    }
+    if (!nemojiShow.empty()) {
+        partJsons.push_back(MakePartitionJson("Nemoji_ReFix_1", "Nemoji", sortOrder++, nemojiShow, false));
+    }
+    if (!hiddenAll.empty()) {
+        partJsons.push_back(MakePartitionJson("Variant_AllHidden", "AllCatalog", 99, hiddenAll, true));
+    }
 
     std::string out = "[";
     for (size_t i = 0; i < partJsons.size(); ++i) {
@@ -1000,13 +1128,19 @@ uint64_t CreateOrdinaryOrder(const std::vector<std::pair<std::string, int32_t>>&
 
         ProductMeta pm;
         if (LookupProduct(pid, pm)) {
-            if (!pm.itemId.empty()) rec.grantItems.emplace_back(pm.itemId, pm.quantity * qty);
+            if (pm.itemType == 13 && !pm.bundleItems.empty()) {
+                for (const auto& bi : pm.bundleItems) {
+                    rec.grantItems.emplace_back(bi.first, bi.second * qty);
+                }
+            } else if (!pm.itemId.empty()) {
+                rec.grantItems.emplace_back(pm.itemId, pm.quantity * qty);
+            }
             int64_t totalPrice = (int64_t)pm.price * qty;
-            // PriceType: typically 1=Currency(Cookies), 2=NemoBuck, 3=KartCoin, 4=MiniGameCoin (best-effort deduct without underflow)
-            if (pm.priceType == 1) costCurrency += totalPrice;
-            else if (pm.priceType == 2) costNemoBuck += totalPrice;
-            else if (pm.priceType == 3) costKart += totalPrice;
-            else if (pm.priceType == 4) costMiniGame += totalPrice;
+            // AccountFinanceManager.GetFinance: 0=Currency(Cookies), 1=NemoBuck, 4=KartCoin, 5=MiniGameCoin.
+            if (pm.priceType == 0) costCurrency += totalPrice;
+            else if (pm.priceType == 1) costNemoBuck += totalPrice;
+            else if (pm.priceType == 4) costKart += totalPrice;
+            else if (pm.priceType == 5) costMiniGame += totalPrice;
         } else {
             rec.grantItems.emplace_back(pid, qty);
         }
@@ -1057,6 +1191,114 @@ bool GetOrder(uint64_t orderId, OrderRecord& out) {
     if (it == g_orders.end()) return false;
     out = it->second;
     return true;
+}
+
+std::string GetGachaExpectationJson(const std::string& gachaId) {
+    std::lock_guard<std::mutex> lock(g_catalogMutex);
+    auto it = g_gachaExpectation.find(gachaId);
+    std::string itemSn = (it != g_gachaExpectation.end()) ? it->second.first : "";
+    int32_t prog = (it != g_gachaExpectation.end()) ? it->second.second : 0;
+    return "{\"gachaId\":" + ReFixGql::JsonString(gachaId) +
+           ",\"itemSn\":" + ReFixGql::JsonString(itemSn) +
+           ",\"progress\":" + std::to_string(prog) +
+           ",\"total\":80}";
+}
+
+std::string SetGachaExpectationJson(const std::string& gachaId, const std::string& itemSn) {
+    std::lock_guard<std::mutex> lock(g_catalogMutex);
+    g_gachaExpectation[gachaId] = { itemSn, 0 };
+    return "{\"gachaId\":" + ReFixGql::JsonString(gachaId) +
+           ",\"itemSn\":" + ReFixGql::JsonString(itemSn) +
+           ",\"progress\":0,\"total\":80}";
+}
+
+std::string DrawGachaJson(const std::string& gachaId, int32_t drawCount, bool /*useTickets*/) {
+    if (drawCount <= 0) drawCount = 1;
+    if (drawCount > 10) drawCount = 10;
+
+    std::vector<GachaItemMeta> pool;
+    std::string expSn;
+    int32_t expProg = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_catalogMutex);
+        auto it = g_gachaPools.find(gachaId);
+        if (it != g_gachaPools.end()) pool = it->second;
+        else if (!g_gachaPools.empty()) pool = g_gachaPools.begin()->second;
+        auto eit = g_gachaExpectation.find(gachaId);
+        if (eit != g_gachaExpectation.end()) {
+            expSn = eit->second.first;
+            expProg = eit->second.second;
+        }
+    }
+
+    std::vector<GachaItemMeta> drawn;
+    bool expReset = false;
+    static std::atomic<uint32_t> s_rngSeq{ 1 };
+    uint32_t seed = (uint32_t)GetTickCount64() ^ (s_rngSeq.fetch_add(1) * 2654435761U);
+    auto nextRand = [&]() -> uint32_t {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+
+    for (int32_t i = 0; i < drawCount && !pool.empty(); ++i) {
+        if (!expSn.empty() && expProg + 1 >= 80) {
+            auto found = std::find_if(pool.begin(), pool.end(), [&](const GachaItemMeta& g) { return g.itemSn == expSn; });
+            if (found != pool.end()) {
+                drawn.push_back(*found);
+                expProg = 0;
+                expReset = true;
+                continue;
+            }
+        }
+        drawn.push_back(pool[nextRand() % pool.size()]);
+        if (!expSn.empty()) ++expProg;
+    }
+    if (!expSn.empty()) {
+        std::lock_guard<std::mutex> lock(g_catalogMutex);
+        g_gachaExpectation[gachaId] = { expSn, expProg };
+    }
+
+    std::string itemDataJson = "[";
+    std::string ownJson;
+    std::string equippedJson;
+    std::string financeJson;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        LoadLocked();
+        for (size_t i = 0; i < drawn.size(); ++i) {
+            const auto& d = drawn[i];
+            if (i > 0) itemDataJson += ",";
+            bool alreadyOwned = !d.itemId.empty() && g_ownItems.find(d.itemId) != g_ownItems.end();
+            if (alreadyOwned) {
+                g_currency += d.refundAmount;
+                itemDataJson += "{\"itemSn\":" + ReFixGql::JsonString(d.itemSn) +
+                                ",\"convertedToItemId\":\"CU0000@1.0\",\"convertedToItemQuantity\":" +
+                                std::to_string(d.refundAmount) + "}";
+            } else {
+                AddItemLocked(d.itemId, d.qty);
+                itemDataJson += "{\"itemSn\":" + ReFixGql::JsonString(d.itemSn) +
+                                ",\"convertedToItemId\":\"\",\"convertedToItemQuantity\":0}";
+            }
+        }
+        SaveMetaLocked();
+        SaveOwnItemsLocked();
+        ownJson = SerializeOwnItemsLocked();
+        equippedJson = g_equippedInfoJson;
+        financeJson = FinanceJsonLocked();
+    }
+    itemDataJson += "]";
+
+    return "{\"gachaId\":" + ReFixGql::JsonString(gachaId) +
+           ",\"ownItems\":" + ReFixGql::JsonString(ownJson) +
+           ",\"equippedInfo\":" + ReFixGql::JsonString(equippedJson) +
+           ",\"finance\":" + financeJson +
+           ",\"itemData\":" + itemDataJson +
+           ",\"expectation\":{\"gachaId\":" + ReFixGql::JsonString(gachaId) +
+           ",\"itemSn\":" + ReFixGql::JsonString(expSn) +
+           ",\"progress\":" + std::to_string(expProg) + ",\"total\":80}" +
+           ",\"isExpectationReset\":" + std::string(expReset ? "true" : "false") + "}";
 }
 
 } // namespace pa::state

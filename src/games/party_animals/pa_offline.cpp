@@ -35,6 +35,7 @@ bool g_nameRestored = false;
 bool g_gatewayConfigured = false;
 bool g_configCompleted = false;
 bool g_trailBlazerSucceeded = false;
+std::atomic<bool> g_steamModeRestored{ false };
 bool g_accountFetchTriggered = false;
 bool g_storeFetchTriggered = false;
 bool g_storeCatalogSyncedFetch = false;
@@ -400,11 +401,18 @@ void TriggerAccountAndStoreFetch() {
 
     void* store = AutoSingleton("", "StoreManager");
     if (store) {
-        if (!g_storeFetchTriggered) {
+        void* parts = rt->CallObjectGetter(store, "get_productPartitions");
+        int32_t partCount = parts ? ReadIntGetter(parts, "get_Count") : 0;
+        int32_t dataState = ReadIntGetter(store, "get_dataState"); // Receiving=1, Received=2, Outdated=3, Failed=4
+
+        if (!g_storeFetchTriggered && pa::state::IsRuntimeCatalogReady()) {
             g_storeFetchTriggered = true;
-            if (ReadBoolGetter(store, "get_isReady") == 0) {
+            if (partCount <= 0 && dataState != 1) {
+                int32_t outdated = 3;
+                rt->SetField(store, "m_DataState", &outdated);
                 rt->CallObjectGetter(store, "CheckAndRefreshProducts");
-                PaLog("[PA-Offline] Triggered StoreManager.CheckAndRefreshProducts()");
+                PaLog("[PA-Offline] Triggered StoreManager.CheckAndRefreshProducts() with live catalog (was %d partitions, state=%d)",
+                      partCount, dataState);
             }
             void* mission = AutoSingleton("Recreate.Service.Mission", "MissionManager");
             if (mission && ReadBoolGetter(mission, "get_isPrimaryDataPrepared") == 0) {
@@ -412,18 +420,17 @@ void TriggerAccountAndStoreFetch() {
                 PaLog("[PA-Offline] Triggered MissionManager.RequestPrimaryData()");
             }
         }
-        // Once live ConfigDataManager catalog + Shop prefixes finish loading, refresh products & inventory
-        // so StoreManager and InventoryManager receive the populated catalog even if the initial login
-        // fetch raced ahead of ConfigDataManager.
-        if (!g_storeCatalogSyncedFetch && pa::state::IsRuntimeCatalogReady()) {
-            g_storeCatalogSyncedFetch = true;
-            void* parts = rt->CallObjectGetter(store, "get_productPartitions");
-            int32_t partCount = parts ? ReadIntGetter(parts, "get_Count") : 0;
-            if (partCount <= 0) {
-                int32_t resetState = 0; // DataState.None / force reload
-                rt->SetField(store, "m_DataState", &resetState);
+        // Re-check once StoreManager finishes receiving so empty pre-catalog responses don't leave Store empty.
+        if (g_storeFetchTriggered && !g_storeCatalogSyncedFetch && pa::state::IsRuntimeCatalogReady() && dataState != 1) {
+            if (partCount > 0) {
+                g_storeCatalogSyncedFetch = true;
+                PaLog("[PA-Offline] StoreManager populated (%d partitions)", partCount);
+            } else {
+                g_storeCatalogSyncedFetch = true;
+                int32_t outdated = 3;
+                rt->SetField(store, "m_DataState", &outdated);
                 rt->CallObjectGetter(store, "CheckAndRefreshProducts");
-                PaLog("[PA-Offline] Refreshed StoreManager with live ConfigData catalog (was %d partitions)", partCount);
+                PaLog("[PA-Offline] Re-triggered StoreManager.CheckAndRefreshProducts() after empty fetch");
             }
             if (void* inv = AutoSingleton("Recreate", "InventoryManager")) {
                 rt->CallObjectGetter(inv, "RefreshAsync");
@@ -442,6 +449,7 @@ void UpdateTrailBlazerState() {
 }
 
 bool ApplyModeIfNeeded(int32_t target, const char* resetTag) {
+    if (g_steamModeRestored.load()) return true;
     if (!g_klassGameInfo) g_klassGameInfo = Il2cpp() ? Il2cpp()->FindClass("Recreate", "StaticGameInfoAot") : nullptr;
     if (!g_klassGameInfo) return false;
     int32_t current = -1;
@@ -526,15 +534,38 @@ void MainThreadTick() {
     if (!g_engaged.load()) return;
     // Always let runtime catalog sync check ConfigDataManager & Shop tabs on main thread first
     pa::state::SyncRuntimeCatalogOnMainThread();
-    if (!g_finished.load()) {
-        RestoreStoredDisplayName();
-        ConfigureGatewayRegion();
-    }
     if (g_mainThreadDone.load()) return;
+    RestoreStoredDisplayName();
+    ConfigureGatewayRegion();
     ApplyLanFlag();
     SkipFirstLaunchProfileSteps();
     UpdateTrailBlazerState();
     if (!g_trailBlazerSucceeded) return;
+    // Restore Steam modeType (6) once TrailBlazer succeeds so PurchaseManager registers MicroTxn & currency.
+    if (!g_steamModeRestored.load()) {
+        auto* rt = Il2cpp();
+        if (rt) {
+            void* kSgi = rt->FindClass("Recreate", "StaticGameInfoAot");
+            if (!kSgi) kSgi = rt->FindClass("", "StaticGameInfoAot");
+            if (!kSgi) kSgi = rt->FindClass("", "StaticGameInfo");
+            int32_t steamMode = 6;
+            bool ok = false;
+            if (kSgi) {
+                if (void* mSet = rt->FindMethod(kSgi, "set_modeType", 1)) {
+                    void* args[1] = { &steamMode };
+                    void* exc = nullptr;
+                    rt->InvokeMethod(mSet, nullptr, args, &exc);
+                    ok = (exc == nullptr);
+                }
+                if (!ok) ok = rt->SetStaticField(kSgi, "m_ModeType", &steamMode);
+            }
+            if (ok) {
+                g_steamModeRestored.store(true);
+                g_finished.store(true);
+                PaLog("[PA-Offline] Restored modeType=6 (Steam) post-TrailBlazer for PurchaseManager/Steam");
+            }
+        }
+    }
     InstallLocalCredentials();
     CompleteClientConfig();
     TriggerAccountAndStoreFetch();

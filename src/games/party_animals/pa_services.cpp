@@ -29,7 +29,8 @@ std::string LocalFakeId() {
 }
 
 bool MatchesOp(const std::string& operation, const std::string& query, const char* name) {
-    return operation == name || query.find(name) != std::string::npos;
+    if (!operation.empty()) return operation == name;
+    return query.find(name) != std::string::npos;
 }
 
 std::string ServeClientConfig(const std::string& body) {
@@ -43,12 +44,49 @@ std::string ServeClientConfig(const std::string& body) {
     return json + "}";
 }
 
-// Parses inputProductInfoList / products arrays from CreateOrdinaryProductTxn or CreateKartInvProductTxn.
-// Falls back to inputProductId / productId scalar arguments when only a single item is passed.
+// Parses inputProductList: [["partitionId", "productId", "quantity", ...], ...] arrays,
+// inputProductInfoList objects ({productId, quantity}), or scalar inputProductId/productId fallback.
 std::vector<std::pair<std::string, int32_t>> ParseProductEntries(const std::string& query) {
     std::vector<std::pair<std::string, int32_t>> items;
+
+    size_t listKey = query.find("inputProductList");
+    if (listKey != std::string::npos) {
+        size_t outerStart = query.find('[', listKey);
+        if (outerStart != std::string::npos) {
+            size_t p = outerStart + 1;
+            int depth = 1;
+            while (p < query.size() && depth > 0) {
+                char ch = query[p];
+                if (ch == ']') { --depth; ++p; continue; }
+                if (ch == '[' && depth == 1) {
+                    ++p;
+                    std::vector<std::string> tuple;
+                    while (p < query.size() && query[p] != ']') {
+                        if (query[p] == '"') {
+                            std::string s;
+                            size_t qEnd = 0;
+                            if (ReFixGql::ReadQuoted(query, p, s, &qEnd)) {
+                                tuple.push_back(s);
+                                p = qEnd + 1;
+                                continue;
+                            }
+                        }
+                        ++p;
+                    }
+                    if (tuple.size() >= 2 && !tuple[1].empty()) {
+                        int32_t qty = (tuple.size() >= 3 && !tuple[2].empty()) ? atoi(tuple[2].c_str()) : 1;
+                        items.emplace_back(tuple[1], qty > 0 ? qty : 1);
+                    }
+                    if (p < query.size() && query[p] == ']') ++p;
+                    continue;
+                }
+                ++p;
+            }
+        }
+    }
+
     size_t pos = 0;
-    while (pos < query.size()) {
+    while (items.empty() && pos < query.size()) {
         size_t pidKey = query.find("productId", pos);
         if (pidKey == std::string::npos) break;
         size_t colon = query.find(':', pidKey + 9);
@@ -74,6 +112,7 @@ std::vector<std::pair<std::string, int32_t>> ParseProductEntries(const std::stri
         if (!pid.empty()) items.emplace_back(pid, qty);
         pos = qEnd + 1;
     }
+
     if (items.empty()) {
         std::string pid = ReFixGql::StringArg(query, "inputProductId");
         if (pid.empty()) pid = ReFixGql::StringArg(query, "productId");
@@ -83,6 +122,27 @@ std::vector<std::pair<std::string, int32_t>> ParseProductEntries(const std::stri
         if (!pid.empty()) items.emplace_back(pid, qty > 0 ? qty : 1);
     }
     return items;
+}
+
+std::string ExtractGraphqlListArg(const std::string& query, const char* key) {
+    size_t kpos = query.find(key);
+    if (kpos == std::string::npos) return {};
+    size_t colon = query.find(':', kpos + strlen(key));
+    if (colon == std::string::npos) return {};
+    size_t lb = query.find('[', colon);
+    if (lb == std::string::npos || lb > colon + 32) return {};
+    int depth = 1;
+    size_t p = lb + 1;
+    bool inStr = false;
+    while (p < query.size() && depth > 0) {
+        char c = query[p++];
+        if (c == '"' && (p < 2 || query[p - 2] != '\\')) inStr = !inStr;
+        else if (!inStr) {
+            if (c == '[') ++depth;
+            else if (c == ']') --depth;
+        }
+    }
+    return (depth == 0) ? query.substr(lb, p - lb) : std::string{};
 }
 
 void OnMicroTxnOverlayCallback(bool approved, void* userData) {
@@ -358,42 +418,65 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         return send(200, ReFixGql::Success("purchaseForSelfMsg", "{\"msgBody\":\"ok\"}"));
     }
 
+    if (MatchesOp(operation, query, "getFriendInfo")) {
+        return send(200, ReFixGql::Success("getFriendInfo", "[]"));
+    }
+
     // Account Full & Partial Account Queries
-    if (query.find("accountFull") != std::string::npos ||
-        query.find("accountMain") != std::string::npos ||
-        query.find("accountInventory") != std::string::npos ||
-        query.find("accountSetting") != std::string::npos ||
-        query.find("accountState") != std::string::npos) {
+    if (MatchesOp(operation, query, "accountFull") ||
+        MatchesOp(operation, query, "accountMain") ||
+        MatchesOp(operation, query, "accountInventory") ||
+        MatchesOp(operation, query, "accountSetting") ||
+        MatchesOp(operation, query, "accountState")) {
         return send(200, HandleAccountQuery(operation, query));
     }
 
     // Inventory & Personalization Mutations
     if (MatchesOp(operation, query, "saveEquippedInfo")) {
-        std::string equipped = ReFixGql::StringArg(query, "equippedInfo");
-        if (!equipped.empty()) pa::state::SaveEquippedInfoJson(equipped);
-        PaLog("[PA-Services] Saved equippedInfo (%zu bytes)", equipped.size());
+        std::string hero = ReFixGql::StringArg(query, "hero");
+        std::string occ = ReFixGql::StringArg(query, "occupation");
+        std::string var = ReFixGql::StringArg(query, "variant");
+        if (!hero.empty()) {
+            pa::state::EquipForCharacter(hero, occ, var);
+            // SaveEquippedInfo also selects the active hero.
+            std::string cur = pa::state::GetEquippedInfoJson();
+            std::string curSelected = ReFixGql::JsonStringMember(cur, "SelectedHero");
+            if (curSelected != hero && !curSelected.empty()) {
+                size_t pos = cur.find(ReFixGql::JsonString(curSelected));
+                if (pos != std::string::npos) {
+                    cur.replace(pos, ReFixGql::JsonString(curSelected).size(), ReFixGql::JsonString(hero));
+                    pa::state::SaveEquippedInfoJson(cur);
+                }
+            }
+            PaLog("[PA-Services] saveEquippedInfo hero=%s occ=%s var=%s", hero.c_str(), occ.c_str(), var.c_str());
+        } else {
+            std::string equipped = ReFixGql::StringArg(query, "equippedInfo");
+            if (!equipped.empty()) pa::state::SaveEquippedInfoJson(equipped);
+        }
         return send(200, ReFixGql::Success("saveEquippedInfo", "{\"ok\":true}"));
     }
     if (MatchesOp(operation, query, "equipForCharacter")) {
-        std::string fullEquipped = ReFixGql::StringArg(query, "equippedInfo");
-        if (!fullEquipped.empty()) {
-            pa::state::SaveEquippedInfoJson(fullEquipped);
-        } else {
-            pa::state::EquipForCharacter(
-                ReFixGql::StringArg(query, "hero"),
-                ReFixGql::StringArg(query, "occupation"),
-                ReFixGql::StringArg(query, "variant"));
+        std::string hero = ReFixGql::StringArg(query, "hero");
+        std::string occ = ReFixGql::StringArg(query, "occupation");
+        std::string var = ReFixGql::StringArg(query, "variant");
+        if (!hero.empty()) {
+            pa::state::EquipForCharacter(hero, occ, var);
+            PaLog("[PA-Services] equipForCharacter hero=%s occ=%s var=%s", hero.c_str(), occ.c_str(), var.c_str());
         }
         return send(200, ReFixGql::Success("equipForCharacter", "{\"ok\":true}"));
     }
     if (MatchesOp(operation, query, "saveEmote")) {
-        std::string emote = ReFixGql::StringArg(query, "emoteInfo");
+        std::string emote = ExtractGraphqlListArg(query, "emoteInfo");
+        if (emote.empty()) emote = ReFixGql::StringArg(query, "emoteInfo");
         if (!emote.empty()) pa::state::SaveEmoteInfoJson(emote);
+        PaLog("[PA-Services] saveEmote (%zu bytes)", emote.size());
         return send(200, ReFixGql::Success("saveEmote", "{\"ok\":true}"));
     }
     if (MatchesOp(operation, query, "saveNemoji")) {
-        std::string nemoji = ReFixGql::StringArg(query, "nemojiInfo");
+        std::string nemoji = ExtractGraphqlListArg(query, "nemojiInfo");
+        if (nemoji.empty()) nemoji = ReFixGql::StringArg(query, "nemojiInfo");
         if (!nemoji.empty()) pa::state::SaveNemojiInfoJson(nemoji);
+        PaLog("[PA-Services] saveNemoji (%zu bytes)", nemoji.size());
         return send(200, ReFixGql::Success("saveNemoji", "{\"ok\":true}"));
     }
     if (MatchesOp(operation, query, "changeAvatar")) {
@@ -485,6 +568,29 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
     if (MatchesOp(operation, query, "reportTutorial1Finished")) {
         int64_t ts = pa::state::RecordTutorial1Finished();
         return send(200, ReFixGql::Success("reportTutorial1Finished", "{\"tutorial1FinishTime\":" + std::to_string(ts) + "}"));
+    }
+
+    if (MatchesOp(operation, query, "expectation")) {
+        std::string gachaId = ReFixGql::StringArg(query, "gachaId");
+        return send(200, ReFixGql::Success("expectation", pa::state::GetGachaExpectationJson(gachaId)));
+    }
+    if (MatchesOp(operation, query, "setExpectation")) {
+        std::string gachaId = ReFixGql::StringArg(query, "gachaId");
+        std::string itemSn = ReFixGql::StringArg(query, "itemSn");
+        return send(200, ReFixGql::Success("setExpectation", pa::state::SetGachaExpectationJson(gachaId, itemSn)));
+    }
+    if (MatchesOp(operation, query, "oneDraw") || MatchesOp(operation, query, "singleDraw") ||
+        MatchesOp(operation, query, "tenDraw") ||
+        MatchesOp(operation, query, "singDrawActivityGacha") || MatchesOp(operation, query, "multiDrawActivityGacha")) {
+        std::string gachaId = ReFixGql::StringArg(query, "gachaId");
+        bool isTen = MatchesOp(operation, query, "tenDraw") || MatchesOp(operation, query, "multiDrawActivityGacha");
+        std::string opName = MatchesOp(operation, query, "singDrawActivityGacha") ? "singDrawActivityGacha"
+                           : MatchesOp(operation, query, "multiDrawActivityGacha") ? "multiDrawActivityGacha"
+                           : isTen ? "tenDraw"
+                           : MatchesOp(operation, query, "singleDraw") ? "singleDraw" : "oneDraw";
+        std::string res = pa::state::DrawGachaJson(gachaId, isTen ? 10 : 1, false);
+        PaLog("[PA-Services] Gacha %s (%s) served", opName.c_str(), gachaId.c_str());
+        return send(200, ReFixGql::Success(opName.c_str(), res));
     }
 
     // Lobby / Matchmaking / Party

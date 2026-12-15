@@ -84,12 +84,18 @@ void PublishOwnRoomLocked() {
 std::string RoomJson(const Room& room) {
     using ReFixGql::JsonString;
     const char* digits = room.curMapId.find_first_not_of("-0123456789") == std::string::npos ? room.curMapId.c_str() : "0";
-    return "{\"roomId\":" + JsonString(room.roomId) + ",\"roomOwnerId\":" + JsonString(OwnerAccountId(room.roomId)) +
+    std::string ownerAcc = OwnerAccountId(room.roomId);
+    return "{\"roomId\":" + JsonString(room.roomId) + ",\"roomOwnerId\":" + JsonString(ownerAcc) +
            ",\"roomName\":" + JsonString(room.name) + ",\"p2pServerIp\":" + JsonString(kRelayHost) +
            ",\"curGamerNum\":" + std::to_string(room.gamers) + ",\"closedSeatsMask\":0,\"pwdHash\":\"\"" +
            ",\"createTime\":" + std::to_string(room.createTime) + ",\"isGaming\":" + (room.isGaming ? "true" : "false") +
            ",\"mapIndexListStr\":" + JsonString(room.mapList) + ",\"curMapId\":" + digits +
-           ",\"modeName\":" + JsonString(room.mode) + ",\"roomRegion\":\"us-east-1\",\"ping\":" + std::to_string(kDefaultPing) + "}";
+           ",\"modeName\":" + JsonString(room.mode) + ",\"roomRegion\":\"us-east-1\",\"ping\":" + std::to_string(kDefaultPing) +
+           ",\"currentIds\":[" + JsonString(ownerAcc) + "],\"currentGamerIds\":[" + JsonString(ownerAcc) + "]" +
+           ",\"settingInfo\":{\"loopMap\":false,\"reselectCharacterEveryGame\":false,\"teamSizeBalancing\":true" +
+           ",\"isImmuneToDizzy\":false,\"disableWeapon\":false,\"disableFriendlyFire\":false,\"disableSabotage\":false" +
+           ",\"maxHealthRatio\":1,\"maxPowerRatio\":1,\"powerRegenRatio\":1,\"lastStandTeamSize\":2" +
+           ",\"difficulty\":0,\"language\":0,\"photoMode\":false}}";
 }
 
 std::string OkJson(bool ok = true) {
