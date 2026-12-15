@@ -54,6 +54,7 @@ struct Api {
     void* (*object_get_virtual_method)(void*, void*) = nullptr;
     void* (*class_get_methods)(void*, void**) = nullptr;
     const char* (*method_get_name)(void*) = nullptr;
+    int (*class_get_rank)(void*) = nullptr;
     bool ready = false;
 };
 
@@ -98,6 +99,7 @@ const Api* GetApi() {
         Resolve(ga, g_api.object_get_virtual_method, "il2cpp_object_get_virtual_method");
         Resolve(ga, g_api.class_get_methods, "il2cpp_class_get_methods");
         Resolve(ga, g_api.method_get_name, "il2cpp_method_get_name");
+        Resolve(ga, g_api.class_get_rank, "il2cpp_class_get_rank");
         g_api.ready = g_api.domain_get && g_api.thread_attach && g_api.domain_get_assemblies &&
                       g_api.assembly_get_image && g_api.class_from_name && g_api.class_get_method_from_name &&
                       g_api.runtime_invoke && g_api.object_get_class && g_api.class_get_name &&
@@ -279,13 +281,26 @@ std::string ClassName(const Api* api, void* obj) {
     return full + (nm ? nm : "?");
 }
 
-std::vector<void*> ReadObjectArray(void* array) {
+bool IsManagedArray(const Api* api, void* obj) {
+    if (!api || !obj || !api->object_get_class) return false;
+    void* klass = api->object_get_class(obj);
+    if (!klass) return false;
+    if (api->class_get_rank) return api->class_get_rank(klass) > 0;
+    const char* nm = api->class_get_name ? api->class_get_name(klass) : nullptr;
+    return nm && std::strchr(nm, '[') != nullptr;
+}
+
+std::vector<void*> ReadObjectArray(void* array, size_t maxItems = 65536) {
     std::vector<void*> items;
-    if (!array) return items;
+    const Api* api = GetApi();
+    if (!IsManagedArray(api, array)) return items;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(array);
+    uint64_t len64 = 0;
     void* lenRaw = nullptr;
     if (!SafeReadPtr(base + kArrayLengthOffset, &lenRaw)) return items;
-    size_t len = reinterpret_cast<size_t>(lenRaw);
+    len64 = reinterpret_cast<uint64_t>(lenRaw);
+    if (len64 == 0 || len64 > maxItems) return items;
+    size_t len = static_cast<size_t>(len64);
     void* const* data = reinterpret_cast<void* const*>(base + kArrayDataOffset);
     for (size_t i = 0; i < len; i++) {
         void* item = nullptr;
@@ -635,8 +650,9 @@ bool SetObjectActive(void* unityObj, bool active) {
 
 bool ReadArrayObjects(void* arr, void** outItems, size_t maxItems, size_t* outCount) {
     if (outCount) *outCount = 0;
-    if (!arr || !outItems || maxItems == 0) return false;
-    std::vector<void*> items = ReadObjectArray(arr);
+    const Api* api = GetApi();
+    if (!arr || !outItems || maxItems == 0 || !IsManagedArray(api, arr)) return false;
+    std::vector<void*> items = ReadObjectArray(arr, maxItems);
     size_t n = (items.size() < maxItems) ? items.size() : maxItems;
     for (size_t i = 0; i < n; ++i) outItems[i] = items[i];
     if (outCount) *outCount = n;
