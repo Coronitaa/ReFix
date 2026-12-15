@@ -535,6 +535,10 @@ void MainThreadTick() {
     // Always let runtime catalog sync check ConfigDataManager & Shop tabs on main thread first
     pa::state::SyncRuntimeCatalogOnMainThread();
     if (g_mainThreadDone.load()) return;
+    static DWORD s_lastStepTick = 0;
+    DWORD now = GetTickCount();
+    if (now - s_lastStepTick < 100) return;
+    s_lastStepTick = now;
     RestoreStoredDisplayName();
     ConfigureGatewayRegion();
     ApplyLanFlag();

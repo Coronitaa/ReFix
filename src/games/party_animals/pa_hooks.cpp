@@ -9,7 +9,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <set>
 #include <string>
 
@@ -72,9 +74,23 @@ fn_TrailBlazer_Start_t g_orig_TrailBlazer_Start = nullptr;
 typedef void (*fn_ConnectRoomHelper_InvokeOnCreateRoomFinished_t)(void* self, void* statusObj, void* method);
 fn_ConnectRoomHelper_InvokeOnCreateRoomFinished_t g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished = nullptr;
 
+typedef void (*fn_MapsLoopController_StartGame_t)(void* self, void* method);
+fn_MapsLoopController_StartGame_t g_orig_MapsLoopController_StartGame = nullptr;
+
+typedef void (*fn_MapsLoopController_LoadNextMapActionImpl_t)(void* self, void* method);
+fn_MapsLoopController_LoadNextMapActionImpl_t g_orig_MapsLoopController_LoadNextMapActionImpl = nullptr;
+
+typedef void (*fn_CharacterListManager_AddControlledCharacter_t)(void* self, void* mainController, void* method);
+fn_CharacterListManager_AddControlledCharacter_t g_orig_CharacterListManager_AddControlledCharacter = nullptr;
+
+typedef void (*fn_ClientSlideOutController_SetIsReady_t)(void* self, uint8_t value, void* method);
+fn_ClientSlideOutController_SetIsReady_t g_orig_ClientSlideOutController_SetIsReady = nullptr;
+
 std::atomic<bool> s_pendingLocalGameUiShow{ false };
 std::atomic<bool> s_localGameUiShown{ false };
 void TryShowLocalGameUiOnMainThread();
+void LaunchLocalRoomFromCreateRoom();
+void* GetLocalGameUiSingleton();
 
 bool ReadIniBool(const char* section, const char* key, bool defaultValue) {
     char dir[MAX_PATH] = {};
@@ -360,6 +376,8 @@ void ConnectToP2PAndEnterMainMenu(void* selectServerSelf) {
 }
 
 void RunPostTransitionProbes() {
+    static bool s_verboseHooks = ReadIniBool("P2P", "VerboseHooks", false);
+    if (!s_verboseHooks) return;
     DWORD start = s_transitionTick.load();
     if (!start) return;
     int idx = s_nextPostTransitionProbe.load();
@@ -397,6 +415,59 @@ bool Hooked_P2PRoomUtils_IsP2PMode(void* /*method*/) {
     return true;
 }
 
+void DrainPurchaseQueuesOnMainThread() {
+    auto* rt = Il2cpp();
+    if (!rt) return;
+
+    uint64_t authOrderId = 0;
+    bool authApproved = false;
+    while (pa::state::PopSteamMicroTxnAuth(authOrderId, authApproved)) {
+        void* pm = AutoSingleton("Recreate.Service.Store", "PurchaseManager");
+        if (!pm) pm = AutoSingleton("", "PurchaseManager");
+        if (!pm) {
+            PaLog("[PA-Hooks] SteamMicroTxn queue: PurchaseManager singleton unavailable for orderId=%llu",
+                  (unsigned long long)authOrderId);
+            continue;
+        }
+        std::string oid = std::to_string(authOrderId);
+        void* sArg = rt->NewString(oid.c_str());
+        if (!sArg) continue;
+        const char* methodName = authApproved ? "ConfirmSteamTransaction" : "CancelSteamTransaction";
+        bool called = rt->CallMethodWithObject(pm, methodName, sArg);
+        PaLog("[PA-Hooks] Dispatched PurchaseManager.%s(%s) -> %d", methodName, oid.c_str(), called ? 1 : 0);
+    }
+
+    uint64_t wsOrderId = 0;
+    while (pa::state::PopPurchaseForSelfWs(wsOrderId)) {
+        void* ws = AutoSingleton("Recreate.Service.Infrastructure", "WebsocketManager");
+        if (!ws) ws = AutoSingleton("", "WebsocketManager");
+        void* kWsMsg = rt->FindClass("Recreate.Service.Infrastructure", "WSMessage");
+        if (!ws || !kWsMsg) {
+            PaLog("[PA-Hooks] WS PurchaseForSelf queue unavailable (ws=%p kWsMsg=%p)", ws, kWsMsg);
+            continue;
+        }
+        bool needCache = false;
+        if (rt->GetField(ws, "m_NeedCacheMessage", &needCache) && needCache) {
+            rt->CallObjectGetter(ws, "ReadyToReceiveMessage");
+        }
+        void* msg = rt->NewObject(kWsMsg);
+        if (!msg) continue;
+        if (void* mCtor = rt->FindMethod(kWsMsg, ".ctor", 0)) {
+            void* exc = nullptr;
+            rt->InvokeMethod(mCtor, msg, nullptr, &exc);
+        }
+        int32_t purchaseForSelfType = 34; // WSMessage.Type.PurchaseForSelf
+        int64_t ts = (int64_t)time(nullptr);
+        std::string payload = "{\"orderId\":" + std::string("\"") + std::to_string(wsOrderId) + "\"}";
+        rt->SetField(msg, "type", &purchaseForSelfType);
+        rt->SetField(msg, "timestamp", &ts);
+        rt->SetFieldReference(msg, "data", rt->NewString(payload.c_str()));
+        bool ok = rt->CallMethodWithObject(ws, "CallWSMessageReceivedCallbacks", msg);
+        PaLog("[PA-Hooks] Pushed WS PurchaseForSelf orderId=%llu -> %d",
+              (unsigned long long)wsOrderId, ok ? 1 : 0);
+    }
+}
+
 void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
     if (self) g_pSoundManagerInstance.store(self);
     if (g_orig_SoundManager_FixedUpdate) g_orig_SoundManager_FixedUpdate(self, method);
@@ -404,6 +475,7 @@ void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
         ConnectToP2PAndEnterMainMenu(g_pSelectServerPaneUiInstance.load());
     }
     pa::offline::MainThreadTick();
+    DrainPurchaseQueuesOnMainThread();
     TryShowLocalGameUiOnMainThread();
     RunPostTransitionProbes();
 }
@@ -503,8 +575,32 @@ void SyncRoomInfoMapsForLocalRoom() {
     void* mGetRoom = kSgi ? rt->FindMethod(kSgi, "get_currentRoomInfo", 0) : nullptr;
     void* exc = nullptr;
     void* roomInfo = mGetRoom ? rt->InvokeMethod(mGetRoom, nullptr, nullptr, &exc) : nullptr;
+    if (!roomInfo && kSgi) {
+        void* kRoomInfo = rt->FindClass("", "RoomInfo");
+        void* mCtor = kRoomInfo ? rt->FindMethod(kRoomInfo, ".ctor", 0) : nullptr;
+        roomInfo = (kRoomInfo && mCtor) ? rt->NewObject(kRoomInfo) : nullptr;
+        if (roomInfo) {
+            void* eCtor = nullptr;
+            rt->InvokeMethod(mCtor, roomInfo, nullptr, &eCtor);
+            void* mSetRoom = rt->FindMethod(kSgi, "set_currentRoomInfo", 1);
+            bool setOk = false;
+            if (mSetRoom) {
+                void* args[1] = { roomInfo };
+                void* eSet = nullptr;
+                rt->InvokeMethod(mSetRoom, nullptr, args, &eSet);
+                setOk = (eSet == nullptr);
+            }
+            if (!setOk) setOk = rt->SetStaticReference(kSgi, "currentRoomInfo", roomInfo);
+            if (!setOk) setOk = rt->SetStaticReference(kSgi, "m_CurrentRoomInfo", roomInfo);
+            if (!setOk) setOk = rt->SetStaticReference(kSgi, "<currentRoomInfo>k__BackingField", roomInfo);
+            void* readback = mGetRoom ? rt->InvokeMethod(mGetRoom, nullptr, nullptr, &exc) : nullptr;
+            if (!readback) rt->GetStaticField(kSgi, "currentRoomInfo", &readback);
+            PaLog("[PA-Hooks] Initialized StaticGameInfo.currentRoomInfo=%p (setOk=%d mSet=%p readback=%p)",
+                  roomInfo, setOk ? 1 : 0, mSetRoom, readback);
+        }
+    }
     if (!roomInfo) {
-        PaLog("[PA-Hooks] StaticGameInfo.get_currentRoomInfo returned null (exc=%p)", exc);
+        PaLog("[PA-Hooks] StaticGameInfo.get_currentRoomInfo still null (exc=%p)", exc);
         return;
     }
 
@@ -526,6 +622,30 @@ void SyncRoomInfoMapsForLocalRoom() {
         void* fallback = rt->NewString("29");
         rt->CallMethodWithObject(roomInfo, "SetMapIndexListStr", fallback);
         rt->CallMethodWithObject(roomInfo, "SetMapIndexListStrForDisplay", fallback);
+    }
+    void* mTotal = rt->FindMethod(rt->GetObjectClass(roomInfo), "set_totalMapCount", 1);
+    if (mTotal) {
+        int32_t tc = 1;
+        void* tArgs[1] = { &tc };
+        void* tExc = nullptr;
+        rt->InvokeMethod(mTotal, roomInfo, tArgs, &tExc);
+    }
+
+    // Ensure StaticGameInfo.accountSetGameMode is populated so LocalGameUi and StartGame have a valid mode.
+    void* mGetMode = kSgi ? rt->FindMethod(kSgi, "get_accountSetGameMode", 0) : nullptr;
+    void* modeObj = mGetMode ? rt->InvokeMethod(mGetMode, nullptr, nullptr, &exc) : nullptr;
+    if (!modeObj && kSgi) {
+        void* kHu = rt->FindClass("", "HelperUtil");
+        void* defMode = kHu ? rt->CallObjectGetter(kHu, "get_defaultGameMode") : nullptr;
+        if (defMode) {
+            void* mSetMode = rt->FindMethod(kSgi, "set_accountSetGameMode", 1);
+            if (mSetMode) {
+                void* args[1] = { defMode };
+                void* eMode = nullptr;
+                rt->InvokeMethod(mSetMode, nullptr, args, &eMode);
+                PaLog("[PA-Hooks] Set StaticGameInfo.accountSetGameMode=%p (exc=%p)", defMode, eMode);
+            }
+        }
     }
 }
 
@@ -575,10 +695,16 @@ void* GetOrCreateLocalGamePanelData(void* kDirector, void* panelDict) {
         return rt->InvokeMethod(mGetItem, panelDict, hasArgs, &exc);
     }
 
-    int32_t roomInsideZone = 3;
-    void* sampleArgs[1] = { &roomInsideZone };
-    void* sampleData = rt->InvokeMethod(mGetItem, panelDict, sampleArgs, &exc);
-    if (!sampleData || exc) return nullptr;
+    int32_t candidates[] = { 3, 2, 1 };
+    void* sampleData = nullptr;
+    for (int32_t z : candidates) {
+        exc = nullptr;
+        void* sArgs[1] = { &z };
+        sampleData = rt->InvokeMethod(mGetItem, panelDict, sArgs, &exc);
+        if (sampleData && !exc) break;
+        sampleData = nullptr;
+    }
+    if (!sampleData) return nullptr;
 
     void* sRect = nullptr;
     void* sNav = nullptr;
@@ -936,6 +1062,247 @@ void LaunchLocalRoomFromCreateRoom() {
     }
 }
 
+bool IsPlayingLocalGame() {
+    auto* rt = Il2cpp();
+    void* kSgi = rt ? rt->FindClass("", "StaticGameInfo") : nullptr;
+    void* mGetLocal = kSgi ? rt->FindMethod(kSgi, "get_isPlayingLocalGame", 0) : nullptr;
+    if (!mGetLocal) return false;
+    void* exc = nullptr;
+    void* box = rt->InvokeMethod(mGetLocal, nullptr, nullptr, &exc);
+    return (box && !exc && *reinterpret_cast<const uint8_t*>(reinterpret_cast<const char*>(box) + 16) != 0);
+}
+
+void* FindLoopControllerMethod(void* self, const char* name, int argc) {
+    auto* rt = Il2cpp();
+    void* klass = (rt && self) ? rt->GetObjectClass(self) : nullptr;
+    while (klass) {
+        if (void* m = rt->FindMethod(klass, name, argc)) return m;
+        klass = rt->GetParentClass(klass);
+    }
+    return nullptr;
+}
+
+void* GetConfigDataManager() {
+    auto* rt = Il2cpp();
+    if (!rt) return nullptr;
+    for (const char* ns : { "", "Recreate.ConfigData", "ConfigData" }) {
+        void* klass = rt->FindClass(ns, "ConfigDataManager");
+        while (klass) {
+            void* inst = nullptr;
+            for (const char* f : { "s_Singleton", "singleton", "m_Instance", "s_Instance" }) {
+                if (rt->GetStaticField(klass, f, &inst) && inst) return inst;
+            }
+            for (const char* g : { "get_singleton", "get_Instance" }) {
+                if (void* m = rt->FindMethod(klass, g, 0)) {
+                    void* exc = nullptr;
+                    inst = rt->InvokeMethod(m, nullptr, nullptr, &exc);
+                    if (!exc && inst) return inst;
+                }
+            }
+            klass = rt->GetParentClass(klass);
+        }
+    }
+    return nullptr;
+}
+
+void LoadNextLocalMapScene(void* mlc) {
+    auto* rt = Il2cpp();
+    if (!rt || !mlc) return;
+
+    void* mNext = FindLoopControllerMethod(mlc, "GetNextSceneName", 0);
+    if (!mNext) return;
+    void* excNext = nullptr;
+    void* nextStr = rt->InvokeMethod(mNext, mlc, nullptr, &excNext);
+    char nextBuf[128] = {};
+    if (nextStr && !excNext) rt->StringToUtf8(nextStr, nextBuf, sizeof(nextBuf));
+    if (!nextBuf[0]) return;
+
+    void* ls = AutoSingleton("", "LoadingScene");
+    if (!ls) ls = rt->FindFirstObjectOfType("", "LoadingScene");
+    if (ls) {
+        rt->CallMethodWithObject(ls, "set_nextSceneName", nextStr);
+    }
+
+    void* cfg = GetConfigDataManager();
+    void* selScene = nullptr;
+    void* bundleStr = nullptr;
+    if (cfg) {
+        void* kCfg = rt->GetObjectClass(cfg);
+        if (void* mByName = kCfg ? rt->FindMethod(kCfg, "GetSelectableSceneBySceneName", 1) : nullptr) {
+            void* argsByName[1] = { nextStr };
+            void* excByName = nullptr;
+            selScene = rt->InvokeMethod(mByName, cfg, argsByName, &excByName);
+        }
+        if (!selScene) {
+            int nextIdx = ReadIntGetter(mlc, "get_nextSceneIndex");
+            void* mGetMap = FindLoopControllerMethod(mlc, "GetMapIndex", 1);
+            void* mById = kCfg ? rt->FindMethod(kCfg, "GetSelectableSceneBy", 1) : nullptr;
+            if (mGetMap && mById && nextIdx > 0) {
+                int32_t listIdx = nextIdx - 1;
+                void* mapArgs[1] = { &listIdx };
+                void* excMap = nullptr;
+                if (void* boxId = rt->InvokeMethod(mGetMap, mlc, mapArgs, &excMap)) {
+                    int32_t sceneId = *reinterpret_cast<const int32_t*>(reinterpret_cast<const char*>(boxId) + 16);
+                    void* idArgs[1] = { &sceneId };
+                    void* excId = nullptr;
+                    selScene = rt->InvokeMethod(mById, cfg, idArgs, &excId);
+                }
+            }
+        }
+        if (selScene) {
+            bundleStr = rt->CallObjectGetter(selScene, "get_bundleName");
+            if (void* kSgi = rt->FindClass("", "StaticGameInfo")) {
+                if (void* mSetSel = rt->FindMethod(kSgi, "set_currentSelectableScene", 1)) {
+                    void* sArgs[1] = { selScene };
+                    void* excSel = nullptr;
+                    rt->InvokeMethod(mSetSel, nullptr, sArgs, &excSel);
+                }
+                int32_t sceneId = ReadIntGetter(selScene, "get_sceneId");
+                if (sceneId > 0) {
+                    if (void* mSetNewIdx = rt->FindMethod(kSgi, "SetNewMapIndex", 1)) {
+                        void* idxArgs[1] = { &sceneId };
+                        void* excIdx = nullptr;
+                        rt->InvokeMethod(mSetNewIdx, nullptr, idxArgs, &excIdx);
+                        PaLog("[PA-Hooks] Local match SetNewMapIndex(%d) exc=%p", sceneId, excIdx);
+                    }
+                }
+            }
+        }
+    }
+    char bundleBuf[128] = {};
+    if (bundleStr) rt->StringToUtf8(bundleStr, bundleBuf, sizeof(bundleBuf));
+    if (!bundleBuf[0]) {
+        bundleStr = rt->NewString("scene");
+        strcpy_s(bundleBuf, "scene");
+    }
+    PaLog("[PA-Hooks] Local match cfg=%p selScene=%p bundle='%s' next='%s'", cfg, selScene, bundleBuf, nextBuf);
+
+    void* aa = AutoSingleton("", "AALoader");
+    if (!aa) aa = rt->FindFirstObjectOfType("", "AALoader");
+    void* kAa = aa ? rt->GetObjectClass(aa) : nullptr;
+    if (aa && kAa) {
+        if (void* mLoadV = rt->FindMethod(kAa, "LoadSceneAsyncV", 5)) {
+            bool additive = false;
+            bool activateOnLoad = true;
+            void* args[5] = { bundleStr, nextStr, &additive, &activateOnLoad, nullptr };
+            void* excLoad = nullptr;
+            rt->InvokeMethod(mLoadV, aa, args, &excLoad);
+            PaLog("[PA-Hooks] Local match LoadSceneAsyncV('%s', '%s') exc=%p", bundleBuf, nextBuf, excLoad);
+        }
+    }
+}
+
+void Hooked_MapsLoopController_LoadNextMapActionImpl(void* self, void* method) {
+    if (g_orig_MapsLoopController_LoadNextMapActionImpl) {
+        g_orig_MapsLoopController_LoadNextMapActionImpl(self, method);
+    }
+    if (!self || !IsPlayingLocalGame()) return;
+    LoadNextLocalMapScene(self);
+}
+
+void Hooked_MapsLoopController_StartGame(void* self, void* method) {
+    if (g_orig_MapsLoopController_StartGame) {
+        g_orig_MapsLoopController_StartGame(self, method);
+    }
+    auto* rt = Il2cpp();
+    if (!rt || !self || !IsPlayingLocalGame()) return;
+
+    char sceneBuf[64] = {};
+    if (void* kSgiAot = rt->FindClass("Recreate", "StaticGameInfoAot")) {
+        if (void* mScene = rt->FindMethod(kSgiAot, "get_currentActiveScene", 0)) {
+            void* exc = nullptr;
+            if (void* sObj = rt->InvokeMethod(mScene, nullptr, nullptr, &exc)) {
+                rt->StringToUtf8(sObj, sceneBuf, sizeof(sceneBuf));
+            }
+        }
+    }
+    if (strcmp(sceneBuf, "RoomScene") != 0) return;
+
+    void* mEnter = FindLoopControllerMethod(self, "EnterNextMapAsync", 3);
+    if (mEnter) {
+        bool setLoadAction = true;
+        void* args[3] = { nullptr, nullptr, &setLoadAction };
+        void* exc = nullptr;
+        rt->InvokeMethod(mEnter, self, args, &exc);
+        PaLog("[PA-Hooks] Local match StartGame -> EnterNextMapAsync(null, null, true) exc=%p", exc);
+    }
+    LoadNextLocalMapScene(self);
+}
+
+void Hooked_CharacterListManager_AddControlledCharacter(void* self, void* mainController, void* method) {
+    if (g_orig_CharacterListManager_AddControlledCharacter) {
+        g_orig_CharacterListManager_AddControlledCharacter(self, mainController, method);
+    }
+    auto* rt = Il2cpp();
+    if (!rt || !mainController || !IsPlayingLocalGame()) return;
+
+    void* kMc = rt->GetObjectClass(mainController);
+    if (!kMc) return;
+    int skinSrc = ReadIntGetter(mainController, "get_skinSource");
+    if (skinSrc <= 0) {
+        if (void* mSetSkinSrc = rt->FindMethod(kMc, "set_skinSource", 1)) {
+            int32_t newSkin = 1; // SkinSourceType.NewSkin
+            void* args[1] = { &newSkin };
+            void* exc = nullptr;
+            rt->InvokeMethod(mSetSkinSrc, mainController, args, &exc);
+        }
+    }
+    int ready = ReadBoolGetter(mainController, "get_readyToPlay");
+    if (ready == 0) {
+        if (void* mSetReady = rt->FindMethod(kMc, "set_readyToPlay", 1)) {
+            bool r = true;
+            void* args[1] = { &r };
+            void* exc = nullptr;
+            rt->InvokeMethod(mSetReady, mainController, args, &exc);
+        }
+    }
+    PaLog("[PA-Hooks] Local controlled character %p skinSource=%d->%d readyToPlay=%d->%d",
+          mainController, skinSrc, ReadIntGetter(mainController, "get_skinSource"),
+          ready, ReadBoolGetter(mainController, "get_readyToPlay"));
+}
+
+void Hooked_ClientSlideOutController_SetIsReady(void* self, uint8_t value, void* method) {
+    if (g_orig_ClientSlideOutController_SetIsReady) {
+        g_orig_ClientSlideOutController_SetIsReady(self, value, method);
+    }
+    auto* rt = Il2cpp();
+    if (!rt || !value || !IsPlayingLocalGame()) return;
+
+    void* gsm = AutoSingleton("", "GameStateManager");
+    if (!gsm) {
+        if (void* kGsm = rt->FindClass("", "GameStateManager")) {
+            for (const char* getter : { "get_singleton", "get_Instance" }) {
+                if (void* mg = rt->FindMethod(kGsm, getter, 0)) {
+                    void* exc = nullptr;
+                    gsm = rt->InvokeMethod(mg, nullptr, nullptr, &exc);
+                    if (gsm) break;
+                }
+            }
+            if (!gsm) rt->GetStaticField(kGsm, "singleton", &gsm);
+        }
+    }
+    if (!gsm) gsm = rt->FindFirstObjectOfType("", "GameStateManager");
+    if (!gsm) {
+        PaLog("[PA-Hooks] ClientSlideOutController.set_isReady(true): GameStateManager not found");
+        return;
+    }
+
+    int curState = ReadIntGetter(gsm, "get_currentGameState");
+    PaLog("[PA-Hooks] ClientSlideOutController.set_isReady(true) in local game: curGameState=%d", curState);
+    if (curState >= 0 && curState < 4) {
+        if (void* kGsm = rt->GetObjectClass(gsm)) {
+            if (void* mSetState = rt->FindMethod(kGsm, "set_currentGameState", 1)) {
+                int32_t countingDown5 = 4; // GameState.CountingDown5 -> BaseGameController.StartGame()
+                void* args[1] = { &countingDown5 };
+                void* exc = nullptr;
+                rt->InvokeMethod(mSetState, gsm, args, &exc);
+                PaLog("[PA-Hooks] Local match slide-out ready -> set_currentGameState(4) newState=%d exc=%p",
+                      ReadIntGetter(gsm, "get_currentGameState"), exc);
+            }
+        }
+    }
+}
+
 void Hooked_ConnectRoomHelper_InvokeOnCreateRoomFinished(void* self, void* statusObj, void* method) {
     if (g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished) {
         g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished(self, statusObj, method);
@@ -979,6 +1346,18 @@ void InstallHooks() {
     queue("Network", "ConnectRoomHelper", "InvokeOnCreateRoomFinished", 1,
           (void*)&Hooked_ConnectRoomHelper_InvokeOnCreateRoomFinished,
           (void**)&g_orig_ConnectRoomHelper_InvokeOnCreateRoomFinished);
+    queue("", "MapsLoopController", "StartGame", 0,
+          (void*)&Hooked_MapsLoopController_StartGame,
+          (void**)&g_orig_MapsLoopController_StartGame);
+    queue("", "MapsLoopController", "LoadNextMapActionImpl", 0,
+          (void*)&Hooked_MapsLoopController_LoadNextMapActionImpl,
+          (void**)&g_orig_MapsLoopController_LoadNextMapActionImpl);
+    queue("", "CharacterListManager", "AddControlledCharacter", 1,
+          (void*)&Hooked_CharacterListManager_AddControlledCharacter,
+          (void**)&g_orig_CharacterListManager_AddControlledCharacter);
+    queue("", "ClientSlideOutController", "set_isReady", 1,
+          (void*)&Hooked_ClientSlideOutController_SetIsReady,
+          (void**)&g_orig_ClientSlideOutController_SetIsReady);
 
     HookBridgeLaunchAnimationDone();
 

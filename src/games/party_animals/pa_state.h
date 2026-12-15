@@ -12,10 +12,20 @@ struct ProductMeta {
     int32_t priceType = 0;
     int32_t price = 0;
     int32_t quantity = 1;
+    int32_t thumbnailType = 0;
+    int32_t rarity = 0;
     bool purchasable = false;
     bool presentable = true;
     bool isKart = false;
+    bool hideIfNotOwned = false;
+    bool hasValidName = true;
     bool bundleValid = false;
+    std::string thumbnailId;
+    std::string thumbnailSize;
+    std::string recommendThumbnailId;
+    std::string ribbonContentId;
+    std::string iconGroup;
+    std::string iconAsset;
     std::vector<std::pair<std::string, int32_t>> bundleItems;
 };
 
@@ -90,11 +100,20 @@ uint64_t CreatePendingCashOrder(const std::string& orderType,
                                 int32_t grantCurrency,
                                 int32_t grantKartCoin,
                                 int32_t grantMiniGameCoin,
-                                const std::vector<std::pair<std::string, int32_t>>& extraItems = {});
+                                const std::vector<std::pair<std::string, int32_t>>& extraItems = {},
+                                int32_t priceType = 0,
+                                int32_t totalCost = 0);
 uint64_t CreateOrdinaryOrder(const std::vector<std::pair<std::string, int32_t>>& products,
                              std::string& outFinanceJson);
 bool ConfirmOrder(uint64_t orderId, std::string& outTransId);
 bool CancelOrder(uint64_t orderId);
 bool GetOrder(uint64_t orderId, OrderRecord& out);
+
+// Main-thread dispatch queues for purchase authorization & WebSocket completion
+void EnqueueSteamMicroTxnAuth(uint64_t orderId, bool approved);
+bool PopSteamMicroTxnAuth(uint64_t& outOrderId, bool& outApproved);
+void EnqueuePurchaseForSelfWs(uint64_t orderId);
+bool PopPurchaseForSelfWs(uint64_t& outOrderId);
+std::string BuildPurchaseForSelfMsgBodyJson(uint64_t orderId);
 
 } // namespace pa::state

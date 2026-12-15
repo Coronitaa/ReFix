@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -77,6 +79,7 @@ std::mutex g_catalogMutex;
 std::atomic<bool> g_catalogReady{ false };
 std::atomic<bool> g_shopPrefixesReady{ false };
 std::atomic<bool> g_defaultsSeeded{ false };
+std::atomic<bool> g_locValidated{ false };
 std::atomic<DWORD> g_lastCatalogSyncMs{ 0 };
 std::map<int32_t, std::string> g_tabPrefixes;
 std::vector<ProductMeta> g_productList;
@@ -97,10 +100,24 @@ int64_t NextMonotonicTs() {
     return next;
 }
 
-// Transaction ledger
+std::string ReadIl2cppString(void* strObj);
+std::string ReadStringPropOrField(void* obj, const char* getter, const char* fieldName);
+
+// Transaction ledger & main-thread dispatch queues
 std::mutex g_orderMutex;
 uint64_t g_nextOrderId = 0;
 std::map<uint64_t, OrderRecord> g_orders;
+std::mutex g_queueMutex;
+std::deque<std::pair<uint64_t, bool>> g_steamAuthQueue;
+std::deque<uint64_t> g_wsPurchaseQueue;
+
+// Time-sliced runtime catalog scan state (main thread only)
+std::vector<void*> g_stagedProdObjs;
+std::vector<ProductMeta> g_stagedProducts;
+std::map<std::string, ProductMeta> g_stagedProductById;
+size_t g_stagedProdCursor = 0;
+bool g_stagedProdCollected = false;
+constexpr size_t kCatalogProductsPerTick = 80;
 
 std::string ReadWholeFile(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -541,29 +558,107 @@ void SeedStarterInventoryFromConfig(const std::vector<HeroSeed>& heroes, const s
     }
 }
 
+int InferCardSizeFromProduct(const ProductMeta& pm) {
+    const std::string& tid = pm.thumbnailId;
+    if (tid.find("Size5x2") != std::string::npos || tid.find("Size5x1") != std::string::npos) return 5;
+    if (tid.find("Size4x2") != std::string::npos || tid.find("Size4x1") != std::string::npos) return 4;
+    if (tid.find("Size3x2") != std::string::npos || tid.find("Size3x1") != std::string::npos) return 3;
+    if (tid.find("Size2x2") != std::string::npos) return 2;
+    if (tid.find("Size2x1") != std::string::npos) return 6;
+    if (tid.find("Size1x2") != std::string::npos) return 1;
+    if (pm.itemType == 13 && !tid.empty()) return 2; // Banner bundle fallback: 2x2
+    return 0; // Size1x1
+}
+
+void CardDimensionsForSize(int cardSize, int& outCols, int& outRows) {
+    switch (cardSize) {
+    case 1: outCols = 1; outRows = 2; break;
+    case 2: outCols = 2; outRows = 2; break;
+    case 3: outCols = 3; outRows = 2; break;
+    case 4: outCols = 4; outRows = 2; break;
+    case 5: outCols = 5; outRows = 2; break;
+    case 6: outCols = 2; outRows = 1; break;
+    default: outCols = 1; outRows = 1; break;
+    }
+}
+
+struct ShopCardEntry {
+    std::string productId;
+    int cardSize = 0;
+};
+
 std::string MakePartitionJson(const std::string& partitionId,
                               const std::string& name,
+                              const std::string& localizeName,
                               int sortingOrder,
-                              const std::vector<std::string>& productIds,
-                              bool isHidden = false) {
-    // Use roundStartTime=0 and roundTime=0 so StoreManager keeps currentRound=0 permanently
-    // without int32 overflow or out-of-range round resets.
+                              const std::vector<ShopCardEntry>& entries,
+                              bool isHidden = false,
+                              int32_t roundTimeSec = 0) {
     int64_t endSec = 1893456000LL; // 2030-01-01
+    bool showRoundTime = (roundTimeSec > 0);
 
     std::string pList = "[[";
     std::string aList = "[[";
-    for (size_t i = 0; i < productIds.size(); ++i) {
+    int group = 0;
+    bool grid[kGroupRows][kGridColumns] = {};
+
+    auto resetGrid = [&]() {
+        for (int r = 0; r < kGroupRows; ++r) {
+            for (int c = 0; c < kGridColumns; ++c) grid[r][c] = false;
+        }
+    };
+    auto fitsAt = [&](int r, int c, int w, int h) -> bool {
+        if (r + h > kGroupRows || c + w > kGridColumns) return false;
+        for (int dr = 0; dr < h; ++dr) {
+            for (int dc = 0; dc < w; ++dc) {
+                if (grid[r + dr][c + dc]) return false;
+            }
+        }
+        return true;
+    };
+    auto occupyAt = [&](int r, int c, int w, int h) {
+        for (int dr = 0; dr < h; ++dr) {
+            for (int dc = 0; dc < w; ++dc) grid[r + dr][c + dc] = true;
+        }
+    };
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        int size = entries[i].cardSize;
+        int w = 1, h = 1;
+        CardDimensionsForSize(size, w, h);
+
+        int placedRow = -1, placedCol = -1;
+        for (int pass = 0; pass < 2 && placedRow < 0; ++pass) {
+            for (int r = 0; r < kGroupRows && placedRow < 0; ++r) {
+                for (int c = 0; c < kGridColumns; ++c) {
+                    if (fitsAt(r, c, w, h)) {
+                        placedRow = r;
+                        placedCol = c;
+                        break;
+                    }
+                }
+            }
+            if (placedRow < 0) {
+                ++group;
+                resetGrid();
+            }
+        }
+        if (placedRow < 0) {
+            placedRow = 0;
+            placedCol = 0;
+            size = 0;
+            w = 1;
+            h = 1;
+        }
+        occupyAt(placedRow, placedCol, w, h);
+
         if (i > 0) {
             pList += ",";
             aList += ",";
         }
-        int group = (int)(i / kCardsPerGroup);
-        int inGroup = (int)(i % kCardsPerGroup);
-        int row = inGroup / kGridColumns;
-        int col = inGroup % kGridColumns;
-        pList += ReFixGql::JsonString(productIds[i]);
-        // group|row|col|size (CardSize.Size1x1 = 0)
-        aList += "\"" + std::to_string(group) + "|" + std::to_string(row) + "|" + std::to_string(col) + "|0\"";
+        pList += ReFixGql::JsonString(entries[i].productId);
+        aList += "\"" + std::to_string(group) + "|" + std::to_string(placedRow) + "|" +
+                 std::to_string(placedCol) + "|" + std::to_string(size) + "\"";
     }
     pList += "]]";
     aList += "]]";
@@ -571,14 +666,15 @@ std::string MakePartitionJson(const std::string& partitionId,
     return "{\"partitionId\":" + ReFixGql::JsonString(partitionId) +
            ",\"roundStartTime\":0"
            ",\"roundEndTime\":" + std::to_string(endSec) +
-           ",\"roundTime\":0"
-           ",\"showRoundTime\":false"
+           ",\"roundTime\":" + std::to_string(roundTimeSec) +
+           ",\"showRoundTime\":" + std::string(showRoundTime ? "true" : "false") +
            ",\"isHidden\":" + std::string(isHidden ? "true" : "false") +
            ",\"name\":" + ReFixGql::JsonString(name) +
            ",\"sortingOrder\":" + std::to_string(sortingOrder) +
            ",\"productList\":" + pList +
            ",\"layoutAxisList\":" + aList +
-           ",\"featuredList\":[],\"daysAheadToShowRoundEndTime\":0,\"localizeName\":\"\"}";
+           ",\"featuredList\":[],\"daysAheadToShowRoundEndTime\":0,\"localizeName\":" +
+           ReFixGql::JsonString(localizeName) + "}";
 }
 
 bool GrantOrderInternalLocked(OrderRecord& rec) {
@@ -588,6 +684,12 @@ bool GrantOrderInternalLocked(OrderRecord& rec) {
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
         LoadLocked();
+        if (rec.totalCost > 0) {
+            if (rec.priceType == 0) g_currency = (std::max<int64_t>)(0, g_currency - rec.totalCost);
+            else if (rec.priceType == 1) g_nemoBuck = (std::max<int64_t>)(0, g_nemoBuck - rec.totalCost);
+            else if (rec.priceType == 4) g_kartCoin = (std::max<int64_t>)(0, g_kartCoin - rec.totalCost);
+            else if (rec.priceType == 5) g_miniGameCoin = (std::max<int64_t>)(0, g_miniGameCoin - rec.totalCost);
+        }
         g_nemoBuck += rec.grantNemoBuck;
         g_currency += rec.grantCurrency;
         g_kartCoin += rec.grantKartCoin;
@@ -612,35 +714,110 @@ void Initialize() {
     }
 }
 
-void SyncRuntimeCatalogOnMainThread() {
-    if (g_catalogReady.load() && g_defaultsSeeded.load() && g_shopPrefixesReady.load()) return;
+std::string TranslateI2Term(const std::string& term) {
+    auto* rt = Il2cpp();
+    if (!rt || term.empty()) return {};
+    static void* s_mGetTrans = nullptr;
+    static bool s_resolved = false;
+    if (!s_resolved) {
+        s_resolved = true;
+        if (void* kLoc = rt->FindClass("I2.Loc", "LocalizationManager")) {
+            s_mGetTrans = rt->FindMethod(kLoc, "GetTranslation", 7);
+        }
+    }
+    if (!s_mGetTrans) return {};
+    bool fix = true, ignRtl = true, appParam = false;
+    int maxSec = 0;
+    void* tArgs[7] = { rt->NewString(term.c_str()), &fix, &maxSec, &ignRtl, &appParam, nullptr, nullptr };
+    void* tExc = nullptr;
+    void* tRes = tArgs[0] ? rt->InvokeMethod(s_mGetTrans, nullptr, tArgs, &tExc) : nullptr;
+    return (!tExc && tRes) ? ReadIl2cppString(tRes) : std::string();
+}
+
+void ValidateCatalogLocalizationOnMainThread(void* cfgMgr) {
+    if (g_locValidated.load()) return;
+    static DWORD s_lastCheckMs = 0;
     DWORD now = GetTickCount();
-    DWORD prev = g_lastCatalogSyncMs.load();
-    if (now - prev < 1000) return;
-    g_lastCatalogSyncMs.store(now);
+    if (now - s_lastCheckMs < 500) return;
+    s_lastCheckMs = now;
+
+    // Wait until I2Languages AssetBundle has populated LocalizationManager terms.
+    if (TranslateI2Term("Shop/Category/Featured").empty()) return;
+
+    auto* rt = Il2cpp();
+    void* mDispTerm = nullptr;
+    if (rt) {
+        if (void* kLocInv = rt->FindClass("HeoUi", "Loc+Inventory")) {
+            mDispTerm = rt->FindMethod(kLocInv, "GetDisplayNameTerm", 2);
+        }
+    }
+    std::vector<ProductMeta> copy;
+    {
+        std::lock_guard<std::mutex> lock(g_catalogMutex);
+        copy = g_productList;
+    }
+    int validCount = 0;
+    for (auto& pm : copy) {
+        if (pm.itemId.empty()) continue;
+        std::string term = "Inventory/zItem_" + pm.itemId + "_DisplayName";
+        if (rt && mDispTerm) {
+            void* dArgs[2] = { rt->NewString(pm.itemId.c_str()), nullptr };
+            void* dExc = nullptr;
+            void* dRes = dArgs[0] ? rt->InvokeMethod(mDispTerm, nullptr, dArgs, &dExc) : nullptr;
+            if (!dExc && dRes) {
+                std::string customTerm = ReadIl2cppString(dRes);
+                if (!customTerm.empty()) term = customTerm;
+            }
+        }
+        pm.hasValidName = !TranslateI2Term(term).empty();
+        if (pm.hasValidName) ++validCount;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_catalogMutex);
+        g_productList = std::move(copy);
+        for (const auto& pm : g_productList) {
+            g_productById[pm.productId] = pm;
+        }
+        g_locValidated.store(true);
+    }
+    PaLog("[PA-State] Validated catalog localization: %d/%zu localized", validCount, g_productList.size());
+}
+
+void SyncRuntimeCatalogOnMainThread() {
+    if (g_catalogReady.load() && g_defaultsSeeded.load() && g_shopPrefixesReady.load() && g_locValidated.load()) return;
 
     auto* rt = Il2cpp();
     if (!rt || !rt->IsAvailable()) return;
 
+    DWORD now = GetTickCount();
     if (!g_shopPrefixesReady.load()) {
-        std::map<int32_t, std::string> prefixes;
-        ReadShopTabPrefixes(prefixes);
-        if (!prefixes.empty()) {
-            std::string prefixSummary;
-            {
-                std::lock_guard<std::mutex> lock(g_catalogMutex);
-                g_tabPrefixes = prefixes;
+        static DWORD s_lastShopCheckMs = 0;
+        if (now - s_lastShopCheckMs >= 1000) {
+            s_lastShopCheckMs = now;
+            if (rt->FindClass("", "Shop")) {
+                std::map<int32_t, std::string> prefixes;
+                ReadShopTabPrefixes(prefixes);
+                if (!prefixes.empty()) {
+                    std::string prefixSummary;
+                    {
+                        std::lock_guard<std::mutex> lock(g_catalogMutex);
+                        g_tabPrefixes = prefixes;
+                    }
+                    for (const auto& [tab, pfx] : prefixes) {
+                        if (!prefixSummary.empty()) prefixSummary += ", ";
+                        prefixSummary += std::to_string(tab) + "='" + pfx + "'";
+                    }
+                    g_shopPrefixesReady.store(true);
+                    PaLog("[PA-State] Loaded Shop tab prefixes (%zu): %s", prefixes.size(), prefixSummary.c_str());
+                }
             }
-            for (const auto& [tab, pfx] : prefixes) {
-                if (!prefixSummary.empty()) prefixSummary += ", ";
-                prefixSummary += std::to_string(tab) + "='" + pfx + "'";
-            }
-            g_shopPrefixesReady.store(true);
-            PaLog("[PA-State] Loaded Shop tab prefixes (%zu): %s", prefixes.size(), prefixSummary.c_str());
         }
     }
 
-    if (g_catalogReady.load() && g_defaultsSeeded.load()) return;
+    if (g_catalogReady.load() && g_defaultsSeeded.load()) {
+        ValidateCatalogLocalizationOnMainThread(GetConfigDataManagerInstance());
+        return;
+    }
 
     void* cfgMgr = GetConfigDataManagerInstance();
     if (!cfgMgr) return;
@@ -652,8 +829,6 @@ void SyncRuntimeCatalogOnMainThread() {
         PaLog("[PA-State] ConfigDataManager ready (%p)", cfgMgr);
     }
 
-    std::vector<ProductMeta> products;
-    std::map<std::string, ProductMeta> productById;
     void* kCfgMgr = rt->GetObjectClass(cfgMgr);
     void* mGetItemBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemBy", 1) : nullptr;
     void* mGetBundleBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemBundleBy", 1) : nullptr;
@@ -661,12 +836,29 @@ void SyncRuntimeCatalogOnMainThread() {
     if (void* kItemCls = rt->FindClass("ConfigData", "Item")) {
         mIsKartType = rt->FindMethod(kItemCls, "IsKartItemType", 1);
     }
-    void* prodCol = rt->CallObjectGetter(cfgMgr, "GetAllProduct");
-    if (prodCol) {
-        IterateEnumerable(prodCol, [&](void* item) {
+
+    if (!g_stagedProdCollected) {
+        g_stagedProdObjs.clear();
+        g_stagedProducts.clear();
+        g_stagedProductById.clear();
+        g_stagedProdCursor = 0;
+        if (void* prodCol = rt->CallObjectGetter(cfgMgr, "GetAllProduct")) {
+            IterateEnumerable(prodCol, [&](void* item) {
+                g_stagedProdObjs.push_back(item);
+            });
+            g_stagedProducts.reserve(g_stagedProdObjs.size());
+        }
+        g_stagedProdCollected = true;
+        return; // spread work so the initial frame remains light
+    }
+
+    if (g_stagedProdCursor < g_stagedProdObjs.size()) {
+        size_t endIdx = (std::min)(g_stagedProdObjs.size(), g_stagedProdCursor + kCatalogProductsPerTick);
+        for (; g_stagedProdCursor < endIdx; ++g_stagedProdCursor) {
+            void* item = g_stagedProdObjs[g_stagedProdCursor];
             ProductMeta pm;
             pm.productId = ReadStringPropOrField(item, "get_productId", "productId");
-            if (pm.productId.empty()) return;
+            if (pm.productId.empty()) continue;
             pm.itemId = ReadStringPropOrField(item, "get_itemId", "itemId");
             pm.priceType = ReadIntPropOrField(item, "get_priceType", "priceType", 0);
             int32_t disc = ReadIntPropOrField(item, "get_discountPrice", "discountPrice", 0);
@@ -676,6 +868,11 @@ void SyncRuntimeCatalogOnMainThread() {
             if (pm.quantity <= 0) pm.quantity = 1;
             pm.purchasable = ReadBoolPropOrField(item, "get_purchasable", "purchasable", true);
             pm.presentable = ReadBoolPropOrField(item, "get_presentable", "presentable", true);
+            pm.thumbnailId = ReadStringPropOrField(item, "get_thumbnailId", "thumbnailId");
+            pm.thumbnailSize = ReadStringPropOrField(item, "get_thumbnailSize", "thumbnailSize");
+            pm.recommendThumbnailId = ReadStringPropOrField(item, "get_recommendThumbnailId", "recommendThumbnailId");
+            pm.ribbonContentId = ReadStringPropOrField(item, "get_ribbonContentId", "ribbonContentId");
+            pm.thumbnailType = ReadIntPropOrField(item, "GetThumbnailType", nullptr, 0);
 
             if (mGetItemBy && !pm.itemId.empty()) {
                 void* arg = rt->NewString(pm.itemId.c_str());
@@ -687,6 +884,10 @@ void SyncRuntimeCatalogOnMainThread() {
                         it = ReadIntPropOrField(itemObj, "get_itemType", "itemType", 0);
                     }
                     pm.itemType = it;
+                    pm.hideIfNotOwned = ReadBoolPropOrField(itemObj, "get_hideIfNotOwned", "hideIfNotOwned", false);
+                    pm.rarity = ReadIntPropOrField(itemObj, "GetRarity", nullptr, 0);
+                    pm.iconGroup = ReadStringPropOrField(itemObj, "get_iconAssetGroupName", nullptr);
+                    pm.iconAsset = ReadStringPropOrField(itemObj, "get_iconAssetName", nullptr);
                     if (mIsKartType) {
                         void* kArg = &it;
                         void* kExc = nullptr;
@@ -698,14 +899,15 @@ void SyncRuntimeCatalogOnMainThread() {
                     pm.isKart = true;
                 }
             }
-            products.push_back(pm);
-            productById[pm.productId] = pm;
-        });
+            g_stagedProducts.push_back(pm);
+            g_stagedProductById[pm.productId] = pm;
+        }
+        return;
     }
 
-    // Resolve bundle child products after full product map is built
+    // Resolve bundle child products, gacha pools, and defaults cleanly after staged slice finishes
     if (mGetBundleBy) {
-        for (auto& pm : products) {
+        for (auto& pm : g_stagedProducts) {
             if (pm.itemType != 13 || pm.itemId.empty()) continue;
             void* arg = rt->NewString(pm.itemId.c_str());
             void* exc = nullptr;
@@ -716,15 +918,15 @@ void SyncRuntimeCatalogOnMainThread() {
             bool allValid = true;
             IterateEnumerable(childList, [&](void* strObj) {
                 std::string childPid = ReadIl2cppString(strObj);
-                auto it = productById.find(childPid);
-                if (it == productById.end() || it->second.itemId.empty()) {
+                auto it = g_stagedProductById.find(childPid);
+                if (it == g_stagedProductById.end() || it->second.itemId.empty()) {
                     allValid = false;
                 } else {
                     pm.bundleItems.emplace_back(it->second.itemId, it->second.quantity);
                 }
             });
             pm.bundleValid = allValid && !pm.bundleItems.empty();
-            productById[pm.productId] = pm;
+            g_stagedProductById[pm.productId] = pm;
         }
     }
 
@@ -745,7 +947,6 @@ void SyncRuntimeCatalogOnMainThread() {
         });
     }
 
-    // Read heroes and defaults (once per profile session)
     std::vector<HeroSeed> heroes;
     std::set<std::string> defaults;
     if (!g_defaultsSeeded.load()) {
@@ -756,7 +957,6 @@ void SyncRuntimeCatalogOnMainThread() {
             });
         }
         if (void* heroCol = rt->CallObjectGetter(cfgMgr, "GetAllHero")) {
-            void* kCfgMgr = rt->GetObjectClass(cfgMgr);
             void* mGetOcc = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetOccupationBy", 1) : nullptr;
             IterateEnumerable(heroCol, [&](void* hItem) {
                 HeroSeed hs;
@@ -780,16 +980,21 @@ void SyncRuntimeCatalogOnMainThread() {
         }
     }
 
-    if (!products.empty()) {
-        std::lock_guard<std::mutex> lock(g_catalogMutex);
-        g_productList = std::move(products);
-        g_productById = std::move(productById);
-        g_heroes = std::move(heroes);
-        g_defaultItemIds = std::move(defaults);
-        if (!gachaPools.empty()) g_gachaPools = std::move(gachaPools);
-        g_catalogReady.store(true);
+    if (!g_stagedProducts.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(g_catalogMutex);
+            g_productList = std::move(g_stagedProducts);
+            g_productById = std::move(g_stagedProductById);
+            g_heroes = std::move(heroes);
+            g_defaultItemIds = std::move(defaults);
+            if (!gachaPools.empty()) g_gachaPools = std::move(gachaPools);
+            g_catalogReady.store(true);
+        }
+        g_stagedProdObjs.clear();
+        g_stagedProdObjs.shrink_to_fit();
         PaLog("[PA-State] Loaded runtime catalog: %zu products, %zu heroes, %zu defaults, %zu gacha pools",
               g_productList.size(), g_heroes.size(), g_defaultItemIds.size(), g_gachaPools.size());
+        ValidateCatalogLocalizationOnMainThread(cfgMgr);
     }
 }
 
@@ -1008,58 +1213,109 @@ std::string BuildProductPartitionsJson() {
     }
     if (products.empty()) return "[]";
 
-    // ItemType: 3=Nemoji, 4=Avatar, 7=Variant, 8=Emote, 10=Frame, 13=Bundle, 19=CardBg.
-    // PriceType: 0=Currency, 1=NemoBuck, 2=Cash, 4=KartCoin, 5=MiniGameCoin.
-    std::vector<std::string> featuredIds;
-    std::vector<std::string> variantIds;
-    std::vector<std::string> nemojiIds;
-    std::vector<std::string> allShopValidIds;
-    for (const auto& pm : products) {
-        if (!pm.purchasable || pm.isKart || pm.itemId.empty()) continue;
-        // Skip Cash packs (NemoBuck packs like P0026..P0029 have priceType==2 && itemType==5 currency)
-        if (pm.priceType == 2 && pm.itemType == 5) continue;
-        if (pm.itemType == 13) {
-            if (!pm.bundleValid) continue;
-            featuredIds.push_back(pm.productId);
-            allShopValidIds.push_back(pm.productId);
-        } else if (pm.itemType == 7) {
-            variantIds.push_back(pm.productId);
-            allShopValidIds.push_back(pm.productId);
-        } else if (pm.itemType == 3 || pm.itemType == 8) {
-            nemojiIds.push_back(pm.productId);
-            allShopValidIds.push_back(pm.productId);
-        } else if (pm.itemType == 4 || pm.itemType == 10 || pm.itemType == 19) {
-            allShopValidIds.push_back(pm.productId);
-        }
-    }
-    if (featuredIds.empty()) {
-        for (size_t i = 0; i < variantIds.size() && featuredIds.size() < 10; ++i) {
-            featuredIds.push_back(variantIds[i]);
-        }
-    }
-
-    auto cappedCopy = [](const std::vector<std::string>& src, size_t maxCount) {
-        if (src.size() <= maxCount) return src;
-        return std::vector<std::string>(src.begin(), src.begin() + maxCount);
+    auto prefixFor = [&](int32_t tab, const char* defPfx) -> std::string {
+        auto it = prefixes.find(tab);
+        return (it != prefixes.end() && !it->second.empty()) ? it->second : std::string(defPfx);
     };
-    auto featuredShow = cappedCopy(featuredIds, 20);
-    auto variantShow = cappedCopy(variantIds, 30);
-    auto nemojiShow = cappedCopy(nemojiIds, 30);
-    auto hiddenAll = cappedCopy(allShopValidIds, 250);
+    const std::string pfxFeatured = prefixFor(0, "Featured_");
+    const std::string pfxVariant = prefixFor(1, "Variant_");
+    const std::string pfxNemoji = prefixFor(2, "Nemoji_");
 
-    std::vector<std::string> partJsons;
+    // ItemType: 3=Nemoji, 4=Avatar, 5=Currency, 7=Variant, 8=Emote, 10=Frame, 13=Bundle, 19=CardBg.
+    // PriceType: 0=Currency, 1=NemoBuck, 2=Cash, 4=KartCoin, 5=MiniGameCoin.
+    std::vector<ShopCardEntry> featuredBanners;
+    std::vector<ShopCardEntry> featuredItems;
+    std::vector<ShopCardEntry> weeklyEntries;
+    std::vector<ShopCardEntry> dailyEntries;
+    std::vector<ShopCardEntry> extraOutfitEntries;
+    std::vector<ShopCardEntry> gestureBanners;
+    std::vector<ShopCardEntry> gestureItems;
+    std::vector<ShopCardEntry> hiddenAll;
+
+    for (const auto& pm : products) {
+        if (pm.isKart || pm.productId.empty() || pm.itemId.empty()) continue;
+        if (pm.itemType == 13 && !pm.bundleValid) continue;
+
+        bool nameOk = !g_locValidated.load() || pm.hasValidName;
+        bool visibleInStore = pm.purchasable && nameOk && !pm.iconAsset.empty() &&
+                              pm.price > 0 && pm.priceType != 2 && pm.itemType != 5;
+        if (!visibleInStore) {
+            if (pm.purchasable) hiddenAll.push_back({ pm.productId, 0 });
+            continue;
+        }
+
+        hiddenAll.push_back({ pm.productId, 0 });
+        int cardSz = InferCardSizeFromProduct(pm);
+
+        if (pm.itemType == 7) {
+            if (!pm.recommendThumbnailId.empty() && pm.price >= 6000 && featuredItems.size() < 8) {
+                featuredItems.push_back({ pm.productId, 0 });
+            }
+            if (pm.price >= 3000 && weeklyEntries.size() < 10) {
+                weeklyEntries.push_back({ pm.productId, 0 });
+            } else if (dailyEntries.size() < 10) {
+                dailyEntries.push_back({ pm.productId, 0 });
+            } else {
+                extraOutfitEntries.push_back({ pm.productId, 0 });
+            }
+        } else if (pm.itemType == 13) {
+            bool isGestureBundle = (pm.productId == "P0966@1.14") || (pm.itemId == "BD0230@1.14");
+            if (isGestureBundle) {
+                gestureBanners.push_back({ pm.productId, cardSz > 0 ? cardSz : 5 });
+            } else if (cardSz > 0) {
+                featuredBanners.push_back({ pm.productId, cardSz });
+                if (weeklyEntries.size() < 12) weeklyEntries.push_back({ pm.productId, cardSz });
+            } else {
+                extraOutfitEntries.push_back({ pm.productId, 0 });
+            }
+        } else if (pm.itemType == 3 || pm.itemType == 8) {
+            gestureItems.push_back({ pm.productId, 0 });
+        } else if (pm.itemType == 4 || pm.itemType == 10 || pm.itemType == 19) {
+            extraOutfitEntries.push_back({ pm.productId, 0 });
+        }
+    }
+
+    std::vector<ShopCardEntry> featuredEntries;
+    for (size_t i = 0; i < featuredBanners.size() && featuredEntries.size() < 14; ++i) {
+        featuredEntries.push_back(featuredBanners[i]);
+    }
+    for (size_t i = 0; i < featuredItems.size() && featuredEntries.size() < 24; ++i) {
+        featuredEntries.push_back(featuredItems[i]);
+    }
+    if (featuredEntries.empty()) {
+        for (size_t i = 0; i < weeklyEntries.size() && i < 15; ++i) {
+            featuredEntries.push_back(weeklyEntries[i]);
+        }
+    }
+
+    std::vector<ShopCardEntry> gestureEntries = std::move(gestureBanners);
+    for (size_t i = 0; i < gestureItems.size() && gestureEntries.size() < 120; ++i) {
+        gestureEntries.push_back(gestureItems[i]);
+    }
+
+    if (extraOutfitEntries.size() > 180) {
+        extraOutfitEntries.resize(180);
+    }
+
     int sortOrder = 1;
-    if (!featuredShow.empty()) {
-        partJsons.push_back(MakePartitionJson("Featured_ReFix_1", "Featured", sortOrder++, featuredShow, false));
+    std::vector<std::string> partJsons;
+    if (!featuredEntries.empty()) {
+        partJsons.push_back(MakePartitionJson(pfxFeatured + "ReFix_1", "Featured", "Featured", sortOrder++, featuredEntries, false, 0));
     }
-    if (!variantShow.empty()) {
-        partJsons.push_back(MakePartitionJson("Variant_ReFix_1", "Outfits", sortOrder++, variantShow, false));
+    if (!weeklyEntries.empty()) {
+        partJsons.push_back(MakePartitionJson(pfxVariant + "Weekly", "Weekly", "Weekly", sortOrder++, weeklyEntries, false, 604800));
     }
-    if (!nemojiShow.empty()) {
-        partJsons.push_back(MakePartitionJson("Nemoji_ReFix_1", "Nemoji", sortOrder++, nemojiShow, false));
+    if (!dailyEntries.empty()) {
+        partJsons.push_back(MakePartitionJson(pfxVariant + "Daily", "Daily", "Daily", sortOrder++, dailyEntries, false, 86400));
+    }
+    if (!extraOutfitEntries.empty()) {
+        partJsons.push_back(MakePartitionJson(pfxVariant + "More", "Outfits", "FancyOutfits", sortOrder++, extraOutfitEntries, false, 0));
+    }
+    if (!gestureEntries.empty()) {
+        partJsons.push_back(MakePartitionJson(pfxNemoji + "Gesture_1", "Gesture", "Gesture", sortOrder++, gestureEntries, false, 0));
     }
     if (!hiddenAll.empty()) {
-        partJsons.push_back(MakePartitionJson("Variant_AllHidden", "AllCatalog", 99, hiddenAll, true));
+        partJsons.push_back(MakePartitionJson(pfxVariant + "AllHidden", "AllCatalog", "Daily", 99, hiddenAll, true, 0));
     }
 
     std::string out = "[";
@@ -1076,7 +1332,9 @@ uint64_t CreatePendingCashOrder(const std::string& orderType,
                                 int32_t grantCurrency,
                                 int32_t grantKartCoin,
                                 int32_t grantMiniGameCoin,
-                                const std::vector<std::pair<std::string, int32_t>>& extraItems) {
+                                const std::vector<std::pair<std::string, int32_t>>& extraItems,
+                                int32_t priceType,
+                                int32_t totalCost) {
     std::lock_guard<std::mutex> lock(g_orderMutex);
     if (g_nextOrderId == 0) g_nextOrderId = (uint64_t)time(nullptr) * 1000ULL + 100ULL;
     uint64_t id = g_nextOrderId++;
@@ -1088,6 +1346,8 @@ uint64_t CreatePendingCashOrder(const std::string& orderType,
     rec.productId = productId;
     rec.productsJson = productId.empty() ? "{}" : ("{" + ReFixGql::JsonString(productId) + ":{\"ProductQuantity\":1}}");
     rec.itemsJson = "{}";
+    rec.priceType = priceType;
+    rec.totalCost = totalCost;
     rec.grantNemoBuck = grantNemoBuck;
     rec.grantCurrency = grantCurrency;
     rec.grantKartCoin = grantKartCoin;
@@ -1191,6 +1451,54 @@ bool GetOrder(uint64_t orderId, OrderRecord& out) {
     if (it == g_orders.end()) return false;
     out = it->second;
     return true;
+}
+
+void EnqueueSteamMicroTxnAuth(uint64_t orderId, bool approved) {
+    if (!orderId) return;
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    g_steamAuthQueue.emplace_back(orderId, approved);
+}
+
+bool PopSteamMicroTxnAuth(uint64_t& outOrderId, bool& outApproved) {
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    if (g_steamAuthQueue.empty()) return false;
+    outOrderId = g_steamAuthQueue.front().first;
+    outApproved = g_steamAuthQueue.front().second;
+    g_steamAuthQueue.pop_front();
+    return true;
+}
+
+void EnqueuePurchaseForSelfWs(uint64_t orderId) {
+    if (!orderId) return;
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    g_wsPurchaseQueue.push_back(orderId);
+}
+
+bool PopPurchaseForSelfWs(uint64_t& outOrderId) {
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    if (g_wsPurchaseQueue.empty()) return false;
+    outOrderId = g_wsPurchaseQueue.front();
+    g_wsPurchaseQueue.pop_front();
+    return true;
+}
+
+std::string BuildPurchaseForSelfMsgBodyJson(uint64_t orderId) {
+    OrderRecord rec;
+    bool hasOrder = GetOrder(orderId, rec);
+    std::string products = hasOrder && !rec.productsJson.empty() ? rec.productsJson : "{}";
+    std::string newItems = "[";
+    if (hasOrder) {
+        for (size_t i = 0; i < rec.grantItems.size(); ++i) {
+            if (i > 0) newItems += ",";
+            newItems += ReFixGql::JsonString(rec.grantItems[i].first);
+        }
+    }
+    newItems += "]";
+    return "{\"ownItems\":" + ReFixGql::JsonString(GetOwnItemsJson()) +
+           ",\"equippedInfo\":" + ReFixGql::JsonString(GetEquippedInfoJson()) +
+           ",\"finance\":" + GetFinanceJson() +
+           ",\"purchasedProducts\":" + products +
+           ",\"newItems\":" + newItems + "}";
 }
 
 std::string GetGachaExpectationJson(const std::string& gachaId) {

@@ -158,6 +158,7 @@ void OnMicroTxnOverlayCallback(bool approved, void* userData) {
         PaLog("[PA-Services] MicroTxn declined in overlay for orderId=%llu -> status=FAILED",
               (unsigned long long)orderId);
     }
+    pa::state::EnqueueSteamMicroTxnAuth(orderId, approved);
 }
 
 std::string HandleCashPurchaseCreation(const std::string& operation, const std::string& query) {
@@ -189,10 +190,12 @@ std::string HandleCashPurchaseCreation(const std::string& operation, const std::
     }
 
     bool isOverlayCash = (operation == "createNemoBuckTxn" || operation == "createCashProductTxn");
+    int32_t debitPriceType = (hasMeta && !isOverlayCash) ? meta.priceType : 0;
+    int32_t debitCost = (hasMeta && !isOverlayCash && meta.price > 0) ? (meta.price * qty) : 0;
     uint64_t orderId = pa::state::CreatePendingCashOrder(
         isOverlayCash ? "Steam" : "Ordinary",
         pid.empty() ? operation : pid,
-        grantNemo, grantCur, grantKart, grantMini, extraItems);
+        grantNemo, grantCur, grantKart, grantMini, extraItems, debitPriceType, debitCost);
 
     if (isOverlayCash && Entitlements()) {
         std::string title = pid.empty() ? "Nemo Bucks Pack" : pid;
@@ -202,9 +205,10 @@ std::string HandleCashPurchaseCreation(const std::string& operation, const std::
         PaLog("[PA-Services] %s prompted Steam MicroTxn orderId=%llu product=%s",
               operation.c_str(), (unsigned long long)orderId, pid.c_str());
     } else {
-        // Non-Steam cash currency exchanges resolve immediately.
+        // Non-Steam cash currency exchanges resolve immediately and notify PurchaseManager via WS push.
         std::string tx;
         pa::state::ConfirmOrder(orderId, tx);
+        pa::state::EnqueuePurchaseForSelfWs(orderId);
         PaLog("[PA-Services] %s completed orderId=%llu product=%s",
               operation.c_str(), (unsigned long long)orderId, pid.c_str());
     }
@@ -366,6 +370,7 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
             ",\"receiver\":" + ReFixGql::JsonString(LocalFakeId()) +
             ",\"finance\":" + financeJson +
             ",\"ownItems\":" + ReFixGql::JsonString(pa::state::GetOwnItemsJson()) + "}";
+        pa::state::EnqueuePurchaseForSelfWs(orderId);
         PaLog("[PA-Services] Served %s orderId=%llu (%zu item(s))",
               opName.c_str(), (unsigned long long)orderId, entries.size());
         return send(200, ReFixGql::Success(opName, dataJson));
@@ -379,6 +384,7 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         if (!pa::state::ConfirmOrder(orderId, transId)) {
             transId = "refix_tx_" + orderIdStr;
         }
+        pa::state::EnqueuePurchaseForSelfWs(orderId);
         PaLog("[PA-Services] Confirmed cash txn orderId=%s -> transId=%s", orderIdStr.c_str(), transId.c_str());
         return send(200, ReFixGql::Success("confirmCashTxn",
             "{\"orderId\":" + ReFixGql::JsonString(orderIdStr) + ",\"transId\":" + ReFixGql::JsonString(transId) + "}"));
@@ -415,7 +421,14 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
     }
 
     if (MatchesOp(operation, query, "purchaseForSelfMsg")) {
-        return send(200, ReFixGql::Success("purchaseForSelfMsg", "{\"msgBody\":\"ok\"}"));
+        std::string orderIdStr = ReFixGql::StringArg(query, "orderId");
+        if (orderIdStr.empty()) orderIdStr = ReFixGql::ScalarArg(query, "orderId");
+        if (orderIdStr.empty()) orderIdStr = ReFixGql::StringArg(query, "inputOrderId");
+        if (orderIdStr.empty()) orderIdStr = ReFixGql::ScalarArg(query, "inputOrderId");
+        uint64_t orderId = strtoull(orderIdStr.c_str(), nullptr, 10);
+        std::string msgBody = pa::state::BuildPurchaseForSelfMsgBodyJson(orderId);
+        PaLog("[PA-Services] Served purchaseForSelfMsg orderId=%s (%zu bytes)", orderIdStr.c_str(), msgBody.size());
+        return send(200, ReFixGql::Success("purchaseForSelfMsg", "{\"msgBody\":" + ReFixGql::JsonString(msgBody) + "}"));
     }
 
     if (MatchesOp(operation, query, "getFriendInfo")) {
