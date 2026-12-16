@@ -72,15 +72,26 @@ std::string g_nemojiInfoJson = "[]";
 std::string g_equippedBodyInfoJson = "{}";
 std::string g_equippedSeriesInfoJson = "{}";
 std::string g_lastEquippedSeriesId;
+struct KartBodyDefaults {
+    std::string seriesId;
+    std::vector<std::string> compIds;
+};
+
 std::map<std::string, OwnItemEntry> g_ownItems;
 std::map<std::string, std::string> g_varToOcc;
 std::map<std::string, std::string> g_occToHero;
+std::map<std::string, KartBodyDefaults> g_kartBodyDefaults;
+std::set<std::string> g_knownKartBodies;
+std::set<std::string> g_knownKartComps;
+std::string g_pickedResearchBody;
+std::map<std::string, std::string> g_pickedResearchComp;
 
 // Live runtime catalog from IL2CPP ConfigDataManager & Shop
 std::mutex g_catalogMutex;
 std::atomic<bool> g_catalogReady{ false };
 std::atomic<bool> g_shopPrefixesReady{ false };
 std::atomic<bool> g_defaultsSeeded{ false };
+std::atomic<bool> g_kartDefaultsSynced{ false };
 std::atomic<bool> g_locValidated{ false };
 std::atomic<DWORD> g_lastCatalogSyncMs{ 0 };
 std::map<int32_t, std::string> g_tabPrefixes;
@@ -174,10 +185,11 @@ std::string SerializeOwnKartItemsLocked(bool bodies) {
     bool first = true;
     for (const auto& [itemId, entry] : g_ownItems) {
         if (itemId.empty() || entry.quantity <= 0) continue;
-        bool isBody = (itemId.rfind("KB", 0) == 0);
-        bool isComp = (itemId.rfind("KL", 0) == 0 || itemId.rfind("KW", 0) == 0 ||
-                       itemId.rfind("KE", 0) == 0 || itemId.rfind("KS", 0) == 0 ||
-                       itemId.rfind("KN", 0) == 0);
+        bool isBody = g_knownKartBodies.count(itemId) != 0 || (itemId.rfind("KB", 0) == 0);
+        bool isComp = !isBody && (g_knownKartComps.count(itemId) != 0 ||
+                                  itemId.rfind("KL", 0) == 0 || itemId.rfind("KW", 0) == 0 ||
+                                  itemId.rfind("KE", 0) == 0 || itemId.rfind("KS", 0) == 0 ||
+                                  itemId.rfind("KN", 0) == 0);
         if (bodies ? !isBody : !isComp) continue;
         if (!first) out += ",";
         first = false;
@@ -315,6 +327,20 @@ void EnsureItemParentsLocked(const std::string& itemId, int64_t ownTime, size_t*
         if (oh != g_occToHero.end() && !oh->second.empty() && g_ownItems.find(oh->second) == g_ownItems.end()) {
             g_ownItems[oh->second] = { 1, ownTime };
             if (outAdded) ++(*outAdded);
+        }
+    }
+    auto kd = g_kartBodyDefaults.find(itemId);
+    if (kd != g_kartBodyDefaults.end()) {
+        const auto& info = kd->second;
+        if (!info.seriesId.empty() && g_ownItems.find(info.seriesId) == g_ownItems.end()) {
+            g_ownItems[info.seriesId] = { 1, ownTime };
+            if (outAdded) ++(*outAdded);
+        }
+        for (const auto& compId : info.compIds) {
+            if (!compId.empty() && g_ownItems.find(compId) == g_ownItems.end()) {
+                g_ownItems[compId] = { 1, ownTime };
+                if (outAdded) ++(*outAdded);
+            }
         }
     }
 }
@@ -840,6 +866,85 @@ void ValidateCatalogLocalizationOnMainThread(void* cfgMgr) {
     PaLog("[PA-State] Validated catalog localization: %d/%zu localized", validCount, g_productList.size());
 }
 
+void SyncKartDefaultsOnMainThread() {
+    if (g_kartDefaultsSynced.load()) return;
+    auto* rt = Il2cpp();
+    if (!rt) return;
+
+    void* kMgr = AutoSingleton("Recreate.Service.Kart", "KartServiceConfigManager");
+    if (!kMgr) return;
+    bool readDone = false;
+    if (!rt->CallBoolGetter(kMgr, "get_isReadDone", &readDone) || !readDone) return;
+
+    std::map<std::string, KartBodyDefaults> defaultsMap;
+    std::set<std::string> bodies;
+    std::set<std::string> comps;
+
+    if (void* bodyCol = rt->CallObjectGetter(kMgr, "GetAllKartBodyConfig")) {
+        IterateEnumerable(bodyCol, [&](void* kb) {
+            std::string bodyId = ReadStringPropOrField(kb, "get_itemId", "itemId");
+            if (bodyId.empty()) return;
+            bodies.insert(bodyId);
+            KartBodyDefaults def;
+            if (void* ser = rt->CallObjectGetter(kb, "get_seriesConfig")) {
+                def.seriesId = ReadStringPropOrField(ser, "get_itemId", "itemId");
+            }
+            static const char* kDefGetters[] = {
+                "get_defaultEngineConfig", "get_defaultLiveryConfig",
+                "get_defaultNitroConfig", "get_defaultSteerConfig", "get_defaultWheelConfig"
+            };
+            for (const char* g : kDefGetters) {
+                if (void* c = rt->CallObjectGetter(kb, g)) {
+                    std::string cid = ReadStringPropOrField(c, "get_itemId", "itemId");
+                    if (!cid.empty()) {
+                        def.compIds.push_back(cid);
+                        comps.insert(cid);
+                    }
+                }
+            }
+            defaultsMap[bodyId] = std::move(def);
+        });
+    }
+
+    static const char* kCompColGetters[] = {
+        "GetAllKartEngineConfig", "GetAllKartLiveryConfig",
+        "GetAllKartNitroConfig", "GetAllKartSteerConfig", "GetAllKartWheelConfig"
+    };
+    for (const char* getter : kCompColGetters) {
+        if (void* col = rt->CallObjectGetter(kMgr, getter)) {
+            IterateEnumerable(col, [&](void* c) {
+                std::string cid = ReadStringPropOrField(c, "get_itemId", "itemId");
+                if (!cid.empty()) comps.insert(cid);
+            });
+        }
+    }
+
+    if (defaultsMap.empty() && comps.empty()) return;
+
+    size_t backfilled = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        LoadLocked();
+        g_kartBodyDefaults = std::move(defaultsMap);
+        g_knownKartBodies = std::move(bodies);
+        g_knownKartComps = std::move(comps);
+        std::vector<std::string> ownedBodies;
+        for (const auto& [iid, _] : g_ownItems) {
+            if (g_kartBodyDefaults.find(iid) != g_kartBodyDefaults.end()) {
+                ownedBodies.push_back(iid);
+            }
+        }
+        int64_t nowSec = (int64_t)time(nullptr);
+        for (const auto& bid : ownedBodies) {
+            EnsureItemParentsLocked(bid, nowSec, &backfilled);
+        }
+        if (backfilled > 0) SaveOwnItemsLocked();
+    }
+    g_kartDefaultsSynced.store(true);
+    PaLog("[PA-State] Synced KartServiceConfigManager: %zu bodies, %zu comps (backfilled %zu Tier-1 item(s))",
+          g_knownKartBodies.size(), g_knownKartComps.size(), backfilled);
+}
+
 void SyncRuntimeCatalogOnMainThread() {
     if (g_catalogReady.load() && g_defaultsSeeded.load() && g_shopPrefixesReady.load() && g_locValidated.load()) return;
 
@@ -872,6 +977,7 @@ void SyncRuntimeCatalogOnMainThread() {
     }
 
     if (g_catalogReady.load() && g_defaultsSeeded.load()) {
+        SyncKartDefaultsOnMainThread();
         ValidateCatalogLocalizationOnMainThread(GetConfigDataManagerInstance());
         return;
     }
@@ -1356,11 +1462,108 @@ bool SaveEquippedBodyInfoJson(const std::string& bodyJson) {
     return true;
 }
 
+static std::map<std::string, std::string> ParseFlatJsonObjectMap(const std::string& json) {
+    std::map<std::string, std::string> out;
+    size_t i = json.find('{');
+    if (i == std::string::npos) return out;
+    ++i;
+    while (i < json.size()) {
+        while (i < json.size() && (json[i] == ',' || json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+        if (i >= json.size() || json[i] == '}') break;
+        if (json[i] != '"') { ++i; continue; }
+        std::string key;
+        size_t kEnd = 0;
+        if (!ReFixGql::ReadQuoted(json, i, key, &kEnd)) break;
+        size_t colon = json.find(':', kEnd);
+        if (colon == std::string::npos) break;
+        size_t valStart = colon + 1;
+        while (valStart < json.size() && (json[valStart] == ' ' || json[valStart] == '\t')) ++valStart;
+        if (valStart >= json.size()) break;
+        if (json[valStart] == '"') {
+            std::string val;
+            size_t vEnd = 0;
+            if (!ReFixGql::ReadQuoted(json, valStart, val, &vEnd)) break;
+            out[key] = ReFixGql::JsonString(val);
+            i = vEnd + 1;
+        } else if (json[valStart] == '{') {
+            int depth = 1;
+            size_t q = valStart + 1;
+            bool inStr = false;
+            while (q < json.size() && depth > 0) {
+                char c = json[q++];
+                if (c == '"' && (q < 2 || json[q - 2] != '\\')) inStr = !inStr;
+                else if (!inStr) {
+                    if (c == '{') ++depth;
+                    else if (c == '}') --depth;
+                }
+            }
+            if (depth != 0) break;
+            out[key] = json.substr(valStart, q - valStart);
+            i = q;
+        } else {
+            size_t comma = json.find_first_of(",}", valStart);
+            if (comma == std::string::npos) break;
+            out[key] = json.substr(valStart, comma - valStart);
+            i = comma;
+        }
+    }
+    return out;
+}
+
+static std::string SerializeJsonObjectMap(const std::map<std::string, std::string>& m) {
+    std::string out = "{";
+    bool first = true;
+    for (const auto& [k, rawVal] : m) {
+        if (!first) out += ',';
+        first = false;
+        out += ReFixGql::JsonString(k) + ':' + rawVal;
+    }
+    return out + '}';
+}
+
+bool MergeEquippedBodyInfo(const std::vector<std::pair<std::string, std::vector<std::string>>>& updates) {
+    if (updates.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    auto existing = ParseFlatJsonObjectMap(g_equippedBodyInfoJson);
+    for (const auto& [bodyId, compIds] : updates) {
+        if (bodyId.empty()) continue;
+        std::string entry = "{";
+        bool first = true;
+        for (const auto& cid : compIds) {
+            if (cid.empty()) continue;
+            if (!first) entry += ',';
+            first = false;
+            entry += ReFixGql::JsonString(cid) + ":1";
+        }
+        entry += "}";
+        existing[bodyId] = entry;
+    }
+    g_equippedBodyInfoJson = SerializeJsonObjectMap(existing);
+    WriteWholeFile(EnsureStateDir() + "\\kart_body.json", g_equippedBodyInfoJson);
+    return true;
+}
+
 std::string GetEquippedSeriesInfoJson() { std::lock_guard<std::mutex> l(g_stateMutex); LoadLocked(); return g_equippedSeriesInfoJson; }
 bool SaveEquippedSeriesInfoJson(const std::string& seriesJson) {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     LoadLocked();
     g_equippedSeriesInfoJson = seriesJson.empty() ? "{}" : seriesJson;
+    WriteWholeFile(EnsureStateDir() + "\\kart_series.json", g_equippedSeriesInfoJson);
+    return true;
+}
+
+bool MergeEquippedSeriesInfo(const std::vector<std::pair<std::string, std::string>>& updates) {
+    if (updates.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    auto existing = ParseFlatJsonObjectMap(g_equippedSeriesInfoJson);
+    for (const auto& [seriesId, bodyId] : updates) {
+        if (!seriesId.empty() && !bodyId.empty()) {
+            existing[seriesId] = ReFixGql::JsonString(bodyId);
+        }
+    }
+    g_equippedSeriesInfoJson = SerializeJsonObjectMap(existing);
     WriteWholeFile(EnsureStateDir() + "\\kart_series.json", g_equippedSeriesInfoJson);
     return true;
 }
@@ -1372,6 +1575,48 @@ bool SaveLastEquippedSeriesId(const std::string& seriesId) {
     g_lastEquippedSeriesId = seriesId;
     SaveMetaLocked();
     return true;
+}
+
+static std::string BuildKartResearchLocked(const std::string& fakeAccountId) {
+    static std::atomic<int64_t> s_researchVer{ 1 };
+    int64_t ver = s_researchVer.fetch_add(1, std::memory_order_relaxed);
+    std::string compMap = "{";
+    bool first = true;
+    for (const auto& [bid, cid] : g_pickedResearchComp) {
+        if (bid.empty() || cid.empty()) continue;
+        if (!first) compMap += ',';
+        first = false;
+        compMap += ReFixGql::JsonString(bid) + ':' + ReFixGql::JsonString(cid);
+    }
+    compMap += "}";
+    return "{\"accountId\":" + ReFixGql::JsonString(fakeAccountId) +
+           ",\"pickedResearchingBody\":" + ReFixGql::JsonString(g_pickedResearchBody) +
+           ",\"researchingBody\":\"{}\""
+           ",\"pickedResearchingComp\":" + ReFixGql::JsonString(compMap) +
+           ",\"researchingComp\":\"{}\",\"generalRP\":0,\"version\":" + std::to_string(ver) + "}";
+}
+
+std::string GetKartResearchJson(const std::string& fakeAccountId) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    return BuildKartResearchLocked(fakeAccountId);
+}
+
+std::string UpdatePickedResearchingBody(const std::string& fakeAccountId, const std::string& bodyId) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    g_pickedResearchBody = bodyId;
+    return BuildKartResearchLocked(fakeAccountId);
+}
+
+std::string UpdatePickedResearchingComp(const std::string& fakeAccountId,
+                                        const std::vector<std::pair<std::string, std::string>>& updates) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    for (const auto& [bid, cid] : updates) {
+        if (!bid.empty() && !cid.empty()) g_pickedResearchComp[bid] = cid;
+    }
+    return BuildKartResearchLocked(fakeAccountId);
 }
 
 bool LookupProduct(const std::string& productId, ProductMeta& out) {
@@ -1440,6 +1685,21 @@ std::string BuildProductPartitionsJson() {
     std::vector<ShopCardEntry> kartHiddenAll;
 
     std::map<std::string, ProductMeta> canonicalByItem;
+    std::map<std::string, ProductMeta> canonicalBundleByContents;
+    auto bundleContentKey = [](const ProductMeta& pm) -> std::string {
+        std::vector<std::string> parts;
+        parts.reserve(pm.bundleItems.size());
+        for (const auto& [iid, qty] : pm.bundleItems) {
+            parts.push_back(iid + ":" + std::to_string(qty));
+        }
+        std::sort(parts.begin(), parts.end());
+        std::string key;
+        for (const auto& p : parts) {
+            if (!key.empty()) key += '|';
+            key += p;
+        }
+        return key;
+    };
     bool locValidated = g_locValidated.load();
 
     for (const auto& pm : products) {
@@ -1475,8 +1735,18 @@ std::string BuildProductPartitionsJson() {
         if (it == canonicalByItem.end() || isBetterProduct(pm, it->second)) {
             canonicalByItem[pm.itemId] = pm;
         }
+        if (pm.itemType == 13 && pm.bundleHasKart) {
+            std::string bKey = bundleContentKey(pm);
+            if (!bKey.empty()) {
+                auto bit = canonicalBundleByContents.find(bKey);
+                if (bit == canonicalBundleByContents.end() || isBetterProduct(pm, bit->second)) {
+                    canonicalBundleByContents[bKey] = pm;
+                }
+            }
+        }
     }
 
+    size_t skippedDupBundles = 0;
     for (const auto& pm : products) {
         if (pm.productId.empty() || pm.itemId.empty()) continue;
         auto it = canonicalByItem.find(pm.itemId);
@@ -1493,6 +1763,16 @@ std::string BuildProductPartitionsJson() {
             continue;
         }
         if (isKartBundle) {
+            std::string bKey = bundleContentKey(pm);
+            auto bit = canonicalBundleByContents.find(bKey);
+            if (bit != canonicalBundleByContents.end() && bit->second.productId != pm.productId) {
+                ++skippedDupBundles;
+                continue;
+            }
+            if (pm.bundleItems.size() == 1 && canonicalByItem.count(pm.bundleItems[0].first) != 0) {
+                ++skippedDupBundles;
+                continue;
+            }
             kartBundles.push_back({ pm.productId, cardSz });
             continue;
         }
@@ -1563,6 +1843,8 @@ std::string BuildProductPartitionsJson() {
     std::vector<ShopCardEntry> kartModelEntries = std::move(kartPlusBodies);
     kartModelEntries.insert(kartModelEntries.end(), kartCoinBodies.begin(), kartCoinBodies.end());
 
+    size_t kartBundleCount = kartBundles.size();
+    size_t kartLiveryCount = kartLiveries.size();
     std::vector<ShopCardEntry> kartSetEntries = std::move(kartBundles);
     kartSetEntries.insert(kartSetEntries.end(), kartLiveries.begin(), kartLiveries.end());
 
@@ -1593,13 +1875,13 @@ std::string BuildProductPartitionsJson() {
         partJsons.push_back(MakePartitionJson(pfxVariant + "AllHidden", "AllCatalog", "Daily", 99, hiddenAll, true, 0));
     }
     if (!kartHiddenAll.empty()) {
-        partJsons.push_back(MakePartitionJson(pfxKart + "AllHidden", "AllKartCatalog", "KartLivery", 100, kartHiddenAll, true, 0));
+        partJsons.push_back(MakePartitionJson("HiddenKartCatalog", "AllKartCatalog", "KartLivery", 100, kartHiddenAll, true, 0));
     }
 
-    PaLog("[PA-State] Store partitions: featured=%zu (banners=%zu dlcSets=%zu items=%zu) weekly=%zu daily=%zu more=%zu gesture=%zu kartModels=%zu kartSets=%zu hidden=%zu",
+    PaLog("[PA-State] Store partitions: featured=%zu (banners=%zu dlcSets=%zu items=%zu) weekly=%zu daily=%zu more=%zu gesture=%zu kartModels=%zu kartSets=%zu (bundles=%zu liveries=%zu skippedDupBundles=%zu) hidden=%zu",
           featuredEntries.size(), featuredBannerCount, featuredDlcAndSets.size(), featuredItems.size(),
           weeklyEntries.size(), dailyEntries.size(), extraOutfitEntries.size(), gestureEntries.size(),
-          kartModelEntries.size(), kartSetEntries.size(), hiddenAll.size());
+          kartModelEntries.size(), kartSetEntries.size(), kartBundleCount, kartLiveryCount, skippedDupBundles, hiddenAll.size());
 
     std::string out = "[";
     for (size_t i = 0; i < partJsons.size(); ++i) {

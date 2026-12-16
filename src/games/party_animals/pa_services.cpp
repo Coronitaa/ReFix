@@ -366,46 +366,49 @@ std::vector<std::string> SplitGraphQlObjectArray(const std::string& arrSlice) {
     return objs;
 }
 
-std::string ParseEquippedBodyInfoFromQuery(const std::string& query) {
+std::vector<std::pair<std::string, std::vector<std::string>>> ParseEquippedBodyInfoListFromQuery(const std::string& query) {
+    std::vector<std::pair<std::string, std::vector<std::string>>> out;
     std::string slice = ExtractGraphQlArraySlice(query, "equippedBodyInfoList");
-    if (slice.empty()) return {};
-    std::string out = "{";
-    bool firstBody = true;
+    if (slice.empty()) return out;
     static const char* kCompFields[] = { "engineId", "liveryId", "nitroId", "steerId", "wheelId" };
     for (const auto& obj : SplitGraphQlObjectArray(slice)) {
         std::string bodyId = ReFixGql::StringArg(obj, "bodyId");
         if (bodyId.empty()) continue;
-        if (!firstBody) out += ',';
-        firstBody = false;
-        out += ReFixGql::JsonString(bodyId) + ":{";
-        bool firstComp = true;
+        std::vector<std::string> comps;
         for (const char* field : kCompFields) {
             std::string compId = ReFixGql::StringArg(obj, field);
-            if (compId.empty()) continue;
-            if (!firstComp) out += ',';
-            firstComp = false;
-            out += ReFixGql::JsonString(compId) + ":1";
+            if (!compId.empty()) comps.push_back(std::move(compId));
         }
-        out += '}';
+        out.emplace_back(std::move(bodyId), std::move(comps));
     }
-    out += '}';
     return out;
 }
 
-std::string ParseEquippedSeriesInfoFromQuery(const std::string& query) {
+std::vector<std::pair<std::string, std::string>> ParseEquippedSeriesInfoListFromQuery(const std::string& query) {
+    std::vector<std::pair<std::string, std::string>> out;
     std::string slice = ExtractGraphQlArraySlice(query, "equippedSeriesInfoList");
-    if (slice.empty()) return {};
-    std::string out = "{";
-    bool first = true;
+    if (slice.empty()) return out;
     for (const auto& obj : SplitGraphQlObjectArray(slice)) {
         std::string seriesId = ReFixGql::StringArg(obj, "seriesId");
         std::string bodyId = ReFixGql::StringArg(obj, "bodyId");
-        if (seriesId.empty() || bodyId.empty()) continue;
-        if (!first) out += ',';
-        first = false;
-        out += ReFixGql::JsonString(seriesId) + ':' + ReFixGql::JsonString(bodyId);
+        if (!seriesId.empty() && !bodyId.empty()) {
+            out.emplace_back(std::move(seriesId), std::move(bodyId));
+        }
     }
-    out += '}';
+    return out;
+}
+
+std::vector<std::pair<std::string, std::string>> ParsePickedResearchingCompFromQuery(const std::string& query) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::string slice = ExtractGraphQlArraySlice(query, "pickedResearchingCompList");
+    if (slice.empty()) return out;
+    for (const auto& obj : SplitGraphQlObjectArray(slice)) {
+        std::string bodyId = ReFixGql::StringArg(obj, "bodyId");
+        std::string compId = ReFixGql::StringArg(obj, "compId");
+        if (!bodyId.empty() && !compId.empty()) {
+            out.emplace_back(std::move(bodyId), std::move(compId));
+        }
+    }
     return out;
 }
 
@@ -733,13 +736,15 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         return send(200, ReFixGql::Success("accountKartInventory", "[" + BuildAccountKartInventoryObjectJson() + "]"));
     }
     if (MatchesOp(operation, query, "updateEquippedBodyInfo")) {
-        std::string parsed = ParseEquippedBodyInfoFromQuery(query);
-        if (!parsed.empty()) pa::state::SaveEquippedBodyInfoJson(parsed);
+        auto updates = ParseEquippedBodyInfoListFromQuery(query);
+        if (!updates.empty()) pa::state::MergeEquippedBodyInfo(updates);
+        PaLog("[PA-Services] updateEquippedBodyInfo (%zu body update(s))", updates.size());
         return send(200, ReFixGql::Success("updateEquippedBodyInfo", BuildAccountKartInventoryObjectJson()));
     }
     if (MatchesOp(operation, query, "updateEquippedSeriesInfo")) {
-        std::string parsed = ParseEquippedSeriesInfoFromQuery(query);
-        if (!parsed.empty()) pa::state::SaveEquippedSeriesInfoJson(parsed);
+        auto updates = ParseEquippedSeriesInfoListFromQuery(query);
+        if (!updates.empty()) pa::state::MergeEquippedSeriesInfo(updates);
+        PaLog("[PA-Services] updateEquippedSeriesInfo (%zu series update(s))", updates.size());
         return send(200, ReFixGql::Success("updateEquippedSeriesInfo", BuildAccountKartInventoryObjectJson()));
     }
     if (MatchesOp(operation, query, "updateLastEquippedSeriesId")) {
@@ -754,8 +759,39 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
     }
     if (MatchesOp(operation, query, "accountKartResearch")) {
         return send(200, ReFixGql::Success("accountKartResearch",
-            "[{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
-            ",\"pickedResearchingBody\":\"\",\"researchingBody\":\"{}\",\"pickedResearchingComp\":\"\",\"researchingComp\":\"{}\",\"generalRP\":0,\"version\":1}]"));
+            "[" + pa::state::GetKartResearchJson(LocalFakeId()) + "]"));
+    }
+    if (MatchesOp(operation, query, "updatePickedResearchingBody")) {
+        std::string bid = ReFixGql::StringArg(query, "pickedResearchingBody");
+        return send(200, ReFixGql::Success("updatePickedResearchingBody",
+            pa::state::UpdatePickedResearchingBody(LocalFakeId(), bid)));
+    }
+    if (MatchesOp(operation, query, "updatePickedResearchingComp")) {
+        auto updates = ParsePickedResearchingCompFromQuery(query);
+        return send(200, ReFixGql::Success("updatePickedResearchingComp",
+            pa::state::UpdatePickedResearchingComp(LocalFakeId(), updates)));
+    }
+    if (MatchesOp(operation, query, "transferGeneralRP")) {
+        return send(200, ReFixGql::Success("transferGeneralRP",
+            "{\"research\":" + pa::state::GetKartResearchJson(LocalFakeId()) +
+            ",\"finance\":" + pa::state::GetFinanceJson() + "}"));
+    }
+    if (MatchesOp(operation, query, "unlockKartPaidLevel")) {
+        return send(200, ReFixGql::Success("unlockKartPaidLevel",
+            "{\"finance\":" + pa::state::GetFinanceJson() + "}"));
+    }
+    if (MatchesOp(operation, query, "purchaseKartLevel")) {
+        return send(200, ReFixGql::Success("purchaseKartLevel",
+            "{\"finance\":" + pa::state::GetFinanceJson() +
+            ",\"kartLevelInfo\":{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
+            ",\"level\":1,\"exp\":0,\"nextExp\":100,\"hasPaidTicket\":true,\"collectedFreeRewards\":\"\",\"collectedPaidRewards\":\"\",\"version\":2}}"));
+    }
+    if (MatchesOp(operation, query, "claimKartLevelRewards")) {
+        return send(200, ReFixGql::Success("claimKartLevelRewards",
+            "{\"kartLevelInfo\":{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
+            ",\"level\":1,\"exp\":0,\"nextExp\":100,\"hasPaidTicket\":false,\"collectedFreeRewards\":\"\",\"collectedPaidRewards\":\"\",\"version\":2}"
+            ",\"kartInventory\":" + BuildAccountKartInventoryObjectJson() +
+            ",\"kartResearch\":" + pa::state::GetKartResearchJson(LocalFakeId()) + "}"));
     }
 
     // Fishing & Seasonal / Events
@@ -827,9 +863,16 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
     }
 
     // Lobby / Matchmaking / Party
+    static std::string s_lastMatchPool = "None";
+    static int s_lastMatchingMode = 486;
     if (MatchesOp(operation, query, "createAndJoinLobby")) {
+        std::string mp = ReFixGql::StringArg(query, "matchPool");
+        std::string mm = ReFixGql::ScalarArg(query, "matchingMode");
+        if (!mp.empty()) s_lastMatchPool = mp;
+        if (!mm.empty()) s_lastMatchingMode = atoi(mm.c_str());
         uint64_t steamId = Backend() ? Backend()->GetLocalSteamId() : 0;
         uint64_t nowSec = (uint64_t)time(nullptr);
+        PaLog("[PA-Services] createAndJoinLobby matchPool=%s matchingMode=%d", s_lastMatchPool.c_str(), s_lastMatchingMode);
         return send(200, ReFixGql::Success("createAndJoinLobby",
             "{\"id\":" + ReFixGql::JsonString("refix_lobby_" + std::to_string(steamId)) +
             ",\"region\":\"us-east-1\",\"createTime\":" + std::to_string(nowSec) +
@@ -850,7 +893,10 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
             ",\"Members\":[" + ReFixGql::JsonString(fid) + "],\"GameState\":\"Idle\",\"Region\":\"us-east-1\""
             ",\"Id\":" + ReFixGql::JsonString("refix_lobby_" + std::to_string(steamId)) +
             ",\"TicketId\":\"\",\"QueryTimestamp\":" + std::to_string(nowSec * 1000ULL) +
-            ",\"IsXboxOnly\":false,\"IsPlayStationOnly\":false,\"FPInviters\":\"{}\",\"PSPlayerSessionId\":\"\",\"MatchPool\":\"None\",\"MatchingMode\":486}";
+            ",\"IsXboxOnly\":0,\"IsPlayStationOnly\":0,\"FPInviters\":\"{}\",\"PSPlayerSessionId\":\"\""
+            ",\"MatchPool\":" + ReFixGql::JsonString(s_lastMatchPool) +
+            ",\"MatchingMode\":" + std::to_string(s_lastMatchingMode) + "}";
+        PaLog("[PA-Services] lobbyInfo served (pool=%s mode=%d)", s_lastMatchPool.c_str(), s_lastMatchingMode);
         return send(200, ReFixGql::Success("lobbyInfo", "{\"data\":" + ReFixGql::JsonString(inner) + "}"));
     }
     if (MatchesOp(operation, query, "startLobbyMatchmakingV2") || MatchesOp(operation, query, "describeLobbyMatchmaking")) {

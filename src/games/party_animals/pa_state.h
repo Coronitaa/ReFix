@@ -87,10 +87,16 @@ bool SaveNemojiInfoJson(const std::string& nemojiJson);
 
 std::string GetEquippedBodyInfoJson();
 bool SaveEquippedBodyInfoJson(const std::string& bodyJson);
+bool MergeEquippedBodyInfo(const std::vector<std::pair<std::string, std::vector<std::string>>>& updates);
 std::string GetEquippedSeriesInfoJson();
 bool SaveEquippedSeriesInfoJson(const std::string& seriesJson);
+bool MergeEquippedSeriesInfo(const std::vector<std::pair<std::string, std::string>>& updates);
 std::string GetLastEquippedSeriesId();
 bool SaveLastEquippedSeriesId(const std::string& seriesId);
+std::string GetKartResearchJson(const std::string& fakeAccountId);
+std::string UpdatePickedResearchingBody(const std::string& fakeAccountId, const std::string& bodyId);
+std::string UpdatePickedResearchingComp(const std::string& fakeAccountId,
+                                        const std::vector<std::pair<std::string, std::string>>& updates);
 
 // Store catalog & products
 bool LookupProduct(const std::string& productId, ProductMeta& out);
