@@ -40,6 +40,7 @@ struct Api {
     void* (*object_get_class)(void*) = nullptr;
     const char* (*class_get_name)(void*) = nullptr;
     const char* (*class_get_namespace)(void*) = nullptr;
+    void* (*class_get_nested_types)(void*, void**) = nullptr;
     void* (*class_get_image)(void*) = nullptr;
     void* (*class_get_parent)(void*) = nullptr;
     void* (*class_get_field_from_name)(void*, const char*) = nullptr;
@@ -85,6 +86,7 @@ const Api* GetApi() {
         Resolve(ga, g_api.object_get_class, "il2cpp_object_get_class");
         Resolve(ga, g_api.class_get_name, "il2cpp_class_get_name");
         Resolve(ga, g_api.class_get_namespace, "il2cpp_class_get_namespace");
+        Resolve(ga, g_api.class_get_nested_types, "il2cpp_class_get_nested_types");
         Resolve(ga, g_api.class_get_image, "il2cpp_class_get_image");
         Resolve(ga, g_api.class_get_parent, "il2cpp_class_get_parent");
         Resolve(ga, g_api.class_get_field_from_name, "il2cpp_class_get_field_from_name");
@@ -217,17 +219,42 @@ bool SafeReadPtr(const void* addr, void** out) {
 // --- Typed call helpers ---
 
 void* FindClass(const Api* api, const char* ns, const char* name) {
+    if (!name || !name[0]) return nullptr;
+    const char* sep = std::strpbrk(name, "/+");
+    std::string outerName = sep ? std::string(name, static_cast<size_t>(sep - name)) : std::string(name);
+
     void* domain = api->domain_get();
     size_t count = 0;
     void** assemblies = api->domain_get_assemblies(domain, &count);
     if (!assemblies) return nullptr;
+
+    void* klass = nullptr;
     for (size_t i = 0; i < count; i++) {
         void* img = api->assembly_get_image(assemblies[i]);
         if (!img) continue;
-        void* klass = api->class_from_name(img, ns, name);
-        if (klass) return klass;
+        klass = api->class_from_name(img, ns, outerName.c_str());
+        if (klass) break;
     }
-    return nullptr;
+    if (!klass || !sep) return klass;
+    if (!api->class_get_nested_types || !api->class_get_name) return nullptr;
+
+    const char* cur = sep + 1;
+    while (cur && *cur && klass) {
+        const char* nextSep = std::strpbrk(cur, "/+");
+        std::string segment = nextSep ? std::string(cur, static_cast<size_t>(nextSep - cur)) : std::string(cur);
+        void* iter = nullptr;
+        void* found = nullptr;
+        while (void* nested = api->class_get_nested_types(klass, &iter)) {
+            const char* nName = api->class_get_name(nested);
+            if (nName && segment == nName) {
+                found = nested;
+                break;
+            }
+        }
+        klass = found;
+        cur = nextSep ? (nextSep + 1) : nullptr;
+    }
+    return klass;
 }
 
 void* MethodOf(const Api* api, void* obj, const char* name, int argc) {
