@@ -17,7 +17,7 @@ if defined VCVARS call "!VCVARS!" >nul 2>&1
 
 :COMPILE
 echo [*] Compiling pa_mod.dll...
-cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /LD /Fobuild_pa_mod\ /Isrc /Isrc\include src\games\party_animals\pa_mod.cpp src\games\party_animals\pa_hooks.cpp src\games\party_animals\pa_offline.cpp src\games\party_animals\pa_rooms.cpp src\games\party_animals\pa_services.cpp src\games\party_animals\pa_state.cpp src\refix_gql.cpp /Febuild_pa_mod\unpacked\pa_mod.dll /Fdbuild_pa_mod\pa_mod.pdb user32.lib kernel32.lib /link /DEBUG
+cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /LD /Fobuild_pa_mod\ /Isrc /Isrc\include src\games\party_animals\pa_mod.cpp src\games\party_animals\pa_hooks.cpp src\games\party_animals\pa_offline.cpp src\games\party_animals\pa_p2p_sync.cpp src\games\party_animals\pa_rooms.cpp src\games\party_animals\pa_services.cpp src\games\party_animals\pa_state.cpp src\refix_gql.cpp /Febuild_pa_mod\unpacked\pa_mod.dll /Fdbuild_pa_mod\pa_mod.pdb user32.lib kernel32.lib /link /DEBUG
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling pa_mod.dll & exit /b 1 )
 
 copy /Y src\games\party_animals\refixmod.json build_pa_mod\unpacked\refixmod.json >nul

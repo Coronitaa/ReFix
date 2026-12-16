@@ -3,7 +3,9 @@
 #include "refix_gql.h"
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <map>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -15,11 +17,174 @@ namespace {
 constexpr const char* kPresenceKey = "refix_pa_room";
 constexpr const char* kPresenceVersion = "v1";
 constexpr const char* kPresenceVersionV2 = "v2";
-constexpr const char* kRelayHost = "127.0.0.1";
 constexpr size_t kMaxPresenceBytes = 255;
 constexpr size_t kPresenceFields = 7;
 constexpr size_t kPresenceFieldsV2 = 9;
 constexpr int kDefaultPing = 40;
+
+// ServerlessP2P wire protocol (P2PServerProxy / P2PClientProxy)
+constexpr uint8_t kRelayJsonFlag = 0x01;
+constexpr uint8_t kRelayPacketFlag = 0x02;
+constexpr size_t kRelayEndpointBytes = 6; // ipv4:4 + port:2
+constexpr uint8_t kRelayToHost = 0x01;
+constexpr uint8_t kRelayToClient = 0x02;
+constexpr uint8_t kVirtualNet0 = 10;
+constexpr uint8_t kVirtualNet1 = 80;
+
+std::string RelayBindIp() {
+    char ip[64] = {};
+    if (Backend() && Backend()->GetP2PRelayBindIp(ip, sizeof(ip)) && ip[0]) {
+        return std::string(ip);
+    }
+    return "127.0.0.1";
+}
+
+uint16_t RelayPort() {
+    uint16_t p = Backend() ? Backend()->GetP2PRelayPort() : 0;
+    return p ? p : 27100;
+}
+
+struct RelayProxyState {
+    std::mutex mutex;
+    uint32_t serverIpHost = 0;
+    uint16_t serverPort = 0;
+    bool hasServerProxy = false;
+    uint32_t clientIpHost = 0;
+    uint16_t clientPort = 0;
+    bool hasClientProxy = false;
+    std::map<uint64_t, uint32_t> virtualBySteam;
+    std::map<uint32_t, uint64_t> steamByVirtual;
+} g_relay;
+
+uint32_t VirtualAddressLocked(uint64_t steamId) {
+    auto it = g_relay.virtualBySteam.find(steamId);
+    if (it != g_relay.virtualBySteam.end()) return it->second;
+    uint32_t index = static_cast<uint32_t>(g_relay.virtualBySteam.size()) + 1u;
+    uint32_t ip = (static_cast<uint32_t>(kVirtualNet0) << 24) |
+                  (static_cast<uint32_t>(kVirtualNet1) << 16) | (index & 0xFFFFu);
+    g_relay.virtualBySteam[steamId] = ip;
+    g_relay.steamByVirtual[ip] = steamId;
+    PaLog("[PA-Rooms] P2P peer %llu -> virtual %u.%u.%u.%u",
+          static_cast<unsigned long long>(steamId),
+          (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu, ip & 0xFFu);
+    return ip;
+}
+
+std::string DottedAddress(uint32_t ip) {
+    return std::to_string((ip >> 24) & 0xFFu) + "." + std::to_string((ip >> 16) & 0xFFu) + "." +
+           std::to_string((ip >> 8) & 0xFFu) + "." + std::to_string(ip & 0xFFu);
+}
+
+uint32_t HeaderAddress(const uint8_t* h) {
+    return (static_cast<uint32_t>(h[0]) << 24) | (static_cast<uint32_t>(h[1]) << 16) |
+           (static_cast<uint32_t>(h[2]) << 8) | static_cast<uint32_t>(h[3]);
+}
+
+void SendRelayJson(uint32_t ipHost, uint16_t portHost, const std::string& json) {
+    if (!Backend()) return;
+    std::string pkt;
+    pkt.reserve(1 + json.size());
+    pkt.push_back(static_cast<char>(kRelayJsonFlag));
+    pkt.append(json);
+    Backend()->SendP2PRelayToLocalUdp(pkt.data(), pkt.size(), ipHost, portHost);
+}
+
+std::string EndpointReplyJson(const char* msgType, bool ok, const std::string& ip, uint16_t port) {
+    return std::string("{\"msgType\":\"") + msgType + "\",\"isSuccess\":" + (ok ? "true" : "false") +
+           ",\"ip\":" + ReFixGql::JsonString(ip) + ",\"port\":" + std::to_string(port) + "}";
+}
+
+uint64_t ParseTargetSteamId(const std::string& target) {
+    std::string s = target;
+    if (s.rfind("fake_", 0) == 0) s = s.substr(5);
+    return strtoull(s.c_str(), nullptr, 10);
+}
+
+void OnRelayLocalUdp(const uint8_t* data, size_t len, uint32_t srcIpHost, uint16_t srcPortHost, void* /*userData*/) {
+    if (!data || len == 0 || !Backend()) return;
+    if (data[0] == kRelayJsonFlag) {
+        std::string json(reinterpret_cast<const char*>(data) + 1, len - 1);
+        std::string type = ReFixGql::JsonStringMember(json, "msgType");
+        if (type == "SERVER_LOGIN") {
+            {
+                std::lock_guard<std::mutex> lock(g_relay.mutex);
+                g_relay.serverIpHost = srcIpHost;
+                g_relay.serverPort = srcPortHost;
+                g_relay.hasServerProxy = true;
+            }
+            PaLog("[PA-Rooms] P2PServerProxy logged in (local port %u)", srcPortHost);
+            SendRelayJson(srcIpHost, srcPortHost, EndpointReplyJson("SERVER_LOGIN_REPLAY", true, RelayBindIp(), RelayPort()));
+        } else if (type == "CLIENT_LOGIN") {
+            std::lock_guard<std::mutex> lock(g_relay.mutex);
+            g_relay.clientIpHost = srcIpHost;
+            g_relay.clientPort = srcPortHost;
+            g_relay.hasClientProxy = true;
+            PaLog("[PA-Rooms] P2PClientProxy logged in (local port %u)", srcPortHost);
+        } else if (type == "CLIENT_QUERY") {
+            std::string target = ReFixGql::JsonStringMember(json, "targetId");
+            uint64_t steamId = ParseTargetSteamId(target);
+            uint64_t selfId = Backend()->GetLocalSteamId();
+            bool ok = (steamId != 0 && steamId != selfId);
+            uint32_t ip = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_relay.mutex);
+                g_relay.clientIpHost = srcIpHost;
+                g_relay.clientPort = srcPortHost;
+                g_relay.hasClientProxy = true;
+                if (ok) ip = VirtualAddressLocked(steamId);
+            }
+            PaLog("[PA-Rooms] CLIENT_QUERY target='%s' -> %s", target.c_str(), ok ? DottedAddress(ip).c_str() : "rejected");
+            SendRelayJson(srcIpHost, srcPortHost, EndpointReplyJson("CLIENT_QUERY_REPLY", ok, ok ? DottedAddress(ip) : "0", RelayPort()));
+        }
+        return;
+    }
+
+    if (data[0] == kRelayPacketFlag) {
+        if (len <= 1 + kRelayEndpointBytes) return;
+        uint64_t peerSteamId = 0;
+        bool fromHost = false;
+        {
+            std::lock_guard<std::mutex> lock(g_relay.mutex);
+            auto it = g_relay.steamByVirtual.find(HeaderAddress(data + 1));
+            if (it == g_relay.steamByVirtual.end()) return;
+            peerSteamId = it->second;
+            fromHost = g_relay.hasServerProxy && srcPortHost == g_relay.serverPort;
+        }
+        size_t payloadLen = len - 1 - kRelayEndpointBytes;
+        std::vector<uint8_t> envelope(1 + payloadLen);
+        envelope[0] = fromHost ? kRelayToClient : kRelayToHost;
+        memcpy(envelope.data() + 1, data + 1 + kRelayEndpointBytes, payloadLen);
+        Backend()->SendP2PRelayToPeer(peerSteamId, envelope.data(), envelope.size(), false);
+    }
+}
+
+void OnRelayPeerPacket(uint64_t fromSteamId, const uint8_t* data, size_t len, void* /*userData*/) {
+    if (!data || len < 2 || !Backend()) return;
+    bool toHost = (data[0] == kRelayToHost);
+    uint32_t proxyIp = 0;
+    uint16_t proxyPort = 0;
+    uint32_t virtualIp = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_relay.mutex);
+        bool ready = toHost ? g_relay.hasServerProxy : g_relay.hasClientProxy;
+        if (!ready) return;
+        proxyIp = toHost ? g_relay.serverIpHost : g_relay.clientIpHost;
+        proxyPort = toHost ? g_relay.serverPort : g_relay.clientPort;
+        virtualIp = VirtualAddressLocked(fromSteamId);
+    }
+
+    uint16_t rPort = RelayPort();
+    std::vector<uint8_t> packet(1 + kRelayEndpointBytes + (len - 1));
+    packet[0] = kRelayPacketFlag;
+    packet[1] = static_cast<uint8_t>((virtualIp >> 24) & 0xFFu);
+    packet[2] = static_cast<uint8_t>((virtualIp >> 16) & 0xFFu);
+    packet[3] = static_cast<uint8_t>((virtualIp >> 8) & 0xFFu);
+    packet[4] = static_cast<uint8_t>(virtualIp & 0xFFu);
+    packet[5] = static_cast<uint8_t>((rPort >> 8) & 0xFFu);
+    packet[6] = static_cast<uint8_t>(rPort & 0xFFu);
+    memcpy(packet.data() + 1 + kRelayEndpointBytes, data + 1, len - 1);
+    Backend()->SendP2PRelayToLocalUdp(packet.data(), packet.size(), proxyIp, proxyPort);
+}
 
 struct Room {
     std::string roomId; // host SteamID64
@@ -112,7 +277,7 @@ std::string RoomJson(const Room& room) {
     const char* digits = room.curMapId.find_first_not_of("-0123456789") == std::string::npos ? room.curMapId.c_str() : "0";
     std::string ownerAcc = OwnerAccountId(room.roomId);
     return "{\"roomId\":" + JsonString(room.roomId) + ",\"roomOwnerId\":" + JsonString(ownerAcc) +
-           ",\"roomName\":" + JsonString(room.name) + ",\"p2pServerIp\":" + JsonString(kRelayHost) +
+           ",\"roomName\":" + JsonString(room.name) + ",\"p2pServerIp\":" + JsonString(RelayBindIp()) +
            ",\"curGamerNum\":" + std::to_string(room.gamers) +
            ",\"closedSeatsMask\":" + std::to_string(room.closedSeatsMask) +
            ",\"pwdHash\":" + JsonString(room.pwdHash) +
@@ -244,7 +409,10 @@ std::string CloseOwnRoom() {
 } // namespace
 
 void Initialize() {
-    if (Backend()) Backend()->AddServerBrowserPresenceKey(kPresenceKey);
+    if (Backend()) {
+        Backend()->AddServerBrowserPresenceKey(kPresenceKey);
+        Backend()->SetP2PRelayHandler(&OnRelayLocalUdp, &OnRelayPeerPacket, nullptr);
+    }
 }
 
 bool GetOwnRoomConfig(std::string& outMode, std::string& outMapList, std::string& outRoomName) {

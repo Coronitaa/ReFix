@@ -772,6 +772,13 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         return send(200, ReFixGql::Success("transferGeneralRP",
             pa::state::TransferGeneralRP(LocalFakeId(), bid, rp)));
     }
+    if (MatchesOp(operation, query, "accountKartLastEarnedInfo") ||
+        MatchesOp(operation, query, "accountKartLevelLastEarnedInfo")) {
+        std::string opName = MatchesOp(operation, query, "accountKartLastEarnedInfo")
+                                 ? "accountKartLastEarnedInfo"
+                                 : "accountKartLevelLastEarnedInfo";
+        return send(200, ReFixGql::Success(opName, "{}"));
+    }
     if (MatchesOp(operation, query, "unlockKartPaidLevel")) {
         std::string finJson;
         return send(200, ReFixGql::Success("unlockKartPaidLevel", pa::state::UnlockKartPaidLevel(finJson)));
@@ -916,6 +923,7 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         std::string dataStr = ReFixGql::StringArg(query, "data");
         std::lock_guard<std::mutex> lock(s_lobbyMutex);
         std::string mm = ReFixGql::JsonScalarMember(dataStr, "MatchingMode");
+        if (mm.empty()) mm = ReFixGql::JsonStringMember(dataStr, "MatchingMode");
         if (!mm.empty()) s_lastMatchingMode = atoi(mm.c_str());
         std::string mp = ReFixGql::JsonStringMember(dataStr, "MatchPool");
         if (!mp.empty()) s_lastMatchPool = mp;
@@ -960,7 +968,8 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         s_activeTicketId = "refix_ticket_" + std::to_string(steamId) + "_" + std::to_string(++s_ticketSeq);
         s_matchmakingActive = true;
         s_matchmakingStartMs = GetTickCount64();
-        std::string inner = "{\"ticketId\":" + ReFixGql::JsonString(s_activeTicketId) +
+        std::string inner = "{\"matchmakingTicket\":{\"TicketId\":" + ReFixGql::JsonString(s_activeTicketId) + "}"
+                            ",\"ticketId\":" + ReFixGql::JsonString(s_activeTicketId) +
                             ",\"status\":\"SEARCHING\",\"punishTimeLeft\":0}";
         PaLog("[PA-Services] startLobbyMatchmakingV2 ticket=%s", s_activeTicketId.c_str());
         return send(200, ReFixGql::Success("startLobbyMatchmakingV2", "{\"data\":" + ReFixGql::JsonString(inner) + "}"));

@@ -3,6 +3,7 @@
 #include "pa_hooks.h"
 #include "pa_mod_context.h"
 #include "pa_offline.h"
+#include "pa_p2p_sync.h"
 #include "pa_rooms.h"
 #include "pa_services.h"
 #include "pa_state.h"
@@ -1318,7 +1319,11 @@ void Hooked_MapsLoopController_LoadNextMapActionImpl(void* self, void* method) {
     if (g_orig_MapsLoopController_LoadNextMapActionImpl) {
         g_orig_MapsLoopController_LoadNextMapActionImpl(self, method);
     }
-    if (!self || !IsPlayingLocalGame()) return;
+    if (!self) return;
+    if (!IsPlayingLocalGame()) {
+        pa::p2p::HandleMapsLoopChangeScene(self);
+        return;
+    }
     LoadNextLocalMapScene(self);
 }
 
@@ -1327,7 +1332,11 @@ void Hooked_MapsLoopController_StartGame(void* self, void* method) {
         g_orig_MapsLoopController_StartGame(self, method);
     }
     auto* rt = Il2cpp();
-    if (!rt || !self || !IsPlayingLocalGame()) return;
+    if (!rt || !self) return;
+    if (!IsPlayingLocalGame()) {
+        pa::p2p::HandleMapsLoopStartGame(self);
+        return;
+    }
 
     char sceneBuf[64] = {};
     if (void* kSgiAot = rt->FindClass("Recreate", "StaticGameInfoAot")) {
@@ -1685,7 +1694,7 @@ void Hooked_ConnectRoomHelper_InvokeOnCreateRoomFinished(void* self, void* statu
     rt->GetField(statusObj, "status", &status);
     rt->GetField(statusObj, "roomProperty", &roomProp);
     PaLog("[PA-Hooks] ConnectRoomHelper.InvokeOnCreateRoomFinished(status=%d, roomProperty=%p)", status, roomProp);
-    if (status == 1 && roomProp == nullptr) {
+    if (status == 1 && roomProp == nullptr && !pa::p2p::IsHybridP2PEnabled()) {
         LaunchLocalRoomFromCreateRoom();
     }
 }
@@ -1736,6 +1745,7 @@ void InstallHooks() {
           (void*)&Hooked_ClientSlideOutController_SetIsReady,
           (void**)&g_orig_ClientSlideOutController_SetIsReady);
 
+    pa::p2p::InstallHooks();
     HookBridgeLaunchAnimationDone();
 
     if (void* kGate = rt->FindClass("Recreate", "HotUpdateAssemblyGate")) {

@@ -210,7 +210,7 @@ std::string SerializeOwnKartItemsLocked(bool bodies) {
         bool isBody = g_knownKartBodies.count(itemId) != 0 || (itemId.rfind("KB", 0) == 0);
         bool isComp = !isBody && (g_knownKartComps.count(itemId) != 0 ||
                                   itemId.rfind("KL", 0) == 0 || itemId.rfind("KW", 0) == 0 ||
-                                  itemId.rfind("KE", 0) == 0 || itemId.rfind("KS", 0) == 0 ||
+                                  itemId.rfind("KE", 0) == 0 || itemId.rfind("KR", 0) == 0 ||
                                   itemId.rfind("KN", 0) == 0);
         if (bodies ? !isBody : !isComp) continue;
         if (!first) out += ",";
@@ -277,6 +277,63 @@ static std::string SerializeClaimedRewardsJsonMap(const std::set<int32_t>& s) {
     return out + "}";
 }
 
+static std::string SerializeStringMapCsv(const std::map<std::string, std::string>& m) {
+    std::string out;
+    for (const auto& [k, v] : m) {
+        if (k.empty() || v.empty()) continue;
+        if (!out.empty()) out += ';';
+        out += k + '=' + v;
+    }
+    return out;
+}
+
+static std::map<std::string, std::string> ParseStringMapCsv(const char* raw) {
+    std::map<std::string, std::string> out;
+    if (!raw || !raw[0]) return out;
+    std::string s(raw);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t semi = s.find(';', pos);
+        std::string entry = (semi == std::string::npos) ? s.substr(pos) : s.substr(pos, semi - pos);
+        size_t eq = entry.find('=');
+        if (eq != std::string::npos && eq > 0 && eq + 1 < entry.size()) {
+            out[entry.substr(0, eq)] = entry.substr(eq + 1);
+        }
+        if (semi == std::string::npos) break;
+        pos = semi + 1;
+    }
+    return out;
+}
+
+static std::string SerializeIntMapCsv(const std::map<std::string, int32_t>& m) {
+    std::string out;
+    for (const auto& [k, v] : m) {
+        if (k.empty() || v <= 0) continue;
+        if (!out.empty()) out += ';';
+        out += k + '=' + std::to_string(v);
+    }
+    return out;
+}
+
+static std::map<std::string, int32_t> ParseIntMapCsv(const char* raw) {
+    std::map<std::string, int32_t> out;
+    for (const auto& [k, v] : ParseStringMapCsv(raw)) {
+        int32_t n = atoi(v.c_str());
+        if (n > 0) out[k] = n;
+    }
+    return out;
+}
+
+static int32_t TotalGeneralRpLocked() {
+    int64_t total = 0;
+    for (const auto& [id, e] : g_ownItems) {
+        if (id.rfind("CU0003@", 0) == 0 && e.quantity > 0) {
+            total += e.quantity;
+        }
+    }
+    return (total > INT32_MAX) ? INT32_MAX : static_cast<int32_t>(total);
+}
+
 void SaveMetaLocked() {
     std::string ini = IniFile();
     WritePrivateProfileStringA("Profile", "DisplayName", g_displayName.c_str(), ini.c_str());
@@ -290,6 +347,8 @@ void SaveMetaLocked() {
     WritePrivateProfileStringA("Personalization", "PlayerCardBgId", g_playerCardBgId.c_str(), ini.c_str());
     WritePrivateProfileStringA("Kart", "LastEquippedSeriesId", g_lastEquippedSeriesId.c_str(), ini.c_str());
     WritePrivateProfileStringA("Kart", "PickedResearchBody", g_pickedResearchBody.c_str(), ini.c_str());
+    WritePrivateProfileStringA("Kart", "PickedResearchComp", SerializeStringMapCsv(g_pickedResearchComp).c_str(), ini.c_str());
+    WritePrivateProfileStringA("Kart", "BodyResearchRP", SerializeIntMapCsv(g_kartBodyResearchRP).c_str(), ini.c_str());
     WritePrivateProfileStringA("KartPass", "Level", std::to_string(g_kartPassLevel).c_str(), ini.c_str());
     WritePrivateProfileStringA("KartPass", "Exp", std::to_string(g_kartPassExp).c_str(), ini.c_str());
     WritePrivateProfileStringA("KartPass", "HasPaidTicket", g_kartPassPaid ? "1" : "0", ini.c_str());
@@ -347,6 +406,12 @@ void LoadLocked() {
     g_lastEquippedSeriesId = buf;
     GetPrivateProfileStringA("Kart", "PickedResearchBody", "", buf, sizeof(buf), ini.c_str());
     g_pickedResearchBody = buf;
+    char rcBuf[4096] = {};
+    GetPrivateProfileStringA("Kart", "PickedResearchComp", "", rcBuf, sizeof(rcBuf), ini.c_str());
+    g_pickedResearchComp = ParseStringMapCsv(rcBuf);
+    rcBuf[0] = '\0';
+    GetPrivateProfileStringA("Kart", "BodyResearchRP", "", rcBuf, sizeof(rcBuf), ini.c_str());
+    g_kartBodyResearchRP = ParseIntMapCsv(rcBuf);
     g_kartPassLevel = (std::max<int32_t>)(1, (int32_t)readInt64("KartPass", "Level", 1));
     g_kartPassExp = (std::max<int32_t>)(0, (int32_t)readInt64("KartPass", "Exp", 0));
     g_kartPassPaid = readInt64("KartPass", "HasPaidTicket", 0) != 0;
@@ -1719,14 +1784,15 @@ static std::string BuildKartResearchLocked(const std::string& fakeAccountId) {
         if (bid.empty() || rp <= 0) continue;
         if (!first) bodyRpMap += ',';
         first = false;
-        bodyRpMap += ReFixGql::JsonString(bid) + ':' + std::to_string(rp);
+        bodyRpMap += ReFixGql::JsonString(bid) + ":{\"rp\":" + std::to_string(rp) + "}";
     }
-    bodyRpMap += "}";
+    bodyRpMap += '}';
     return "{\"accountId\":" + ReFixGql::JsonString(fakeAccountId) +
            ",\"pickedResearchingBody\":" + ReFixGql::JsonString(g_pickedResearchBody) +
            ",\"researchingBody\":" + ReFixGql::JsonString(bodyRpMap) +
            ",\"pickedResearchingComp\":" + ReFixGql::JsonString(compMap) +
-           ",\"researchingComp\":\"{}\",\"generalRP\":0,\"version\":" + std::to_string(ver) + "}";
+           ",\"researchingComp\":\"{}\",\"generalRP\":" + std::to_string(TotalGeneralRpLocked()) +
+           ",\"version\":" + std::to_string(ver) + "}";
 }
 
 std::string GetKartResearchJson(const std::string& fakeAccountId) {
@@ -1750,6 +1816,7 @@ std::string UpdatePickedResearchingComp(const std::string& fakeAccountId,
     for (const auto& [bid, cid] : updates) {
         if (!bid.empty() && !cid.empty()) g_pickedResearchComp[bid] = cid;
     }
+    SaveMetaLocked();
     return BuildKartResearchLocked(fakeAccountId);
 }
 
@@ -1758,6 +1825,17 @@ std::string TransferGeneralRP(const std::string& fakeAccountId, const std::strin
     LoadLocked();
     if (!bodyId.empty() && rp > 0) {
         g_kartBodyResearchRP[bodyId] += rp;
+        int32_t remaining = rp;
+        for (auto& [id, e] : g_ownItems) {
+            if (remaining <= 0) break;
+            if (id.rfind("CU0003@", 0) == 0 && e.quantity > 0) {
+                int32_t take = (std::min)(remaining, e.quantity);
+                e.quantity -= take;
+                remaining -= take;
+            }
+        }
+        SaveOwnItemsLocked();
+        SaveMetaLocked();
     }
     std::string researchJson = BuildKartResearchLocked(fakeAccountId);
     std::string financeJson = FinanceJsonLocked();
