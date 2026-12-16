@@ -1907,13 +1907,31 @@ if ($EngineType -eq "Unity") {
     $managedFolders = Get-Item -Path $managedDir -ErrorAction SilentlyContinue
 
     $cecilPath = Join-Path $BinDir "bepinex\core\Mono.Cecil.dll"
-    if (-not (Test-Path $cecilPath)) {
-        $cecilItem = Get-ChildItem -Path $BinDir -Filter "Mono.Cecil.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path -LiteralPath $cecilPath)) {
+        $cecilItem = Get-ChildItem -LiteralPath $BinDir -Filter "Mono.Cecil.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cecilItem) { $cecilPath = $cecilItem.FullName }
     }
 
-    if (Test-Path $cecilPath) {
-        try { Add-Type -Path $cecilPath -ErrorAction SilentlyContinue } catch {}
+    if ($managedFolders -and (Test-Path -LiteralPath $cecilPath)) {
+        if (-not ("Mono.Cecil.DefaultAssemblyResolver" -as [type])) {
+            try { Unblock-File -LiteralPath $cecilPath -ErrorAction SilentlyContinue } catch {}
+            try {
+                Add-Type -Path $cecilPath -ErrorAction Stop
+            } catch {
+                # Fallback to in-memory byte load: bypasses Mark-of-the-Web (Zone.Identifier) sandboxing
+                # when ReFix was extracted from a browser-downloaded zip archive.
+                try {
+                    [void][System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($cecilPath))
+                } catch {
+                    Write-Host "  [WARN] Could not load Mono.Cecil.dll from $cecilPath : $_" -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+
+    if ($managedFolders -and (-not ("Mono.Cecil.DefaultAssemblyResolver" -as [type]))) {
+        Write-Host "  [WARN] Mono.Cecil.dll could not be loaded; skipping managed assembly IL patches." -ForegroundColor Yellow
+        $managedFolders = @()
     }
 
     foreach ($mFolder in $managedFolders) {
