@@ -25,7 +25,9 @@
 #include "../include/steam/steam_api.h"
 #include "../unreal_steam_emu.h"
 #include "../steam_p2p_hook.h"
+#if REFIX_STEAM_LINK
 #include "../steam_link/steam_link.h"
+#endif
 #include "../lan_core/refix_lan_core.h"
 #include "../mods/mod_host.h"
 #include "../gc/lan_rooms.h"
@@ -416,7 +418,9 @@ void App::Refresh(const host::GameWindow& game) {
     }
     if (!game.title.empty() && game.title != gameTitle_) {
         gameTitle_ = game.title;
+#if REFIX_STEAM_LINK
         steamlink::SetLocalGameName(ToUtf8(gameTitle_));   // friends see which game you play
+#endif
     }
     // The window title names this game better than its exe ("Left 4 Dead" for left4dead.exe).
     if (!gameNamed_ && active_ && !active_->guest && !gameTitle_.empty()) {
@@ -449,6 +453,7 @@ void App::Refresh(const host::GameWindow& game) {
 
     // Steam shows these friends in ReFix (rich presence), but invite and join need their presence through the tunnel.
     std::map<uint64_t, FriendWait> waiting;
+#if REFIX_STEAM_LINK
     for (const steamlink::Friend& f : steamlink::Friends()) {
         if (!f.refix || !IsSameGame(f.appId, appId_) || FriendRow(f)) continue;
         auto it = friendWait_.find(f.steamId);
@@ -460,6 +465,7 @@ void App::Refresh(const host::GameWindow& game) {
         }
         waiting[f.steamId] = w;
     }
+#endif
     friendWait_ = std::move(waiting);
     PublishPresence();
 }

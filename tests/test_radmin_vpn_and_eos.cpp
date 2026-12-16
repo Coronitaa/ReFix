@@ -6,6 +6,7 @@
 
 #include "lan_core/refix_lan_firewall.h"
 #include "lan_core/refix_lan_transport.h"
+#include "lan_core/refix_vpn_discovery.h"
 #include "eossdk/core/lobby_model.h"
 #include "eossdk/core/eos_online.h"
 #include "eossdk/core/eos_platform.h"
@@ -246,6 +247,180 @@ void TestEosTransportAndLobbyDirectoryRadmin() {
     SetEnvironmentVariableA("REFIX_NETWORK_CUSTOMBROADCASTS", nullptr);
 }
 
+void TestIssue50EasyTierVpnClassificationAndProbing() {
+    using namespace refix_vpn;
+
+    // EasyTier / Wintun MUST be recognized as gaming Layer-3 TUN VPN (NOT penalized by "tun" keyword!)
+    auto easy = ClassifyAdapter("easytier wintun userspace tunnel", IF_TYPE_PROP_VIRTUAL);
+    assert(easy.isGamingVpn);
+    assert(easy.isLayer3TunVpn);
+    assert(!easy.isVirtual);
+    assert(easy.score > 0);
+
+    // Other supported gaming VPNs
+    auto radmin = ClassifyAdapter("radmin vpn family", IF_TYPE_ETHERNET_CSMACD);
+    assert(radmin.isGamingVpn && !radmin.isVirtual);
+
+    auto tail = ClassifyAdapter("tailscale tunnel wintun", IF_TYPE_PROP_VIRTUAL);
+    assert(tail.isGamingVpn && tail.isLayer3TunVpn && !tail.isVirtual);
+
+    auto zero = ClassifyAdapter("zerotier one [deadbeef]", IF_TYPE_ETHERNET_CSMACD);
+    assert(zero.isGamingVpn && !zero.isLayer3TunVpn && !zero.isVirtual);
+
+    // Physical LAN / Wi-Fi
+    auto eth = ClassifyAdapter("intel(r) ethernet controller i225-v", IF_TYPE_ETHERNET_CSMACD);
+    assert(!eth.isGamingVpn && !eth.isVirtual && eth.score > 0);
+
+    // Hyper-V / WSL / VMware / VirtualBox / Docker MUST remain excluded
+    for (const char* vm : {
+        "vethernet (wsl (hyper-v firewall))",
+        "vethernet (default switch)",
+        "vmware virtual ethernet adapter for vmnet8",
+        "virtualbox host-only ethernet adapter",
+        "dockernat"
+    }) {
+        auto v = ClassifyAdapter(vm, IF_TYPE_ETHERNET_CSMACD);
+        assert(v.isVirtual && !v.isGamingVpn);
+    }
+
+    // Paced subnet probing strictly bounded to /24../30 (never sweeps /16, /10, /8)
+    assert(GeneratePacedSubnetProbeSlice(0x0A000000u, 8,  0x0A000005u, 0, 64, nullptr).empty());
+    assert(GeneratePacedSubnetProbeSlice(0xAC100000u, 16, 0xAC100005u, 0, 64, nullptr).empty());
+    assert(GeneratePacedSubnetProbeSlice(0x64400000u, 10, 0x64400005u, 0, 64, nullptr).empty());
+
+    // /24 with cursor progression skipping local IP
+    uint32_t nextCur = 0;
+    const uint32_t net24 = 0x0A909000u; // 10.144.144.0/24
+    const uint32_t self24 = 0x0A909005u;
+    auto slice1 = GeneratePacedSubnetProbeSlice(net24, 24, self24, 0, 64, &nextCur);
+    assert(slice1.size() == 63); // 1..64 minus local .5
+    assert(nextCur == 64);
+    assert(std::find(slice1.begin(), slice1.end(), self24) == slice1.end());
+    assert(std::find(slice1.begin(), slice1.end(), net24) == slice1.end());
+    assert(std::find(slice1.begin(), slice1.end(), net24 | 255u) == slice1.end());
+
+    // /29 wraps cleanly across 6 usable hosts (.1 .. .6)
+    auto slice29 = GeneratePacedSubnetProbeSlice(0xC0A80100u, 29, 0xC0A80102u, 0, 64, &nextCur);
+    assert(slice29.size() == 5); // .1,.3,.4,.5,.6
+    assert(nextCur == 0);
+
+    // IsLocalHostIp must normalize any local host IP (including loopback / VM switch IPs) cleanly
+    refix::lan::LanTransport tx;
+    assert(tx.IsLocalHostIp(0x7F000001u));
+}
+
+void TestIssue61PreferredEthernetAdapterSelection() {
+    using namespace refix_vpn;
+
+    auto makeEth = [](uint32_t ip, uint32_t metric, uint32_t defMetric, uint64_t speedBps,
+                      bool isBestRoute, const char* name, const char* desc, const char* guid) {
+        AdapterSelectCandidate c;
+        c.ipHostOrder = ip;
+        c.prefixLen = 24;
+        c.ifType = IF_TYPE_ETHERNET_CSMACD;
+        c.hasGateway = (defMetric != 0xFFFFFFFFu);
+        c.isWindowsBestRoute = isBestRoute;
+        c.ipv4Metric = metric;
+        c.defaultRouteMetric = defMetric;
+        c.linkSpeedBps = speedBps;
+        c.friendlyName = name;
+        c.description = desc;
+        c.adapterGuid = guid;
+        return c;
+    };
+
+    // 1. Dual Ethernet (Issue #61): 10GbE has higher IPv4 (192.168.1.50) than 1GbE (192.168.1.5),
+    //    but Windows routes default traffic via 10GbE with lower metric. Old (ip < ip) picked 1GbE wrongly;
+    //    new selector must pick 10GbE.
+    {
+        std::vector<AdapterSelectCandidate> list = {
+            makeEth(Ipv4Host(192, 168, 1, 5),  25, 25, 1000000000ULL,  false, "Ethernet",   "Intel(R) I225-V 1GbE",   "{1111}"),
+            makeEth(Ipv4Host(192, 168, 1, 50), 15, 15, 10000000000ULL, true,  "Ethernet 2", "Marvell AQtion 10Gbase-T", "{2222}")
+        };
+        std::string reason;
+        int idx = SelectBestAdapterIndex(list, "", &reason);
+        assert(idx == 1);
+        assert(list[idx].ipHostOrder == Ipv4Host(192, 168, 1, 50));
+    }
+
+    // 2. User sets lower Windows interface/route metric on 1GbE -> Windows preferred adapter is 1GbE.
+    {
+        std::vector<AdapterSelectCandidate> list = {
+            makeEth(Ipv4Host(192, 168, 1, 5),  5,  5,  1000000000ULL,  true,  "Ethernet",   "Intel(R) I225-V 1GbE",   "{1111}"),
+            makeEth(Ipv4Host(192, 168, 1, 50), 20, 20, 10000000000ULL, false, "Ethernet 2", "Marvell AQtion 10Gbase-T", "{2222}")
+        };
+        int idx = SelectBestAdapterIndex(list);
+        assert(idx == 0);
+        assert(list[idx].ipHostOrder == Ipv4Host(192, 168, 1, 5));
+    }
+
+    // 3. Gateway-less dual Ethernet with identical metric -> faster 10GbE link speed must break the tie.
+    {
+        std::vector<AdapterSelectCandidate> list = {
+            makeEth(Ipv4Host(192, 168, 50, 2),  25, 0xFFFFFFFFu, 1000000000ULL,  false, "Ethernet",   "1GbE Port",  "{1111}"),
+            makeEth(Ipv4Host(192, 168, 50, 99), 25, 0xFFFFFFFFu, 10000000000ULL, false, "Ethernet 2", "10GbE Port", "{2222}")
+        };
+        int idx = SelectBestAdapterIndex(list);
+        assert(idx == 1);
+        assert(list[idx].ipHostOrder == Ipv4Host(192, 168, 50, 99));
+    }
+
+    // 4. Explicit adapter name / partial description / GUID / IPv4 override works regardless of Windows route.
+    {
+        std::vector<AdapterSelectCandidate> list = {
+            makeEth(Ipv4Host(192, 168, 1, 5),  25, 25, 1000000000ULL,  false, "Ethernet",   "Realtek PCIe GbE",       "{AAAA}"),
+            makeEth(Ipv4Host(192, 168, 1, 50), 15, 15, 10000000000ULL, true,  "Ethernet 2", "Marvell AQtion 10Gbase-T", "{BBBB}")
+        };
+        assert(SelectBestAdapterIndex(list, "Ethernet") == 0);
+        assert(SelectBestAdapterIndex(list, "Realtek") == 0);
+        assert(SelectBestAdapterIndex(list, "{AAAA}") == 0);
+        assert(SelectBestAdapterIndex(list, "192.168.1.5") == 0);
+        assert(SelectBestAdapterIndex(list, "Ethernet 2") == 1);
+    }
+
+    // 5. CustomBroadcasts match on gaming VPN still overrides physical Ethernet.
+    {
+        std::vector<AdapterSelectCandidate> list = {
+            makeEth(Ipv4Host(192, 168, 1, 50), 15, 15, 10000000000ULL, true, "Ethernet 2", "10GbE Port", "{2222}")
+        };
+        AdapterSelectCandidate radmin = makeEth(Ipv4Host(26, 63, 76, 10), 25, 0xFFFFFFFFu, 100000000ULL, false,
+                                                "Radmin VPN", "Famatech Radmin VPN Ethernet Adapter", "{RRRR}");
+        radmin.isGamingVpn = true;
+        radmin.matchesCustomBroadcast = true;
+        list.push_back(radmin);
+        assert(SelectBestAdapterIndex(list) == 1);
+    }
+
+    // 6. Live ResolveLocalIpv4 integrates [Overlay] PreferredAdapter via REFIX_APPDATA_OVERRIDE + REFIX_NETWORK_ADAPTER.
+    auto ifaces = EnumerateEligibleIpv4Interfaces();
+    if (!ifaces.empty()) {
+        const auto& chosen = ifaces.front();
+        if (!chosen.friendlyName.empty()) {
+            char tmpPath[MAX_PATH] = {};
+            GetTempPathA(MAX_PATH, tmpPath);
+            std::string appDataDir = std::string(tmpPath) + "refix_issue61_test_" + std::to_string(GetCurrentProcessId());
+            std::string refixDir = appDataDir + "\\ReFix";
+            CreateDirectoryA(appDataDir.c_str(), nullptr);
+            CreateDirectoryA(refixDir.c_str(), nullptr);
+            std::string iniPath = refixDir + "\\profiles.ini";
+            WritePrivateProfileStringA("Network", "PreferredAdapter", chosen.friendlyName.c_str(), iniPath.c_str());
+
+            SetEnvironmentVariableA("REFIX_APPDATA_OVERRIDE", appDataDir.c_str());
+            assert(ReadGlobalPreferredAdapter() == chosen.friendlyName);
+            assert(refix::lan::ResolveLocalIpv4() == chosen.ipHostOrder);
+
+            SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", chosen.friendlyName.c_str());
+            assert(refix::lan::ResolveLocalIpv4() == chosen.ipHostOrder);
+            SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", nullptr);
+            SetEnvironmentVariableA("REFIX_APPDATA_OVERRIDE", nullptr);
+
+            DeleteFileA(iniPath.c_str());
+            RemoveDirectoryA(refixDir.c_str());
+            RemoveDirectoryA(appDataDir.c_str());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -254,6 +429,8 @@ int main() {
     TestLanFirewallRadminAndWanBlocks();
     TestLanTransportCustomBroadcastSweepAndExchange();
     TestEosTransportAndLobbyDirectoryRadmin();
+    TestIssue50EasyTierVpnClassificationAndProbing();
+    TestIssue61PreferredEthernetAdapterSelection();
     WSACleanup();
     std::printf("[PASS] test_radmin_vpn_and_eos (all assertions passed)\n");
     return 0;

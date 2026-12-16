@@ -56,6 +56,8 @@ release/
 *.zip
 analysis/
 build_x86_lan/
+build_lan_pure/
+build_x86_lan_pure/
 
 bin/*_test_tmp/
 !src/webview2/x64/WebView2LoaderStatic.lib
@@ -63,6 +65,7 @@ bin/*_test_tmp/
 
 # Test binaries and runtime output of the games
 bin/test_*.exe
+bin/refix_style_lab.exe
 ReFix_Inventory.json
 ReFix_gc_*.log
 bin/steam_api64_test.dll

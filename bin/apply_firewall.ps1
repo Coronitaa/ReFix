@@ -28,6 +28,19 @@ if ($Mode -eq "goldberg" -and $LanPort) {
     $commands += "netsh advfirewall firewall add rule name=`"ReFix - Goldberg LAN Discovery (UDP Out)`" dir=out action=allow protocol=UDP remoteport=$LanPort enable=yes profile=any"
 }
 
+foreach ($rule in @(
+    @{ Name = "ReFix - LAN Core Discovery"; Ports = "47584-47599" },
+    @{ Name = "ReFix - EOS LAN Discovery";  Ports = "47610-47615" },
+    @{ Name = "ReFix - Overlay Presence";   Ports = "47690-47698" }
+)) {
+    $n = $rule.Name
+    $p = $rule.Ports
+    $commands += "netsh advfirewall firewall delete rule name=`"$n (UDP In)`" >nul 2>&1"
+    $commands += "netsh advfirewall firewall delete rule name=`"$n (UDP Out)`" >nul 2>&1"
+    $commands += "netsh advfirewall firewall add rule name=`"$n (UDP In)`" dir=in action=allow protocol=UDP localport=$p enable=yes profile=any"
+    $commands += "netsh advfirewall firewall add rule name=`"$n (UDP Out)`" dir=out action=allow protocol=UDP remoteport=$p enable=yes profile=any"
+}
+
 if ($commands.Count -eq 0) { exit 0 }
 
 if ($isAdmin) {

@@ -8,7 +8,7 @@
 
 param(
     [string]$OutDir = "",
-    [string]$Version = "2.7.0"
+    [string]$Version = "2.7.4"
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,7 +88,8 @@ ReFix $Version - LAN / Online
 3. Choose the mode:
    [1] ReFix Mixed (LAN + Online)    - plays on the local network, Steam not needed. With Steam installed,
        the Steam button in the overlay's top bar adds your Steam friends to the same rooms (optional).
-   [2] ReFix Offline LAN             - the LAN version of the previous release (2.3.2): local network only.
+   [2] ReFix Offline LAN             - local network only (no Steam client or Steam Online Services),
+       with full overlay, per-profile Cloud Sync, BLU, and Photon/EOS/Steam LAN protocols.
    [3] ReFix Online Legacy via Steam - the Online version of the previous release (2.3.2): uses the Steam client.
 4. Launch the game with its own .exe (or a shortcut to that .exe).
    steam:// shortcuts start the game through Steam, without ReFix LAN.

@@ -199,6 +199,7 @@ void App::DrawOverlay(ImVec2 viewport) {
     DrawSteamConfirm();
     DrawEditorModal();
     DrawSyncConflictModal();
+    DrawSyncCompareModal();
     DrawCloudImportModal();
     DrawPurchaseModal(viewport);
     if (!inviteOnly_) DrawWebModal(viewport);
@@ -347,6 +348,10 @@ void App::DrawCommunity(ImVec2 pos, float width) {
 }
 
 int App::DrawWaitingFriends(float width) {
+#if !REFIX_STEAM_LINK
+    (void)width;
+    return 0;
+#else
     if (friendWait_.empty()) return 0;
     const std::string filter = Lower(filter_);
     std::vector<steamlink::Friend> friends = steamlink::Friends();
@@ -359,16 +364,25 @@ int App::DrawWaitingFriends(float width) {
     ui::SectionLabel(i18n::T("Steam friends in this game", "Amigos de Steam en este juego"), (int)friends.size());
     for (const auto& fr : friends) DrawFriendRow(fr, width);
     return (int)friends.size();
+#endif
 }
 
 void App::DrawPlayers(ImVec2 pos, ImVec2 size, bool pickerStyle) {
     auto isLanPlayer = [](const PlayerRow& r) {
+#if REFIX_STEAM_LINK
         if (steamlink::IsVirtual(r.p.ip)) return false;
         if (steamlink::IsBridgePort(r.p.port)) return false;
+#else
+        (void)r;
+#endif
         return true;
     };
     const size_t lanCount = std::count_if(rows_.begin(), rows_.end(), [&](const PlayerRow& r) {
+#if REFIX_STEAM_LINK
         return (r.sameGame || isLanPlayer(r)) && !steamlink::IsBridgePort(r.p.port);
+#else
+        return r.sameGame || isLanPlayer(r);
+#endif
     });
 
     if (pickerStyle) {

@@ -11,9 +11,11 @@
 // Everything else is plain unicast to the endpoint a peer announced.
 #pragma once
 #include "../core/refix_common.h"
+#include "../../lan_core/refix_vpn_discovery.h"
 #include <atomic>
 #include <thread>
 #include <functional>
+#include <mutex>
 
 namespace refix {
 
@@ -71,6 +73,14 @@ private:
     uint32_t          m_groupAddr = 0;
     uint16_t          m_groupPort = 0;
     std::vector<Endpoint> m_extraBroadcasts;
+
+    void RefreshDiscoveryStateLocked();
+    std::mutex m_discoveryMutex;
+    std::vector<refix_vpn::EligibleInterface> m_eligibleInterfaces;
+    std::vector<refix_vpn::SubnetProbeTarget> m_vpnSubnetProbes;
+    std::vector<uint32_t> m_vpnDirectPeers;
+    std::vector<Endpoint> m_knownPeers;
+    uint64_t m_lastDiscoveryRefreshMs = 0;
 };
 
 } // namespace refix

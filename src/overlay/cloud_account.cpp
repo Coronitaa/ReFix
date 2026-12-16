@@ -695,7 +695,7 @@ void SignInAsync(Provider p) {
         Account a;
         if (ok && FetchAccount(p, a)) StoreAccount(p, a);
         if (ok) {
-            sync::SetFolder(Choice(p));
+            sync::SetFolder(Choice(p), false);
             sync::SyncAllProfilesFromCloud();
         }
         {

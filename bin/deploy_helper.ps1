@@ -117,16 +117,17 @@ if (-not $ExeDir) { $ExeDir  = $TargetDir }
 
 # ReFix products, each with its own binaries:
 #   bin\lan\          ReFix Mixed (LAN + Online): the LAN emulator (no Steam client needed) with optional Steam online services
-#   bin\lan_offline\  ReFix Offline LAN: the LAN build of the previous release, LAN only (OnlineMode "lanoffline")
+#   bin\lan_offline\  ReFix LAN (No Steam): latest LAN emulator + overlay + protocols + Cloud Sync, zero Steam Online Services
 #   bin\online\       ReFix Online Legacy: steam_api64.dll / winmm.dll / EOSSDK / x86\steam_api.dll via the Steam client
 # No fallback to bin\ itself: deploying one product's DLL for the other would silently break the game.
-# Offline LAN deploys exactly like ReFix LAN from here on (same files, same ReFix.ini), only from its own folder.
+# ReFix LAN deploys from its own folder (bin\lan_offline), keeps InternetAccess = allow, and omits Steam online helpers.
 $lanProduct = "lan"
-if ($OnlineMode -eq "lanoffline") { $lanProduct = "lan_offline"; $OnlineMode = "goldberg" }
+if ($OnlineMode -eq "lanoffline" -or $OnlineMode -eq "lan_offline") { $lanProduct = "lan_offline"; $OnlineMode = "goldberg" }
+if ($lanProduct -eq "lan_offline" -and $OverlayMode -eq "steam") { $OverlayMode = "none" }
 $productName = if ($OnlineMode -in @("goldberg", "offline", "lan", "mixed")) { $lanProduct } else { "online" }
 $ProductBinDir = Join-Path $BinDir $productName
 if (-not (Test-Path -LiteralPath (Join-Path $ProductBinDir "steam_api64.dll"))) {
-    $buildHint = if ($productName -eq "lan") { "build.bat" } elseif ($productName -eq "lan_offline") { "copy bin\lan from the previous release" } else { "build_online.bat" }
+    $buildHint = if ($productName -in @("lan", "lan_offline")) { "build.bat" } else { "build_online.bat" }
     Write-Host "[ERROR] ReFix $productName binaries not found in $ProductBinDir (run $buildHint)" -ForegroundColor Red
     exit 1
 }
@@ -420,6 +421,8 @@ function Generate-UNAE-ReFixIni {
     }
 
     $customBroadcasts = & $Pick "Network" "CustomBroadcasts" $P.CustomBroadcasts
+    $localIp = & $Pick "Network" "LocalIP" ""
+    $networkAdapter = & $Pick "Network" "NetworkAdapter" ""
 
     $modsEnabled = & $Pick "Mods" "Enabled" "true"
     $modsDevMode = & $Pick "Mods" "DevMode" "false"
@@ -461,6 +464,10 @@ LanProbeTimeoutMs = 2500
 
 ; Extra broadcast addresses for VPNs (Radmin, Hamachi, ZeroTier), comma separated
 CustomBroadcasts = $customBroadcasts
+
+; Optional local IPv4 or Windows adapter name override (leave empty to follow Windows preferred adapter)
+LocalIP = $localIp
+NetworkAdapter = $networkAdapter
 
 ; Detailed network decisions in ReFix.log (diagnostics only)
 VerboseArbitrationLog = false
@@ -1309,15 +1316,20 @@ switch ($OnlineMode) {
                 # takes it for the game's DLL.
                 $hostSrc = Join-Path $ProductBinDir "refix_steamhost64.exe"
                 $linkSrc = Join-Path $BinDir "valve\steam_api64.dll"
-                if ((Test-Path -LiteralPath $hostSrc) -and (Test-Path -LiteralPath $linkSrc)) {
+                if ($lanProduct -eq "lan" -and (Test-Path -LiteralPath $hostSrc) -and (Test-Path -LiteralPath $linkSrc)) {
                     Copy-Item -LiteralPath $linkSrc -Destination (Join-Path $dir "refix_steamlink64.dll") -Force -ErrorAction SilentlyContinue
                     Copy-Item -LiteralPath $hostSrc -Destination (Join-Path $dir "refix_steamhost64.exe") -Force -ErrorAction SilentlyContinue
+                } else {
+                    foreach ($staleSteam in @("refix_steamlink64.dll", "refix_steamhost64.exe")) {
+                        $stalePath = Join-Path $dir $staleSteam
+                        if (Test-Path -LiteralPath $stalePath) { Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue }
+                    }
                 }
                 # Photon Fusion Shared-mode server (ReFix\FusionShared), which the LAN emulator starts next to the game.
-                # The LAN build does not carry its own copy: it is the same companion the Online product ships.
+                # Available for both ReFix Mixed (lan) and ReFix LAN (lan_offline).
                 $fusionSrc = Join-Path $BinDir "online\ReFix"
                 if (-not $script:usesFusion) { Remove-UnusedFusionServer $ExeDir }
-                elseif ($lanProduct -eq "lan" -and -not $script:fusionDeployed -and (Test-Path -LiteralPath $fusionSrc)) {
+                elseif ($lanProduct -in @("lan", "lan_offline") -and -not $script:fusionDeployed -and (Test-Path -LiteralPath $fusionSrc)) {
                     $script:fusionDeployed = $true
                     try {
                         Copy-Item -LiteralPath $fusionSrc -Destination $ExeDir -Recurse -Force -ErrorAction Stop
@@ -1363,13 +1375,18 @@ switch ($OnlineMode) {
                         Copy-Item -LiteralPath $lanDll32 -Destination $steamPath32 -Force -ErrorAction Stop
                         Write-Host "  [OK] Deployed ReFix LAN x86 steam_api.dll to $dir32" -ForegroundColor Green
                         $hostSrc32 = Join-Path $ProductBinDir "x86\refix_steamhost.exe"
-                        if (Test-Path -LiteralPath $hostSrc32) {
+                        if ($lanProduct -eq "lan" -and (Test-Path -LiteralPath $hostSrc32)) {
                             Copy-Item -LiteralPath $hostSrc32 -Destination (Join-Path $dir32 "refix_steamhost.exe") -Force -ErrorAction SilentlyContinue
                             # Steam online services need a current Valve steam_api.dll (flat networking API); the
                             # game's own copy can be years older (CS:GO 2018 ships SDK 1.40, which lacks it).
                             $linkSrc32 = Join-Path $BinDir "valve\steam_api.dll"
                             if (Test-Path -LiteralPath $linkSrc32) {
                                 Copy-Item -LiteralPath $linkSrc32 -Destination (Join-Path $dir32 "refix_steamlink.dll") -Force -ErrorAction SilentlyContinue
+                            }
+                        } else {
+                            foreach ($staleSteam32 in @("refix_steamlink.dll", "refix_steamhost.exe")) {
+                                $stalePath32 = Join-Path $dir32 $staleSteam32
+                                if (Test-Path -LiteralPath $stalePath32) { Remove-Item -LiteralPath $stalePath32 -Force -ErrorAction SilentlyContinue }
                             }
                         }
                     } elseif (Test-Path -LiteralPath $goldbergDll32) {

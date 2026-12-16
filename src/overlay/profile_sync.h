@@ -48,6 +48,42 @@ public:
 };
 std::unique_ptr<ISyncTarget> MakeFolderTarget(const std::wstring& folder);
 
+struct DataSnapshotSummary {
+    uint64_t totalBytes = 0;
+    uint64_t savedAt = 0;         // FILETIME ticks (0 when unknown)
+    uint64_t playtimeSeconds = 0;
+    int totalFiles = 0;
+    int totalSaves = 0;
+    int currentGameSaves = 0;
+    int totalAchievements = 0;
+    int currentGameAchievements = 0;
+    int statsCount = 0;
+    int otherDataCount = 0;
+};
+
+struct SyncDiffDetails {
+    bool identical = false;
+    int filesOnlyLocal = 0;
+    int filesOnlyCloud = 0;
+    int filesModified = 0;
+    int filesSame = 0;
+    std::vector<std::string> changedPaths; // e.g. "[M] Stats/2141730/stats.ini", capped
+};
+
+struct CompareReport {
+    bool active = false;
+    bool loading = false;
+    bool cloudExists = false;
+    std::string error;
+    std::wstring profileId;
+    std::wstring profileName;
+    uint64_t steamId = 0;
+    std::wstring destination;
+    DataSnapshotSummary local;
+    DataSnapshotSummary cloud;
+    SyncDiffDetails diff;
+};
+
 struct ConflictInfo {
     bool active = false;
     std::wstring profileId;
@@ -55,6 +91,9 @@ struct ConflictInfo {
     uint64_t steamId = 0;
     size_t localFiles = 0;
     size_t cloudFiles = 0;
+    DataSnapshotSummary localSummary;
+    DataSnapshotSummary cloudSummary;
+    SyncDiffDetails diff;
 };
 
 bool HasConflict();
@@ -63,6 +102,16 @@ void ResolveConflictUseCloud();
 void ResolveConflictUseLocal();
 void ResolveConflictKeepBoth();
 void SyncAllProfilesFromCloud();
+
+// On-demand comparison between the active profile's local data and the cloud package.
+void StartCompareActiveProfile();
+bool CompareProfileNow(const Profile& p, CompareReport& out);
+bool HasCompareModal();
+CompareReport GetCompareReport();
+void DismissCompareModal();
+void ApplyCompareUseCloud();
+void ApplyCompareUseLocal();
+void ApplyCompareKeepBoth();
 
 // Package format (no I/O).
 using FileList = std::vector<std::pair<std::string, std::vector<uint8_t>>>;   // UTF-8 path with '/', bytes
@@ -81,6 +130,8 @@ struct CloudProfileItem {
     std::wstring file;
     std::wstring name;
     uint64_t steamId = 0;
+    std::wstring originalProfileId;
+    bool isSteamProfile = false;
     std::wstring originGameKey;
     std::wstring originGameName;
     std::vector<GameUse> games;
@@ -105,6 +156,9 @@ struct CloudProfileItem {
     bool hasLocalMatch = false;
     std::wstring localProfileId;
     uint64_t localSavedAt = 0;       // FILETIME ticks
+    DataSnapshotSummary localSummary;
+    DataSnapshotSummary cloudSummary;
+    SyncDiffDetails diff;
     CloudImportAction action = CloudImportAction::ImportNew;
 };
 
@@ -113,6 +167,7 @@ std::vector<CloudProfileItem>& GetCloudImportItems();
 void ConfirmCloudImport(const std::vector<CloudProfileItem>& items);
 void DismissCloudImport();
 void CheckCloudForProfiles();
+void CheckCloudForProfilesSync();
 
 struct CloudFolder {
     std::wstring label;           // "OneDrive", "Google Drive", "Dropbox"
@@ -122,7 +177,7 @@ std::vector<CloudFolder> CloudFolders();         // the ones installed on this P
 constexpr const wchar_t* kLocalOnly = L"-";     // SetFolder value: keep profiles on this PC only
 std::wstring ChosenFolder();                     // player's choice, "" = automatic, kLocalOnly = none
 std::wstring EffectiveFolder();                  // choice, else first cloud folder + \ReFix Sync, else ""
-void SetFolder(const std::wstring& folder);      // "" = automatic
+void SetFolder(const std::wstring& folder, bool checkCloud = true);      // "" = automatic
 bool AutoSync();                                 // upload soon after the game saves (5 min cooldown)
 void SetAutoSync(bool on);
 bool SyncLocalProfiles();

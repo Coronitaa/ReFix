@@ -11,7 +11,9 @@
 #include "overlay_text.h"
 #include "overlay_sound.h"
 #include "profile_sync.h"
+#if REFIX_STEAM_LINK
 #include "../steam_link/steam_link.h"
+#endif
 #include "../mods/mod_host.h"
 
 #include <algorithm>
@@ -26,8 +28,9 @@ constexpr float kRowH = 54.0f;
 constexpr float kAvatarR = 17.0f;
 constexpr float kPi = 3.14159265f;
 
-using steamlink::State;
 using i18n::T;
+#if REFIX_STEAM_LINK
+using steamlink::State;
 
 bool SteamInstalled() {   // registry lookup once per process, not every frame
     static const bool installed = steamlink::SteamInstalled();
@@ -117,6 +120,7 @@ ui::AvatarRef FriendAvatar(const steamlink::Friend& f) {
         a.texture = host::Texture(key, [&](image::Rgba& out) { out = std::move(img); return true; });
     return a;
 }
+#endif // REFIX_STEAM_LINK
 
 // --- sync ring --------------------------------------------------------------------------------------------
 ImU32 SyncColor(sync::State s) {
@@ -169,6 +173,7 @@ std::string SyncTooltip(const sync::Status& s) {
     return t + "\n" + T("Click to sync now.", "Haz clic para sincronizar ahora.");
 }
 
+#if REFIX_STEAM_LINK
 void Bullet(const char* text, ImU32 col = ui::color::Muted) {
     ImGui::PushTextWrapPos(0.0f);
     ui::TextColored(ui::color::Accent, "\xE2\x80\xA2");
@@ -176,15 +181,24 @@ void Bullet(const char* text, ImU32 col = ui::color::Muted) {
     ui::TextColored(col, text);
     ImGui::PopTextWrapPos();
 }
+#endif
 
 } // namespace
 
 bool App::SteamPanelVisible() const {
+#if REFIX_STEAM_LINK
     return SteamInstalled() && steamlink::GetState() != State::Off;
+#else
+    return false;
+#endif
 }
 
 // Top bar: Steam mark, "Steam" and the state; the dot pulses while connecting. Returns the new left edge.
 float App::DrawSteamButton(float right, float cy) {
+#if !REFIX_STEAM_LINK
+    (void)cy;
+    return right;
+#else
     if (!SteamInstalled()) return right;
     const State st = steamlink::GetState();
     const ui::Fonts& f = ui::F();
@@ -214,9 +228,14 @@ float App::DrawSteamButton(float right, float cy) {
     dl->AddCircleFilled(ImVec2(p1.x - ui::S(14), cy), dotR, col, 16);
     if (st == State::Online) dl->AddCircle(ImVec2(p1.x - ui::S(14), cy), ui::S(4.5f) + ui::S(3) * Pulse(2.0f), ui::Fade(col, 0.35f), 16);
     return p0.x;
+#endif
 }
 
 void App::DrawSteamConfirm() {
+#if !REFIX_STEAM_LINK
+    steamConfirm_ = false;
+    return;
+#else
     if (!steamConfirm_) return;
     if (!ui::BeginCenteredModal("##steamconfirm", 540)) return;
     const State st = steamlink::GetState();
@@ -289,6 +308,7 @@ void App::DrawSteamConfirm() {
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndPopup();
+#endif
 }
 
 // Top bar, next to the profile: the profile's sync state as a ring around a Steam mark (Steam profiles) or a
@@ -315,7 +335,11 @@ float App::DrawSyncButton(float right, float cy) {
     } else {
         dl->AddCircle(c, r - ui::S(2), col, 32, ui::S(3));
     }
+#if REFIX_STEAM_LINK
     const bool steamProfile = active_ && profiles::IsSteamProfile(*active_);
+#else
+    const bool steamProfile = false;
+#endif
     const bool grey = s.state == sync::State::Unavailable;
     if (steamProfile) {
         ui::DrawSteamLogo(dl, c, r - ui::S(7), grey ? ui::color::Muted : IM_COL32(240, 244, 248, 255), ui::color::SteamBlue);
@@ -332,6 +356,7 @@ float App::DrawSyncButton(float right, float cy) {
     return right - d;
 }
 
+#if REFIX_STEAM_LINK
 const PlayerRow* App::FriendRow(const steamlink::Friend& fr) const {
     if (!fr.refix) return nullptr;
     for (const PlayerRow& r : rows_) {
@@ -755,5 +780,8 @@ void App::DrawFriends(ImVec2 pos, ImVec2 size) {
     ImGui::EndChild();
     ui::EndCard();
 }
+#else
+void App::DrawFriends(ImVec2, ImVec2) {}
+#endif // REFIX_STEAM_LINK
 
 } // namespace refix::overlay

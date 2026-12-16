@@ -7,7 +7,9 @@
 #include "overlay_theme.h"
 #include "presence_net.h"
 #include "profile_store.h"
+#if REFIX_STEAM_LINK
 #include "../steam_link/steam_link.h"
+#endif
 
 #include <windows.h>
 #include <deque>
@@ -250,10 +252,12 @@ private:
     std::string syncError_;
     bool steamConfirm_ = false;
     void DrawFriends(ImVec2 pos, ImVec2 size);
+#if REFIX_STEAM_LINK
     void DrawFriendRow(const steamlink::Friend& fr, float width);
     std::vector<const PlayerRow*> LinkedProfilesFor(const steamlink::Friend& fr) const;
     void DrawLinkedProfileRow(const steamlink::Friend* fr, const PlayerRow& row, float width, bool isSubList);
     const PlayerRow* FriendRow(const steamlink::Friend& fr) const;   // its tunnel presence, if any
+#endif
     int DrawWaitingFriends(float width);   // invite picker: ReFix friends in this game not reached yet
     void DrawAchievementToast(ImDrawList* dl, const Toast& t, ImVec2 p0, ImVec2 p1, float alpha);
     ImTextureID AchievementIcon(const ach::Entry& e);
@@ -261,6 +265,7 @@ private:
     void DrawSwitchConfirm();
     void DrawDeleteConfirm();
     void DrawSyncConflictModal();
+    void DrawSyncCompareModal();
     void DrawCloudImportModal();
     void DrawLanguageSwitch(ImVec2 rightEdgeCenter);
     void DrawEditorModal();

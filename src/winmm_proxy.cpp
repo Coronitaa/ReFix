@@ -724,6 +724,9 @@ static void LoadAndApplyConfig() {
     GetPrivateProfileStringA("Network", "LocalIP", "", buf, sizeof(buf), iniPath.c_str());
     if (buf[0] != '\0') SetEnvironmentVariableA("REFIX_LOCAL_IP", buf);
 
+    GetPrivateProfileStringA("Network", "NetworkAdapter", "", buf, sizeof(buf), iniPath.c_str());
+    if (buf[0] != '\0') SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", buf);
+
     // --- LIVE GOLDBERG SYNCHRONIZATION ---
     // If running in Goldberg LAN mode, dynamically synchronize ReFix.ini values to steam_settings/
     if (_stricmp(mode, "goldberg") == 0 || _stricmp(mode, "offline") == 0 || _stricmp(mode, "lan") == 0) {

@@ -5364,7 +5364,10 @@ static bool IsHelperOrToolProcess() {
     if (GetModuleFileNameA(NULL, exePath, MAX_PATH) > 0) {
         std::string s(exePath);
         for (char& c : s) c = (char)::tolower((unsigned char)c);
-        if (s.find("refix_steamhost") != std::string::npos ||
+        if (
+#if REFIX_STEAM_LINK
+            s.find("refix_steamhost") != std::string::npos ||
+#endif
             s.find("gamelaunchhelper") != std::string::npos ||
             s.find("refixmod") != std::string::npos ||
             s.find("refixfusionshared") != std::string::npos ||
@@ -5522,7 +5525,12 @@ static bool TryHandleSteamUriW(const wchar_t* file) {
         g_pendingSteamUriEvents.push_back({ 337, 0, 0, utf8 });
         return true;
     }
+#if !REFIX_STEAM_LINK
+    ReFixLog("[ShellExecute] Blocked steam:// URI in ReFix LAN: %ls", file);
+    return true;
+#else
     return false;
+#endif
 }
 
 static bool TryHandleSteamUriA(const char* file) {

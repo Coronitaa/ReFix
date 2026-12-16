@@ -1,9 +1,9 @@
 // Profile sync: what goes into a profile's package, when it is taken and when it is uploaded (profile_sync.h).
 //
-// Package layout: "Profile/<path>" = the profile folder (Cloud, Stats, Inventory, avatar; profile.ini stays per
-// PC), "Saves/<label>/<path>" = each save folder the profile owns, live or stashed. A package is taken at game
-// start when it differs from what this PC last synced and this PC has not changed since (or, when both
-// changed, when it is the newer one); whatever it replaces is kept in %APPDATA%\ReFix\SyncBackups first.
+// Package layout: "Profile/<path>" = the profile folder (Cloud, Stats, Inventory, Data, avatar; profile.ini stays
+// per PC), "Saves/<label>/<path>" = each save folder the profile owns, live or stashed. A package is taken at
+// game start when it differs from what this PC last synced and this PC has not changed since; whatever it
+// replaces is kept in %APPDATA%\ReFix\SyncBackups first.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -22,6 +22,8 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -39,6 +41,7 @@ constexpr DWORD kShutdownWaitMs = 15000;
 constexpr ULONGLONG kAutoSyncQuietMs = 5000;        // the game's save has finished writing
 constexpr ULONGLONG kAutoSyncCooldownMs = 300000;   // at most one autosync upload every 5 minutes
 constexpr int kBackupsKept = 3;
+constexpr size_t kMaxDiffPaths = 24;
 
 std::mutex g_mu;                 // everything below
 std::optional<Profile> g_profile;
@@ -60,20 +63,47 @@ uint8_t g_conflictRemoteHash[32] = {};
 uint8_t g_conflictLocalHash[32] = {};
 std::string g_conflictRemoteTag;
 
+std::mutex g_compareMu;
+CompareReport g_compareReport;
+Profile g_compareProfile;
+FileList g_compareCloudFiles;
+uint8_t g_compareRemoteHash[32] = {};
+std::string g_compareRemoteTag;
+std::atomic<uint64_t> g_compareSerial{ 0 };
+
 std::wstring Ini() { return profiles::RootDir() + L"\\profiles.ini"; }
 std::wstring StateIni() { return profiles::RootDir() + L"\\sync.ini"; }
 
 std::wstring Hex(const uint8_t* b, size_t n) {
     static const wchar_t* d = L"0123456789abcdef";
     std::wstring s;
+    s.reserve(n * 2);
     for (size_t i = 0; i < n; ++i) { s += d[b[i] >> 4]; s += d[b[i] & 15]; }
     return s;
+}
+
+bool HexToBytes32(const std::string& hex, uint8_t out[32]) {
+    if (hex.size() != 64) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        out[i] = (uint8_t)strtoul(hex.substr(i * 2, 2).c_str(), nullptr, 16);
+    }
+    return true;
 }
 
 bool Syncs(const Profile& p) { return !p.guest && (profiles::IsSteamProfile(p) || SyncLocalProfiles()); }
 
 std::wstring PackageName(const Profile& p) {
     return profiles::IsSteamProfile(p) ? L"steam_" + std::to_wstring(p.steamId) + L".rfxp" : L"local_" + p.id + L".rfxp";
+}
+
+bool IsActiveProfileId(const std::wstring& id) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_profile && g_profile->id == id;
+}
+
+bool IsValidProfileIdHex(const std::wstring& id) {
+    if (id.size() != 8) return false;
+    return std::all_of(id.begin(), id.end(), [](wchar_t c) { return iswxdigit(c) != 0; });
 }
 
 // --- files of a profile ------------------------------------------------------------------------------------
@@ -111,6 +141,25 @@ bool IsVolatileSyncEntry(const std::wstring& n, bool isDir) {
     return false;
 }
 
+std::string NormalizeEntryPath(std::string p) {
+    std::replace(p.begin(), p.end(), '\\', '/');
+    return p;
+}
+
+bool IsVolatileSyncPath(const std::string& path) {
+    if (path.rfind("Meta/", 0) == 0) return true;
+    size_t start = 0;
+    while (start < path.size()) {
+        const size_t slash = path.find_first_of("/\\", start);
+        const bool isDir = (slash != std::string::npos);
+        const std::string part = isDir ? path.substr(start, slash - start) : path.substr(start);
+        if (!part.empty() && IsVolatileSyncEntry(FromUtf8(part), isDir)) return true;
+        if (!isDir) break;
+        start = slash + 1;
+    }
+    return false;
+}
+
 void Walk(const std::wstring& dir, const std::string& prefix, std::vector<Entry>& out) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
@@ -133,6 +182,11 @@ void Walk(const std::wstring& dir, const std::string& prefix, std::vector<Entry>
 }
 
 std::vector<Entry> Collect(const Profile& p) {
+    // Ensure in-memory stats/achievements and Unity PlayerPrefs for the running profile hit disk first.
+    if (IsActiveProfileId(p.id)) {
+        ach::Flush();
+        saves::UnityPrefSave();
+    }
     saves::ScopedBypass fsBypass;
     std::vector<Entry> out;
     const std::wstring dir = profiles::ProfileDir(p.id);
@@ -173,7 +227,12 @@ std::vector<Entry> Collect(const Profile& p) {
     return out;
 }
 
-bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out);
+bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary);   // shared read: works while the game has the file open
+    if (!f) return false;
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
+}
 
 void StateHash(const std::vector<Entry>& files, uint8_t out[32]) {
     saves::ScopedBypass fsBypass;
@@ -194,11 +253,39 @@ void StateHash(const std::vector<Entry>& files, uint8_t out[32]) {
     crypto_blake2b_final(&ctx, out);
 }
 
-bool ReadAll(const std::wstring& path, std::vector<uint8_t>& out) {
-    std::ifstream f(path, std::ios::binary);   // shared read: works while the game has the file open
-    if (!f) return false;
-    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-    return true;
+void StateHashFromFileList(const FileList& files, uint8_t out[32]) {
+    struct Item {
+        std::string name;
+        const std::vector<uint8_t>* bytes;
+    };
+    std::vector<Item> items;
+    items.reserve(files.size());
+    for (const auto& [rawName, data] : files) {
+        std::string norm = NormalizeEntryPath(rawName);
+        if (IsVolatileSyncPath(norm)) continue;
+        items.push_back({ std::move(norm), &data });
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.name < b.name; });
+    items.erase(std::unique(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.name == b.name; }), items.end());
+
+    crypto_blake2b_ctx ctx;
+    crypto_blake2b_general_init(&ctx, 32, nullptr, 0);
+    for (const Item& it : items) {
+        const uint64_t sz = it.bytes->size();
+        crypto_blake2b_update(&ctx, (const uint8_t*)it.name.data(), it.name.size() + 1);
+        crypto_blake2b_update(&ctx, (const uint8_t*)&sz, sizeof(sz));
+        uint8_t fh[32] = {};
+        crypto_blake2b_general(fh, 32, nullptr, 0, it.bytes->data(), it.bytes->size());
+        crypto_blake2b_update(&ctx, fh, sizeof(fh));
+    }
+    crypto_blake2b_final(&ctx, out);
+}
+
+bool HashesEquivalent(const uint8_t localHash[32], const uint8_t remoteHeaderHash[32], const FileList& remoteFiles) {
+    if (memcmp(localHash, remoteHeaderHash, 32) == 0) return true;
+    uint8_t contentHash[32] = {};
+    StateHashFromFileList(remoteFiles, contentHash);
+    return memcmp(localHash, contentHash, 32) == 0;
 }
 
 // A package entry may only land inside its folder: no "..", no drive or root, no stream names.
@@ -253,6 +340,7 @@ std::string LastRemoteTag(const Profile& p) {
 
 void SetRemoteTag(const Profile& p, const std::string& tag) {
     const std::wstring ini = StateIni();
+    EnsureParents(ini);
     const std::wstring wtag = FromUtf8(tag);
     WritePrivateProfileStringW(p.id.c_str(), L"LastRemoteTag", wtag.empty() ? nullptr : wtag.c_str(), ini.c_str());
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, ini.c_str());
@@ -263,6 +351,7 @@ void SetSyncHashes(const Profile& p, const uint8_t localHash[32], const uint8_t 
     GetSystemTimeAsFileTime(&ft);
     const uint64_t now = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     const std::wstring ini = StateIni();
+    EnsureParents(ini);
     WritePrivateProfileStringW(p.id.c_str(), L"LastHash", Hex(localHash, 32).c_str(), ini.c_str());
     WritePrivateProfileStringW(p.id.c_str(), L"LastRemoteHash", Hex(remoteHash, 32).c_str(), ini.c_str());
     WritePrivateProfileStringW(p.id.c_str(), L"LastSync", std::to_wstring(now).c_str(), ini.c_str());
@@ -297,11 +386,17 @@ void SetState(State s, const std::string& error = {}) {
     g_status.destination = Destination();
 }
 
-bool BuildPackage(const Profile& p, const std::vector<Entry>& files, const uint8_t hash[32], std::vector<uint8_t>& pkg) {
+bool BuildPackage(const Profile& p, const std::vector<Entry>& files, uint8_t outActualHash[32], std::vector<uint8_t>& pkg) {
     saves::ScopedBypass fsBypass;
     FileList list;
     const std::string name = ToUtf8(p.name);   // for "Import": the new profile takes this name
     list.emplace_back("Meta/name.txt", std::vector<uint8_t>(name.begin(), name.end()));
+    const std::string profId = ToUtf8(p.id);
+    list.emplace_back("Meta/profile_id.txt", std::vector<uint8_t>(profId.begin(), profId.end()));
+    const std::string profSid = std::to_string(p.steamId);
+    list.emplace_back("Meta/profile_steam_id.txt", std::vector<uint8_t>(profSid.begin(), profSid.end()));
+    const std::string isSteamStr = profiles::IsSteamProfile(p) ? "1" : "0";
+    list.emplace_back("Meta/is_steam_profile.txt", std::vector<uint8_t>(isSteamStr.begin(), isSteamStr.end()));
     const std::string orig = ToUtf8(p.originGame);
     list.emplace_back("Meta/origin_game.txt", std::vector<uint8_t>(orig.begin(), orig.end()));
     std::string gamesStr;
@@ -325,7 +420,8 @@ bool BuildPackage(const Profile& p, const std::vector<Entry>& files, const uint8
         }
         list.emplace_back(e.name, std::move(data));
     }
-    return Pack(list, profiles::IsSteamProfile(p) ? p.steamId : 0, hash, pkg);
+    StateHashFromFileList(list, outActualHash);
+    return Pack(list, profiles::IsSteamProfile(p) ? p.steamId : 0, outActualHash, pkg);
 }
 
 void Backup(const Profile& p, const std::vector<Entry>& files, const uint8_t hash[32]) {
@@ -333,7 +429,9 @@ void Backup(const Profile& p, const std::vector<Entry>& files, const uint8_t has
     const std::wstring dir = profiles::RootDir() + L"\\SyncBackups\\" + p.id;
     EnsureParents(dir + L"\\x");
     std::vector<uint8_t> pkg;
-    if (!BuildPackage(p, files, hash, pkg)) return;
+    uint8_t actualHash[32] = {};
+    memcpy(actualHash, hash, 32);
+    if (!BuildPackage(p, files, actualHash, pkg)) return;
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     const std::wstring file = dir + L"\\" + std::to_wstring(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + L".rfxp";
@@ -344,13 +442,17 @@ void Backup(const Profile& p, const std::vector<Entry>& files, const uint8_t has
     for (size_t i = kBackupsKept; i < old.size(); ++i) DeleteFileW(old[i].path.c_str());
 }
 
+void ApplyProfileMetaFromFiles(const Profile& p, const FileList& files, bool hasAvatar);
+
 // Writes a package's files over the profile's canonical stash (SaveSwap redirects live paths here).
 bool Apply(const Profile& p, const FileList& files) {
     saves::ScopedBypass fsBypass;
     for (const auto& f : files) if (!SafeName(f.first)) return false;
     const std::wstring dir = profiles::ProfileDir(p.id);
-    for (const wchar_t* sub : { L"\\Cloud", L"\\Stats", L"\\Inventory", L"\\Saves" }) ClearDir(dir + sub);
+    for (const wchar_t* sub : { L"\\Cloud", L"\\Stats", L"\\Inventory", L"\\Saves", L"\\Data" }) ClearDir(dir + sub);
+    bool hasAvatar = false;
     for (const auto& [name, data] : files) {
+        if (name == "Profile/avatar.png") hasAvatar = true;
         std::wstring target;
         if (name.rfind("Profile/", 0) == 0) {
             target = dir + L"\\" + FromUtf8(name.substr(8));
@@ -368,8 +470,319 @@ bool Apply(const Profile& p, const FileList& files) {
         std::ofstream out(target, std::ios::binary | std::ios::trunc);
         if (!out || !out.write((const char*)data.data(), (std::streamsize)data.size())) return false;
     }
+    if (!hasAvatar) {
+        DeleteFileW(profiles::AvatarPath(p.id).c_str());
+    }
+    ApplyProfileMetaFromFiles(p, files, hasAvatar);
     saves::SyncUnityRegistryAfterPull(p.id);
     return true;
+}
+
+// --- comparison & snapshot analysis ------------------------------------------------------------------------
+
+struct CurrentGameScope {
+    std::wstring curGameKey;
+    std::set<uint32_t> curAppIds;
+    std::set<std::string> curSaveLabels;
+};
+
+CurrentGameScope GetCurrentGameScope() {
+    CurrentGameScope s;
+    s.curGameKey = profiles::GameKey();
+    if (uint32_t aid = UnrealSteamEmu::GetAppID()) s.curAppIds.insert(aid);
+    for (uint32_t aid : refix::mods::GameAppIds()) if (aid != 0) s.curAppIds.insert(aid);
+    for (const saves::Location& loc : saves::DetectLocations()) s.curSaveLabels.insert(ToUtf8(loc.label));
+    return s;
+}
+
+bool IsCurrentSaveLabel(const std::string& lbl, const CurrentGameScope& scope) {
+    if (scope.curSaveLabels.count(lbl) > 0) return true;
+    std::string lowerLbl = lbl, lowerKey = ToUtf8(scope.curGameKey);
+    for (char& c : lowerLbl) c = (char)tolower((unsigned char)c);
+    for (char& c : lowerKey) c = (char)tolower((unsigned char)c);
+    return !lowerKey.empty() && lowerLbl.find(lowerKey) != std::string::npos;
+}
+
+void AccumulateStatsIni(const uint8_t* data, size_t size, bool isCurApp, DataSnapshotSummary& sum) {
+    std::string text((const char*)data, size), line, sec;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        line = text.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line[0] == '[') {
+            size_t rb = line.find(']');
+            sec = (rb != std::string::npos) ? line.substr(1, rb - 1) : "";
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        if (sec == "Achievements") {
+            const std::string v = line.substr(eq + 1);
+            if (!v.empty() && v != "0") {
+                ++sum.totalAchievements;
+                if (isCurApp) ++sum.currentGameAchievements;
+            }
+        } else if (sec == "IntStats" || sec == "FloatStats" || sec == "AchievementProgress") {
+            ++sum.statsCount;
+            ++sum.otherDataCount;
+        }
+    }
+}
+
+void AccumulateSnapshotEntry(const std::string& rawName, const std::vector<uint8_t>& data,
+                             const CurrentGameScope& scope, DataSnapshotSummary& sum) {
+    const std::string n = NormalizeEntryPath(rawName);
+    if (n.rfind("Meta/", 0) == 0 || n == "Profile/avatar.png") return;
+    if (IsVolatileSyncPath(n)) return;
+    ++sum.totalFiles;
+    sum.totalBytes += data.size();
+
+    if (n.rfind("Saves/", 0) == 0 && n.size() > 6) {
+        ++sum.totalSaves;
+        const size_t sl = n.find('/', 6);
+        const std::string lbl = (sl != std::string::npos) ? n.substr(6, sl - 6) : n.substr(6);
+        if (IsCurrentSaveLabel(lbl, scope)) ++sum.currentGameSaves;
+    } else if (n.rfind("Profile/Cloud/", 0) == 0 && n.size() > 14) {
+        ++sum.totalSaves;
+        const size_t sl = n.find('/', 14);
+        const uint32_t aid = (uint32_t)strtoul(n.substr(14, sl == std::string::npos ? std::string::npos : sl - 14).c_str(), nullptr, 10);
+        if (aid != 0 && scope.curAppIds.count(aid)) ++sum.currentGameSaves;
+    } else if (n.rfind("Profile/Stats/", 0) == 0 && n.size() > 14) {
+        const size_t sl = n.find('/', 14);
+        const uint32_t aid = (uint32_t)strtoul(n.substr(14, sl == std::string::npos ? std::string::npos : sl - 14).c_str(), nullptr, 10);
+        const bool isCurApp = (aid != 0 && scope.curAppIds.count(aid) > 0);
+        AccumulateStatsIni(data.data(), data.size(), isCurApp, sum);
+    } else if (n.rfind("Profile/Inventory/", 0) == 0 || n.rfind("Profile/Data/", 0) == 0) {
+        ++sum.otherDataCount;
+    }
+}
+
+DataSnapshotSummary AnalyzeFileListSummary(const FileList& files, uint64_t savedAt, uint64_t playtimeSec) {
+    const CurrentGameScope scope = GetCurrentGameScope();
+    DataSnapshotSummary sum;
+    sum.savedAt = savedAt;
+    sum.playtimeSeconds = playtimeSec;
+    for (const auto& [n, data] : files) {
+        AccumulateSnapshotEntry(n, data, scope, sum);
+    }
+    return sum;
+}
+
+uint64_t MaxLocalTimestamp(const Profile& p, const std::vector<Entry>& localFiles) {
+    uint64_t latest = 0;
+    for (const Entry& e : localFiles) {
+        if (e.mtime > latest) latest = e.mtime;
+    }
+    return latest != 0 ? latest : p.lastUsed;
+}
+
+FileList CollectLocalFileList(const std::vector<Entry>& localEntries, DataSnapshotSummary* outSum = nullptr,
+                              const Profile* prof = nullptr) {
+    saves::ScopedBypass fsBypass;
+    const CurrentGameScope scope = GetCurrentGameScope();
+    FileList out;
+    out.reserve(localEntries.size());
+    if (outSum) {
+        *outSum = DataSnapshotSummary{};
+        if (prof) {
+            outSum->savedAt = MaxLocalTimestamp(*prof, localEntries);
+            outSum->playtimeSeconds = prof->playtimeSeconds;
+        }
+    }
+    for (const Entry& e : localEntries) {
+        std::vector<uint8_t> data;
+        if (!ReadAll(e.path, data)) continue;
+        if (outSum) AccumulateSnapshotEntry(e.name, data, scope, *outSum);
+        out.emplace_back(e.name, std::move(data));
+    }
+    return out;
+}
+
+std::string FriendlyDiffPath(const std::string& p) {
+    if (p.rfind("Profile/", 0) == 0) return p.substr(8);
+    return p;
+}
+
+SyncDiffDetails ComputeSyncDiff(const FileList& localFiles, const FileList& cloudFiles) {
+    struct Hash32 { uint8_t b[32]; };
+    std::map<std::string, Hash32> localMap, cloudMap;
+    auto fill = [](const FileList& src, std::map<std::string, Hash32>& dst) {
+        for (const auto& [rawName, data] : src) {
+            const std::string norm = NormalizeEntryPath(rawName);
+            if (IsVolatileSyncPath(norm)) continue;
+            Hash32 h{};
+            crypto_blake2b_general(h.b, 32, nullptr, 0, data.data(), data.size());
+            dst[norm] = h;
+        }
+    };
+    fill(localFiles, localMap);
+    fill(cloudFiles, cloudMap);
+
+    SyncDiffDetails diff;
+    auto addPath = [&](const char* tag, const std::string& p) {
+        if (diff.changedPaths.size() < kMaxDiffPaths) {
+            diff.changedPaths.push_back(std::string(tag) + FriendlyDiffPath(p));
+        }
+    };
+
+    auto itL = localMap.begin();
+    auto itC = cloudMap.begin();
+    while (itL != localMap.end() && itC != cloudMap.end()) {
+        if (itL->first == itC->first) {
+            if (memcmp(itL->second.b, itC->second.b, 32) == 0) {
+                ++diff.filesSame;
+            } else {
+                ++diff.filesModified;
+                addPath("[M] ", itL->first);
+            }
+            ++itL;
+            ++itC;
+        } else if (itL->first < itC->first) {
+            ++diff.filesOnlyLocal;
+            addPath("[L+] ", itL->first);
+            ++itL;
+        } else {
+            ++diff.filesOnlyCloud;
+            addPath("[C+] ", itC->first);
+            ++itC;
+        }
+    }
+    for (; itL != localMap.end(); ++itL) {
+        ++diff.filesOnlyLocal;
+        addPath("[L+] ", itL->first);
+    }
+    for (; itC != cloudMap.end(); ++itC) {
+        ++diff.filesOnlyCloud;
+        addPath("[C+] ", itC->first);
+    }
+
+    diff.identical = (diff.filesOnlyLocal == 0 && diff.filesOnlyCloud == 0 && diff.filesModified == 0);
+    return diff;
+}
+
+struct ParsedMeta {
+    std::wstring name;
+    std::wstring originalProfileId;
+    uint64_t originalSteamId = 0;
+    bool hasSteamFlag = false;
+    bool isSteamProfile = false;
+    std::wstring originGameKey;
+    std::vector<GameUse> games;
+    int stockAvatar = 0;
+    uint64_t playtimeSeconds = 0;
+    uint64_t savedAt = 0;
+    bool customAvatar = false;
+    std::vector<uint8_t> avatarBytes;
+};
+
+ParsedMeta ParsePackageMeta(const FileList& pkgFiles) {
+    ParsedMeta m;
+    for (const auto& [n, data] : pkgFiles) {
+        if (n == "Meta/name.txt" && !data.empty()) {
+            m.name = FromUtf8(std::string(data.begin(), data.end()));
+        } else if (n == "Meta/profile_id.txt" && !data.empty()) {
+            m.originalProfileId = FromUtf8(std::string(data.begin(), data.end()));
+        } else if (n == "Meta/profile_steam_id.txt" && !data.empty()) {
+            m.originalSteamId = _strtoui64(std::string(data.begin(), data.end()).c_str(), nullptr, 10);
+        } else if (n == "Meta/is_steam_profile.txt" && !data.empty()) {
+            m.hasSteamFlag = true;
+            m.isSteamProfile = (data[0] == '1');
+        } else if (n == "Meta/origin_game.txt" && !data.empty()) {
+            m.originGameKey = FromUtf8(std::string(data.begin(), data.end()));
+        } else if (n == "Meta/games.txt" && !data.empty()) {
+            std::string str(data.begin(), data.end());
+            size_t pos = 0;
+            while (pos < str.size()) {
+                size_t next = str.find('\n', pos);
+                if (next == std::string::npos) next = str.size();
+                std::string line = str.substr(pos, next - pos);
+                pos = next + 1;
+                size_t eq = line.find('=');
+                if (eq != std::string::npos) {
+                    m.games.push_back({ FromUtf8(line.substr(0, eq)), FromUtf8(line.substr(eq + 1)) });
+                }
+            }
+        } else if (n == "Meta/stock_avatar.txt" && !data.empty()) {
+            m.stockAvatar = atoi(std::string(data.begin(), data.end()).c_str());
+        } else if (n == "Meta/playtime.txt" && !data.empty()) {
+            m.playtimeSeconds = _strtoui64(std::string(data.begin(), data.end()).c_str(), nullptr, 10);
+        } else if (n == "Meta/saved_at.txt" && !data.empty()) {
+            m.savedAt = _strtoui64(std::string(data.begin(), data.end()).c_str(), nullptr, 10);
+        } else if (n == "Profile/avatar.png" && !data.empty()) {
+            m.customAvatar = true;
+            m.avatarBytes = data;
+        }
+    }
+    return m;
+}
+
+void ApplyProfileMetaFromFiles(const Profile& p, const FileList& files, bool hasAvatar) {
+    if (p.guest) return;
+    const ParsedMeta meta = ParsePackageMeta(files);
+    Profile updated = p;
+    bool changed = false;
+    if (meta.playtimeSeconds > updated.playtimeSeconds) {
+        updated.playtimeSeconds = meta.playtimeSeconds;
+        changed = true;
+    }
+    if (updated.customAvatar != hasAvatar) {
+        updated.customAvatar = hasAvatar;
+        changed = true;
+    }
+    if (meta.stockAvatar >= 0 && updated.stockAvatar != meta.stockAvatar) {
+        updated.stockAvatar = meta.stockAvatar;
+        changed = true;
+    }
+    if (!meta.originGameKey.empty() && updated.originGame.empty()) {
+        updated.originGame = meta.originGameKey;
+        changed = true;
+    }
+    for (const auto& g : meta.games) {
+        if (profiles::AddGame(updated, g.key, g.name, false)) changed = true;
+    }
+    if (changed) {
+        profiles::Save(updated);
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (g_profile && g_profile->id == updated.id) {
+            *g_profile = updated;
+        }
+    }
+}
+
+void PopulateConflict(const Profile& p, const std::vector<Entry>& localEntries, const uint8_t localHash[32],
+                      FileList&& cloudFiles, const uint8_t remoteHash[32], const std::string& remoteTag,
+                      uint64_t cloudMtimeFallback) {
+    const ParsedMeta meta = ParsePackageMeta(cloudFiles);
+    const uint64_t cloudSavedAt = meta.savedAt != 0 ? meta.savedAt : cloudMtimeFallback;
+
+    DataSnapshotSummary localSummary;
+    const FileList localList = CollectLocalFileList(localEntries, &localSummary, &p);
+    const DataSnapshotSummary cloudSummary = AnalyzeFileListSummary(cloudFiles, cloudSavedAt, meta.playtimeSeconds);
+    const SyncDiffDetails diff = ComputeSyncDiff(localList, cloudFiles);
+
+    std::lock_guard<std::mutex> lock(g_conflictMu);
+    if (g_conflict.active) return;
+    g_conflict.active = true;
+    g_conflict.profileId = p.id;
+    g_conflict.profileName = p.name;
+    g_conflict.steamId = p.steamId;
+    g_conflict.localFiles = localEntries.size();
+    g_conflict.cloudFiles = (size_t)cloudSummary.totalFiles;
+    g_conflict.localSummary = localSummary;
+    g_conflict.cloudSummary = cloudSummary;
+    g_conflict.diff = diff;
+    g_conflictProfile = p;
+    g_conflictCloudFiles = std::move(cloudFiles);
+    memcpy(g_conflictRemoteHash, remoteHash, 32);
+    memcpy(g_conflictLocalHash, localHash, 32);
+    g_conflictRemoteTag = remoteTag;
+    SetState(State::Pending, "Sync conflict detected");
+    ReFixLog("[Sync] Conflict detected for %s: local=%zu files, cloud=%d files",
+             ToUtf8(p.name).c_str(), localEntries.size(), cloudSummary.totalFiles);
 }
 
 // Game start: take the destination's package when it is the one to keep.
@@ -399,9 +812,7 @@ void Pull(const Profile& p) {
             const bool localMatches = (localHex == lastRemote || localHex == lastLocal);
             if (localMatches && lastLocal != localHex) {
                 uint8_t rhBytes[32] = {};
-                if (lastRemote.size() == 64) {
-                    for (size_t i = 0; i < 32; ++i)
-                        rhBytes[i] = (uint8_t)strtoul(lastRemote.substr(i * 2, 2).c_str(), nullptr, 16);
+                if (HexToBytes32(lastRemote, rhBytes)) {
                     SetSyncHashes(p, localHash, rhBytes);
                 }
             }
@@ -426,29 +837,20 @@ void Pull(const Profile& p) {
         return;
     }
     const std::string remoteHex = ToUtf8(Hex(remoteHash, 32));
-    if (remoteHex == localHex || remoteHex == lastRemote) {   // nothing new over there
-        const bool localMatches = (remoteHex == localHex || lastLocal == localHex);
-        if (localMatches) SetSyncHashes(p, localHash, remoteHash);
+    if (HashesEquivalent(localHash, remoteHash, files)) {
+        SetSyncHashes(p, localHash, remoteHash);
         if (!remoteTag.empty()) SetRemoteTag(p, remoteTag);
-        SetState(localMatches ? State::Synced : State::Pending);
+        SetState(State::Synced);
         return;
     }
-    // Both local and remote have diverged with un-synced data: prompt user to resolve conflict
-    if (!local.empty() && !lastLocal.empty() && lastLocal != localHex) {
-        std::lock_guard<std::mutex> lock(g_conflictMu);
-        g_conflict.active = true;
-        g_conflict.profileId = p.id;
-        g_conflict.profileName = p.name;
-        g_conflict.steamId = p.steamId;
-        g_conflict.localFiles = local.size();
-        g_conflict.cloudFiles = files.size();
-        g_conflictProfile = p;
-        g_conflictCloudFiles = std::move(files);
-        memcpy(g_conflictRemoteHash, remoteHash, 32);
-        memcpy(g_conflictLocalHash, localHash, 32);
-        g_conflictRemoteTag = remoteTag;
-        SetState(State::Pending, "Sync conflict detected");
-        ReFixLog("[Sync] Conflict detected for %s: local=%zu files, cloud=%zu files", ToUtf8(p.name).c_str(), local.size(), g_conflictCloudFiles.size());
+    if (remoteHex == lastRemote) {   // cloud unchanged; local has pending unsynced progress
+        if (!remoteTag.empty()) SetRemoteTag(p, remoteTag);
+        SetState(lastLocal == localHex ? State::Synced : State::Pending);
+        return;
+    }
+    // Both local and remote differ: if local has unsynced data (either diverged or first-sync non-empty), ask user.
+    if (!local.empty() && (lastLocal.empty() || lastLocal != localHex)) {
+        PopulateConflict(p, local, localHash, std::move(files), remoteHash, remoteTag, target->ModifiedTime(PackageName(p)));
         return;
     }
     // Unchanged locally or local had nothing: take remote
@@ -492,10 +894,11 @@ void Push(const Profile& p, bool force, bool overwriteRemote = false) {
     if (!overwriteRemote && !RemoteUnchanged(p, *target)) return;
     SetState(State::Syncing);
     std::vector<uint8_t> pkg;
-    if (!BuildPackage(p, files, hash, pkg)) { SetState(State::Failed, "Could not build the package"); return; }
+    uint8_t actualHash[32] = {};
+    if (!BuildPackage(p, files, actualHash, pkg)) { SetState(State::Failed, "Could not build the package"); return; }
     if (!target->Write(PackageName(p), pkg)) { SetState(State::Failed, "Could not write to the destination"); return; }
     g_seenRemote = true;
-    SetSyncHashes(p, hash, hash);
+    SetSyncHashes(p, hash, actualHash);
     std::string newRawTag;
     if (target->RemoteTag(PackageName(p), newRawTag) && !newRawTag.empty()) {
         SetRemoteTag(p, ToUtf8(target->Name()) + "|" + newRawTag);
@@ -573,6 +976,67 @@ DWORD WINAPI Loop(LPVOID) {
     return 0;
 }
 
+void ApplyCloudToProfile(Profile p, FileList&& files, const uint8_t remoteHash[32], const std::string& remoteTag,
+                         const char* logTag) {
+    const std::vector<Entry> local = Collect(p);
+    uint8_t localHash[32] = {};
+    StateHash(local, localHash);
+    Backup(p, local, localHash);
+    const ParsedMeta meta = ParsePackageMeta(files);
+    if (meta.playtimeSeconds > p.playtimeSeconds) {
+        p.playtimeSeconds = meta.playtimeSeconds;
+        profiles::Save(p);
+    }
+    if (Apply(p, files)) {
+        MarkSyncedAfterApply(p, remoteHash, remoteTag);
+        SetState(State::Synced);
+        ReFixLog("[Sync] %s using cloud data for profile %s", logTag, ToUtf8(p.id).c_str());
+        if (IsActiveProfileId(p.id)) {
+            ach::ReloadFromDisk();
+            App::Get().RestartWithProfile(p.id, false);
+        } else {
+            App::Get().Post([] { App::Get().ReloadProfiles(); });
+        }
+    } else {
+        SetState(State::Failed, "Could not write the downloaded saves");
+    }
+}
+
+void PushLocalOverwriteAsync(const Profile& p, const char* logTag) {
+    g_seenRemote = true;
+    g_manualPushPending = true;
+    SetState(State::Syncing);
+    std::thread([p, tag = std::string(logTag)] {
+        struct Guard {
+            ~Guard() { g_manualPushPending = false; }
+        } guard;
+        while (g_busy.exchange(true)) Sleep(20);
+        Push(p, true, true);
+        g_busy = false;
+        ReFixLog("[Sync] %s using local data for profile %s", tag.c_str(), ToUtf8(p.id).c_str());
+    }).detach();
+}
+
+void KeepBothFromCloud(const Profile& p, const FileList& files, const uint8_t remoteHash[32], const std::string& remoteTag) {
+    std::vector<Profile> all = profiles::LoadAll();
+    const std::wstring suffix = i18n::Spanish() ? L" (Nube)" : L" (Cloud)";
+    Profile newP = profiles::MakeNew(p.name + suffix, all);
+    newP.originGame = p.originGame;
+    newP.games = p.games;
+    newP.customAvatar = p.customAvatar;
+    const ParsedMeta meta = ParsePackageMeta(files);
+    if (meta.playtimeSeconds > 0) newP.playtimeSeconds = meta.playtimeSeconds;
+    if (profiles::Save(newP)) {
+        if (p.customAvatar) {
+            CopyFileW(profiles::AvatarPath(p.id).c_str(), profiles::AvatarPath(newP.id).c_str(), FALSE);
+        }
+        Apply(newP, files);
+        MarkSyncedAfterApply(newP, remoteHash, remoteTag);
+        ReFixLog("[Sync] Kept both: created profile %s (%s)", ToUtf8(newP.id).c_str(), ToUtf8(newP.name).c_str());
+        App::Get().Post([] { App::Get().ReloadProfiles(); });
+    }
+}
+
 } // namespace
 
 std::wstring ChosenFolder() {
@@ -589,10 +1053,12 @@ std::wstring EffectiveFolder() {
     return clouds.empty() ? std::wstring() : clouds.front().path + L"\\ReFix Sync";
 }
 
-void SetFolder(const std::wstring& folder) {
-    WritePrivateProfileStringW(L"Sync", L"Folder", folder.empty() ? nullptr : folder.c_str(), Ini().c_str());
+void SetFolder(const std::wstring& folder, bool checkCloud) {
+    const std::wstring ini = Ini();
+    EnsureParents(ini);
+    WritePrivateProfileStringW(L"Sync", L"Folder", folder.empty() ? nullptr : folder.c_str(), ini.c_str());
     SyncNow();
-    if (!folder.empty() && folder != kLocalOnly) {
+    if (checkCloud && !folder.empty() && folder != kLocalOnly) {
         CheckCloudForProfiles();
     }
 }
@@ -600,21 +1066,24 @@ void SetFolder(const std::wstring& folder) {
 bool AutoSync() { return GetPrivateProfileIntW(L"Sync", L"AutoSync", 1, Ini().c_str()) != 0; }
 
 void SetAutoSync(bool on) {
-    WritePrivateProfileStringW(L"Sync", L"AutoSync", on ? L"1" : L"0", Ini().c_str());
+    const std::wstring ini = Ini();
+    EnsureParents(ini);
+    WritePrivateProfileStringW(L"Sync", L"AutoSync", on ? L"1" : L"0", ini.c_str());
     SyncNow();
 }
 
 bool SyncLocalProfiles() { return GetPrivateProfileIntW(L"Sync", L"LocalProfiles", 0, Ini().c_str()) != 0; }
 
 void SetSyncLocalProfiles(bool on) {
-    WritePrivateProfileStringW(L"Sync", L"LocalProfiles", on ? L"1" : L"0", Ini().c_str());
+    const std::wstring ini = Ini();
+    EnsureParents(ini);
+    WritePrivateProfileStringW(L"Sync", L"LocalProfiles", on ? L"1" : L"0", ini.c_str());
     SyncNow();
 }
 
 bool ExportTo(const Profile& p, const std::wstring& file, std::string& error) {
     const std::vector<Entry> files = Collect(p);
-    uint8_t hash[32];
-    StateHash(files, hash);
+    uint8_t hash[32] = {};
     std::vector<uint8_t> pkg;
     const size_t slash = file.find_last_of(L"\\/");
     if (slash == std::wstring::npos || !BuildPackage(p, files, hash, pkg) ||
@@ -639,15 +1108,15 @@ std::optional<Profile> ImportAsNewProfile(const std::wstring& file, std::string&
         error = "This is not a ReFix profile file, or it is damaged";
         return std::nullopt;
     }
-    std::wstring name = file.substr(slash + 1);
-    bool avatar = false;
-    for (const auto& [n, data] : files) {
-        if (n == "Meta/name.txt" && !data.empty()) name = FromUtf8(std::string(data.begin(), data.end()));
-        avatar |= n == "Profile/avatar.png";
-    }
+    const ParsedMeta meta = ParsePackageMeta(files);
+    const std::wstring name = meta.name.empty() ? file.substr(slash + 1) : meta.name;
     std::vector<Profile> all = profiles::LoadAll();
     Profile p = profiles::MakeNew(name, all);   // fresh id and SteamID: it never takes over a profile here
-    p.customAvatar = avatar;
+    p.customAvatar = meta.customAvatar;
+    p.stockAvatar = meta.stockAvatar;
+    p.playtimeSeconds = meta.playtimeSeconds;
+    p.originGame = meta.originGameKey;
+    p.games = meta.games;
     if (!profiles::Save(p) || !Apply(p, files)) {
         error = "Could not write the imported saves";
         return std::nullopt;
@@ -700,6 +1169,10 @@ void Shutdown() {
         CloseHandle(g_loopThread);
         g_loopThread = nullptr;
     }
+    if (g_wake) {
+        CloseHandle(g_wake);
+        g_wake = nullptr;
+    }
 }
 
 bool HasConflict() {
@@ -726,19 +1199,7 @@ void ResolveConflictUseCloud() {
         remoteTag = g_conflictRemoteTag;
         g_conflict.active = false;
     }
-    const std::vector<Entry> local = Collect(p);
-    uint8_t localHash[32];
-    StateHash(local, localHash);
-    Backup(p, local, localHash);
-    if (Apply(p, files)) {
-        MarkSyncedAfterApply(p, remoteHash, remoteTag);
-        SetState(State::Synced);
-        ReFixLog("[Sync] Conflict resolved using cloud data for profile %s", ToUtf8(p.id).c_str());
-        // Skip flushing old in-memory stats so the downloaded cloud stats.ini stays intact on restart.
-        App::Get().RestartWithProfile(p.id, false);
-    } else {
-        SetState(State::Failed, "Could not write the downloaded saves");
-    }
+    ApplyCloudToProfile(p, std::move(files), remoteHash, remoteTag, "Conflict resolved");
 }
 
 void ResolveConflictUseLocal() {
@@ -750,47 +1211,190 @@ void ResolveConflictUseLocal() {
         g_conflictCloudFiles.clear();
         g_conflict.active = false;
     }
-    g_seenRemote = true;
-    g_manualPushPending = true;
-    SetState(State::Syncing);
-    std::thread([p] {
-        struct Guard {
-            ~Guard() { g_manualPushPending = false; }
-        } guard;
-        while (g_busy.exchange(true)) Sleep(20);
-        Push(p, true, true);
-        g_busy = false;
-        ReFixLog("[Sync] Conflict resolved using local data for profile %s", ToUtf8(p.id).c_str());
-    }).detach();
+    PushLocalOverwriteAsync(p, "Conflict resolved");
 }
 
 void ResolveConflictKeepBoth() {
     Profile p;
     FileList files;
     uint8_t remoteHash[32];
+    std::string remoteTag;
     {
         std::lock_guard<std::mutex> lock(g_conflictMu);
         if (!g_conflict.active) return;
         p = g_conflictProfile;
         files = std::move(g_conflictCloudFiles);
         memcpy(remoteHash, g_conflictRemoteHash, 32);
+        remoteTag = g_conflictRemoteTag;
         g_conflict.active = false;
     }
-    std::vector<Profile> all = profiles::LoadAll();
-    const std::wstring suffix = i18n::Spanish() ? L" (Nube)" : L" (Cloud)";
-    Profile newP = profiles::MakeNew(p.name + suffix, all);
-    newP.originGame = p.originGame;
-    newP.games = p.games;
-    newP.customAvatar = p.customAvatar;
-    if (profiles::Save(newP)) {
-        if (p.customAvatar) {
-            CopyFileW(profiles::AvatarPath(p.id).c_str(), profiles::AvatarPath(newP.id).c_str(), FALSE);
-        }
-        Apply(newP, files);
-        MarkSyncedAfterApply(newP, remoteHash);
-        ReFixLog("[Sync] Conflict resolved keeping both: created profile %s (%s)", ToUtf8(newP.id).c_str(), ToUtf8(newP.name).c_str());
-        App::Get().Post([] { App::Get().ReloadProfiles(); });
+    KeepBothFromCloud(p, files, remoteHash, remoteTag);
+}
+
+// --- on-demand local vs cloud comparison ------------------------------------------------------------------
+
+bool CompareProfileNow(const Profile& p, CompareReport& out) {
+    out = CompareReport{};
+    out.active = true;
+    out.loading = false;
+    out.profileId = p.id;
+    out.profileName = p.name;
+    out.steamId = p.steamId;
+    out.destination = Destination();
+
+    const std::vector<Entry> localEntries = Collect(p);
+    uint8_t localHash[32] = {};
+    StateHash(localEntries, localHash);
+    const FileList localList = CollectLocalFileList(localEntries, &out.local, &p);
+
+    auto target = Target();
+    if (!target || !target->Ready()) {
+        out.error = "Destination not available";
+        return false;
     }
+
+    const std::wstring pkgFile = PackageName(p);
+    std::vector<uint8_t> pkg;
+    const bool read = target->Read(pkgFile, pkg);
+    if (!read) {
+        if (target->Failed()) {
+            out.error = "Destination not available";
+            return false;
+        }
+        out.cloudExists = false;
+        out.diff = ComputeSyncDiff(localList, {});
+        return true;
+    }
+
+    FileList cloudFiles;
+    uint64_t pkgSteamId = 0;
+    uint8_t remoteHash[32] = {};
+    if (!Unpack(pkg, cloudFiles, &pkgSteamId, remoteHash) ||
+        (profiles::IsSteamProfile(p) && pkgSteamId != p.steamId)) {
+        out.error = "The saved package is damaged";
+        return false;
+    }
+
+    const ParsedMeta meta = ParsePackageMeta(cloudFiles);
+    const uint64_t cloudSavedAt = meta.savedAt != 0 ? meta.savedAt : target->ModifiedTime(pkgFile);
+    out.cloudExists = true;
+    out.cloud = AnalyzeFileListSummary(cloudFiles, cloudSavedAt, meta.playtimeSeconds);
+    out.diff = ComputeSyncDiff(localList, cloudFiles);
+    if (HashesEquivalent(localHash, remoteHash, cloudFiles)) {
+        out.diff.identical = true;
+    }
+
+    std::string rawTag, fullTag;
+    if (target->RemoteTag(pkgFile, rawTag) && !rawTag.empty()) {
+        fullTag = ToUtf8(target->Name()) + "|" + rawTag;
+    }
+
+    std::lock_guard<std::mutex> lock(g_compareMu);
+    g_compareProfile = p;
+    g_compareCloudFiles = std::move(cloudFiles);
+    memcpy(g_compareRemoteHash, remoteHash, 32);
+    g_compareRemoteTag = fullTag;
+    return true;
+}
+
+void StartCompareActiveProfile() {
+    std::optional<Profile> p;
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        p = g_profile;
+    }
+    if (!p || p->guest) return;
+    const uint64_t seq = g_compareSerial.fetch_add(1) + 1;
+    {
+        std::lock_guard<std::mutex> lock(g_compareMu);
+        g_compareReport = CompareReport{};
+        g_compareReport.active = true;
+        g_compareReport.loading = true;
+        g_compareReport.profileId = p->id;
+        g_compareReport.profileName = p->name;
+        g_compareReport.steamId = p->steamId;
+        g_compareReport.destination = Destination();
+        g_compareProfile = *p;
+        g_compareCloudFiles.clear();
+        memset(g_compareRemoteHash, 0, 32);
+        g_compareRemoteTag.clear();
+    }
+    std::thread([prof = *p, seq] {
+        CompareReport rep;
+        CompareProfileNow(prof, rep);
+        {
+            std::lock_guard<std::mutex> lock(g_compareMu);
+            if (g_compareSerial.load() != seq || !g_compareReport.active) return;
+            g_compareReport = std::move(rep);
+        }
+        App::Get().Post([] {});
+    }).detach();
+}
+
+bool HasCompareModal() {
+    std::lock_guard<std::mutex> lock(g_compareMu);
+    return g_compareReport.active;
+}
+
+CompareReport GetCompareReport() {
+    std::lock_guard<std::mutex> lock(g_compareMu);
+    return g_compareReport;
+}
+
+void DismissCompareModal() {
+    g_compareSerial.fetch_add(1);
+    std::lock_guard<std::mutex> lock(g_compareMu);
+    g_compareReport = CompareReport{};
+    g_compareCloudFiles.clear();
+}
+
+void ApplyCompareUseCloud() {
+    Profile p;
+    FileList files;
+    uint8_t remoteHash[32] = {};
+    std::string remoteTag;
+    {
+        std::lock_guard<std::mutex> lock(g_compareMu);
+        if (!g_compareReport.active || !g_compareReport.cloudExists) return;
+        p = g_compareProfile;
+        files = std::move(g_compareCloudFiles);
+        memcpy(remoteHash, g_compareRemoteHash, 32);
+        remoteTag = g_compareRemoteTag;
+        g_compareReport = CompareReport{};
+    }
+    { std::lock_guard<std::mutex> clk(g_conflictMu); if (g_conflict.active && g_conflict.profileId == p.id) g_conflict.active = false; }
+    ApplyCloudToProfile(p, std::move(files), remoteHash, remoteTag, "Compare applied");
+}
+
+void ApplyCompareUseLocal() {
+    Profile p;
+    {
+        std::lock_guard<std::mutex> lock(g_compareMu);
+        if (!g_compareReport.active) return;
+        p = g_compareProfile;
+        g_compareCloudFiles.clear();
+        g_compareReport = CompareReport{};
+    }
+    { std::lock_guard<std::mutex> clk(g_conflictMu); if (g_conflict.active && g_conflict.profileId == p.id) g_conflict.active = false; }
+    PushLocalOverwriteAsync(p, "Compare applied");
+}
+
+void ApplyCompareKeepBoth() {
+    Profile p;
+    FileList files;
+    uint8_t remoteHash[32] = {};
+    std::string remoteTag;
+    {
+        std::lock_guard<std::mutex> lock(g_compareMu);
+        if (!g_compareReport.active || !g_compareReport.cloudExists) return;
+        p = g_compareProfile;
+        files = std::move(g_compareCloudFiles);
+        memcpy(remoteHash, g_compareRemoteHash, 32);
+        remoteTag = g_compareRemoteTag;
+        g_compareReport = CompareReport{};
+    }
+    { std::lock_guard<std::mutex> clk(g_conflictMu); if (g_conflict.active && g_conflict.profileId == p.id) g_conflict.active = false; }
+    KeepBothFromCloud(p, files, remoteHash, remoteTag);
 }
 
 void SyncAllProfilesFromCloud() {
@@ -858,41 +1462,28 @@ void SyncAllProfilesFromCloud() {
             const std::string lastRemote = LastRemoteHash(*match);
             const std::string localHex = ToUtf8(Hex(localHash, 32));
             const std::string remoteHex = ToUtf8(Hex(remoteHash, 32));
+            std::string rTag;
+            if (target->RemoteTag(file, rTag) && !rTag.empty()) rTag = ToUtf8(target->Name()) + "|" + rTag;
+            else rTag.clear();
 
-            if (remoteHex == localHex || remoteHex == lastRemote) {
-                if (remoteHex == localHex && lastLocal != localHex) {
-                    SetSyncHashes(*match, localHash, remoteHash);
-                }
+            if (HashesEquivalent(localHash, remoteHash, pkgFiles)) {
+                SetSyncHashes(*match, localHash, remoteHash);
+                if (!rTag.empty()) SetRemoteTag(*match, rTag);
+                continue;
+            }
+            if (remoteHex == lastRemote) {
+                if (!rTag.empty()) SetRemoteTag(*match, rTag);
                 continue;
             }
 
-            if (!localEntries.empty() && !lastLocal.empty() && lastLocal != localHex) {
-                std::lock_guard<std::mutex> lock(g_conflictMu);
-                if (!g_conflict.active) {
-                    g_conflict.active = true;
-                    g_conflict.profileId = match->id;
-                    g_conflict.profileName = match->name;
-                    g_conflict.steamId = match->steamId;
-                    g_conflict.localFiles = localEntries.size();
-                    g_conflict.cloudFiles = pkgFiles.size();
-                    g_conflictProfile = *match;
-                    g_conflictCloudFiles = std::move(pkgFiles);
-                    memcpy(g_conflictRemoteHash, remoteHash, 32);
-                    memcpy(g_conflictLocalHash, localHash, 32);
-                    std::string rTag;
-                    if (target->RemoteTag(file, rTag) && !rTag.empty()) g_conflictRemoteTag = ToUtf8(target->Name()) + "|" + rTag;
-                    else g_conflictRemoteTag.clear();
-                    SetState(State::Pending, "Sync conflict detected");
-                    ReFixLog("[Sync] Cloud sync conflict for existing profile %s", ToUtf8(match->name).c_str());
-                }
+            if (!localEntries.empty() && (lastLocal.empty() || lastLocal != localHex)) {
+                PopulateConflict(*match, localEntries, localHash, std::move(pkgFiles), remoteHash, rTag, target->ModifiedTime(file));
             } else {
                 Backup(*match, localEntries, localHash);
                 if (Apply(*match, pkgFiles)) {
-                    std::string rTag;
-                    if (target->RemoteTag(file, rTag) && !rTag.empty()) rTag = ToUtf8(target->Name()) + "|" + rTag;
                     MarkSyncedAfterApply(*match, remoteHash, rTag);
                     ReFixLog("[Sync] Installed newer cloud saves for %s (%zu files)", ToUtf8(match->name).c_str(), pkgFiles.size());
-                    if (g_profile && g_profile->id == match->id) {
+                    if (IsActiveProfileId(match->id)) {
                         activeUpdated = true;
                         activeIdToRestart = match->id;
                     }
@@ -909,6 +1500,7 @@ void SyncAllProfilesFromCloud() {
     }
 
     if (activeUpdated && !activeIdToRestart.empty()) {
+        ach::ReloadFromDisk();
         App::Get().RestartWithProfile(activeIdToRestart, false);
     }
 }
@@ -933,337 +1525,272 @@ void DismissCloudImport() {
     g_cloudImportItems.clear();
 }
 
+void CheckCloudForProfilesSync() {
+    if (HasCloudImportModal()) return;
+    auto target = Target();
+    if (!target || !target->Ready()) return;
+
+    const std::vector<std::wstring> files = target->ListFiles();
+    if (files.empty()) return;
+
+    std::vector<Profile> allProfiles = profiles::LoadAll();
+    const std::wstring curGame = profiles::GameKey();
+    const std::wstring curGameName = profiles::DefaultGameName();
+    const std::wstring stateIni = StateIni();
+
+    std::vector<CloudProfileItem> candidates;
+
+    for (const std::wstring& file : files) {
+        if (GetPrivateProfileIntW(L"Deleted", file.c_str(), 0, stateIni.c_str()) != 0) continue;
+
+        uint64_t fileSteamId = 0;
+        std::wstring fileLocalId;
+        if (file.rfind(L"steam_", 0) == 0 && file.size() > 11) {
+            fileSteamId = _wcstoui64(file.substr(6, file.size() - 11).c_str(), nullptr, 10);
+        } else if (file.rfind(L"local_", 0) == 0 && file.size() > 11) {
+            fileLocalId = file.substr(6, file.size() - 11);
+        }
+
+        if (fileSteamId != 0 && GetPrivateProfileIntW(L"Deleted", (L"steam_" + std::to_wstring(fileSteamId)).c_str(), 0, stateIni.c_str()) != 0) {
+            continue;
+        }
+        if (!fileLocalId.empty() && GetPrivateProfileIntW(L"Deleted", fileLocalId.c_str(), 0, stateIni.c_str()) != 0) {
+            continue;
+        }
+
+        std::vector<uint8_t> pkg;
+        if (!target->Read(file, pkg)) continue;
+
+        FileList pkgFiles;
+        uint64_t pkgSteamId = 0;
+        uint8_t remoteHash[32] = {};
+        if (!Unpack(pkg, pkgFiles, &pkgSteamId, remoteHash)) continue;
+
+        const ParsedMeta meta = ParsePackageMeta(pkgFiles);
+
+        CloudProfileItem item;
+        item.file = file;
+        item.steamId = fileSteamId != 0 ? fileSteamId : (pkgSteamId != 0 ? pkgSteamId : meta.originalSteamId);
+        item.originalProfileId = !meta.originalProfileId.empty() ? meta.originalProfileId : fileLocalId;
+        item.isSteamProfile = meta.hasSteamFlag ? meta.isSteamProfile : (fileSteamId != 0 || pkgSteamId != 0);
+        item.name = meta.name.empty() ? file : meta.name;
+        item.originGameKey = meta.originGameKey;
+        item.games = meta.games;
+        item.stockAvatar = meta.stockAvatar;
+        item.playtimeSeconds = meta.playtimeSeconds;
+        item.cloudSavedAt = meta.savedAt != 0 ? meta.savedAt : target->ModifiedTime(file);
+        item.customAvatar = meta.customAvatar;
+        item.avatarBytes = meta.avatarBytes;
+        memcpy(item.remoteHash, remoteHash, 32);
+        std::string rawTag;
+        if (target->RemoteTag(file, rawTag) && !rawTag.empty()) {
+            item.remoteTag = ToUtf8(target->Name()) + "|" + rawTag;
+        }
+        item.selected = true;
+
+        // Check if this profile already exists locally (by local ID, SteamID, or profile name)
+        const Profile* match = nullptr;
+        for (const auto& p : allProfiles) {
+            if (!item.originalProfileId.empty() && _wcsicmp(p.id.c_str(), item.originalProfileId.c_str()) == 0) {
+                match = &p;
+                break;
+            }
+            if (item.steamId != 0 && p.steamId == item.steamId) {
+                match = &p;
+                break;
+            }
+            if (!p.guest && !item.name.empty() && _wcsicmp(p.name.c_str(), item.name.c_str()) == 0) {
+                match = &p;
+                break;
+            }
+        }
+
+        if (match) {
+            const std::vector<Entry> localFiles = Collect(*match);
+            uint8_t localHash[32] = {};
+            StateHash(localFiles, localHash);
+            const std::string localHex = ToUtf8(Hex(localHash, 32));
+            const std::string remoteHex = ToUtf8(Hex(remoteHash, 32));
+            const std::string lastRemote = LastRemoteHash(*match);
+            const std::string lastLocal = LastHash(*match);
+
+            // Never nag when local and cloud are already identical!
+            if (HashesEquivalent(localHash, remoteHash, pkgFiles)) {
+                SetSyncHashes(*match, localHash, remoteHash);
+                if (!item.remoteTag.empty()) SetRemoteTag(*match, item.remoteTag);
+                continue;
+            }
+            // Never nag with an overwrite modal when cloud has NOT changed since our last sync and local simply
+            // has normal unsynced gameplay changes waiting for AutoSync / SyncNow.
+            if (!lastRemote.empty() && remoteHex == lastRemote && !lastLocal.empty() && localHex != lastLocal) {
+                continue;
+            }
+
+            item.hasLocalMatch = true;
+            item.localProfileId = match->id;
+            const FileList localList = CollectLocalFileList(localFiles, &item.localSummary, match);
+            item.localSavedAt = item.localSummary.savedAt;
+            item.diff = ComputeSyncDiff(localList, pkgFiles);
+            item.action = (item.cloudSavedAt >= item.localSavedAt) ? CloudImportAction::UseCloud : CloudImportAction::UseLocal;
+        } else {
+            item.action = CloudImportAction::ImportNew;
+        }
+
+        auto cleanGameDisplay = [&](std::wstring raw) -> std::wstring {
+            if (raw.empty()) return {};
+            auto stripPrefix = [&](const wchar_t* pfx) {
+                const size_t n = wcslen(pfx);
+                if (raw.size() > n && _wcsnicmp(raw.c_str(), pfx, n) == 0) {
+                    raw = raw.substr(n);
+                    return true;
+                }
+                return false;
+            };
+            if (stripPrefix(L"Unity_Roaming_")) {
+                if (raw.size() > 6 && _wcsicmp(raw.c_str() + raw.size() - 6, L"_Saves") == 0) raw.resize(raw.size() - 6);
+                else if (raw.size() > 11 && _wcsicmp(raw.c_str() + raw.size() - 11, L"_SavesLocal") == 0) raw.resize(raw.size() - 11);
+            } else if (stripPrefix(L"Unity_")) {
+                const size_t sep = raw.find(L'_');
+                if (sep != std::wstring::npos && sep + 1 < raw.size()) {
+                    raw = raw.substr(sep + 1);
+                }
+            } else {
+                stripPrefix(L"UE_") || stripPrefix(L"SavedGames_") || stripPrefix(L"MyGames_") ||
+                stripPrefix(L"LocalLow_") || stripPrefix(L"Local_") || stripPrefix(L"Roaming_");
+            }
+            for (wchar_t& c : raw) if (c == L'_') c = L' ';
+            while (!raw.empty() && raw.back() == L' ') raw.pop_back();
+            return raw;
+        };
+
+        if (item.originGameKey.empty() && !item.games.empty()) {
+            item.originGameKey = item.games.front().key;
+            item.originGameName = item.games.front().name;
+        }
+        if (item.originGameName.empty()) {
+            for (const auto& g : item.games) {
+                if (g.key == item.originGameKey) {
+                    item.originGameName = g.name;
+                    break;
+                }
+            }
+        }
+        if (item.originGameKey.empty()) {
+            for (const auto& [n, _] : pkgFiles) {
+                if (n.rfind("Saves/", 0) == 0 && n.size() > 6) {
+                    size_t nextSlash = n.find('/', 6);
+                    std::string label = (nextSlash != std::string::npos) ? n.substr(6, nextSlash - 6) : n.substr(6);
+                    item.originGameName = FromUtf8(label);
+                    item.originGameKey = FromUtf8(label);
+                    break;
+                } else if (n.rfind("Profile/Cloud/", 0) == 0 && n.size() > 14) {
+                    size_t nextSlash = n.find('/', 14);
+                    std::string appIdStr = (nextSlash != std::string::npos) ? n.substr(14, nextSlash - 14) : n.substr(14);
+                    if (appIdStr == "730") {
+                        item.originGameKey = L"csgo";
+                        item.originGameName = L"Counter-Strike: Global Offensive";
+                    } else if (appIdStr == "1966720") {
+                        item.originGameKey = L"lethalcompany";
+                        item.originGameName = L"Lethal Company";
+                    } else {
+                        item.originGameKey = FromUtf8(appIdStr);
+                        item.originGameName = FromUtf8(appIdStr);
+                    }
+                    break;
+                }
+            }
+        }
+        if (item.originGameName.empty()) {
+            item.originGameName = i18n::Spanish() ? L"Juego desconocido" : L"Unknown Game";
+        }
+
+        if (item.playtimeSeconds == 0 && match && match->playtimeSeconds > 0) {
+            item.playtimeSeconds = match->playtimeSeconds;
+        }
+        item.cloudSummary = AnalyzeFileListSummary(pkgFiles, item.cloudSavedAt, item.playtimeSeconds);
+        item.totalBytes = pkg.size() + item.cloudSummary.totalBytes;
+        item.cloudSummary.totalBytes = item.totalBytes;
+        item.totalSaves = item.cloudSummary.totalSaves;
+        item.currentGameSaves = item.cloudSummary.currentGameSaves;
+        item.totalAchievements = item.cloudSummary.totalAchievements;
+        item.currentGameAchievements = item.cloudSummary.currentGameAchievements;
+        item.otherDataCount = item.cloudSummary.otherDataCount;
+
+        // Check if profile has data for current game
+        item.hasCurrentGame = (item.currentGameSaves > 0 || item.currentGameAchievements > 0);
+        std::wstring currentGameDisplay = curGameName;
+        if (!item.originGameKey.empty() && _wcsicmp(item.originGameKey.c_str(), curGame.c_str()) == 0) {
+            item.hasCurrentGame = true;
+        }
+        for (const auto& g : item.games) {
+            if (_wcsicmp(g.key.c_str(), curGame.c_str()) == 0) {
+                item.hasCurrentGame = true;
+                if (!g.name.empty() && _wcsicmp(g.name.c_str(), curGame.c_str()) != 0) {
+                    currentGameDisplay = g.name;
+                }
+                break;
+            }
+        }
+        if (!item.hasCurrentGame) {
+            for (const auto& [n, _] : pkgFiles) {
+                if (n.find(ToUtf8(curGame)) != std::string::npos) {
+                    item.hasCurrentGame = true;
+                    break;
+                }
+            }
+        }
+
+        std::set<std::wstring> distinctGames;
+        for (const auto& g : item.games) {
+            std::wstring k = g.key;
+            for (wchar_t& c : k) c = (wchar_t)towlower(c);
+            if (!k.empty()) distinctGames.insert(k);
+        }
+        if (item.hasCurrentGame && !curGame.empty()) {
+            std::wstring k = curGame;
+            for (wchar_t& c : k) c = (wchar_t)towlower(c);
+            distinctGames.insert(k);
+        }
+        item.extraGamesCount = distinctGames.size() > 1 ? (int)distinctGames.size() - 1 : 0;
+
+        const std::wstring primaryName = item.hasCurrentGame
+            ? cleanGameDisplay(currentGameDisplay.empty() ? curGameName : currentGameDisplay)
+            : cleanGameDisplay(item.originGameName);
+        std::string disp = ToUtf8(primaryName.empty() ? item.originGameName : primaryName);
+        if (item.extraGamesCount > 0) {
+            disp += " +" + std::to_string(item.extraGamesCount);
+        }
+        item.originDisplay = disp;
+        item.pkgFiles = std::move(pkgFiles);
+
+        candidates.push_back(std::move(item));
+    }
+
+    if (candidates.empty()) return;
+
+    // Sort: current game profiles first, then largest weight (bytes) descending, then name
+    std::stable_sort(candidates.begin(), candidates.end(), [](const CloudProfileItem& a, const CloudProfileItem& b) {
+        if (a.hasCurrentGame != b.hasCurrentGame) return a.hasCurrentGame > b.hasCurrentGame;
+        if (a.totalBytes != b.totalBytes) return a.totalBytes > b.totalBytes;
+        return a.name < b.name;
+    });
+
+    {
+        std::lock_guard<std::mutex> lock(g_cloudImportMu);
+        if (g_cloudImportActive) return;
+        g_cloudImportItems = std::move(candidates);
+        g_cloudImportActive = true;
+    }
+    App::Get().Post([] {});
+}
+
 void CheckCloudForProfiles() {
     if (HasCloudImportModal() || g_checkingCloud.exchange(true)) return;
     std::thread([] {
         struct Guard {
             ~Guard() { g_checkingCloud = false; }
         } guard;
-        auto target = Target();
-        if (!target || !target->Ready()) return;
-
-        const std::vector<std::wstring> files = target->ListFiles();
-        if (files.empty()) return;
-
-        std::vector<Profile> allProfiles = profiles::LoadAll();
-        const std::wstring curGame = profiles::GameKey();
-        const std::wstring curGameName = profiles::DefaultGameName();
-        const std::wstring stateIni = StateIni();
-
-        std::vector<CloudProfileItem> candidates;
-
-        for (const std::wstring& file : files) {
-            if (GetPrivateProfileIntW(L"Deleted", file.c_str(), 0, stateIni.c_str()) != 0) continue;
-
-            uint64_t fileSteamId = 0;
-            std::wstring fileLocalId;
-            if (file.rfind(L"steam_", 0) == 0 && file.size() > 11) {
-                fileSteamId = _wcstoui64(file.substr(6, file.size() - 11).c_str(), nullptr, 10);
-            } else if (file.rfind(L"local_", 0) == 0 && file.size() > 11) {
-                fileLocalId = file.substr(6, file.size() - 11);
-            }
-
-            std::vector<uint8_t> pkg;
-            if (!target->Read(file, pkg)) continue;
-
-            FileList pkgFiles;
-            uint64_t pkgSteamId = 0;
-            uint8_t remoteHash[32] = {};
-            if (!Unpack(pkg, pkgFiles, &pkgSteamId, remoteHash)) continue;
-
-            CloudProfileItem item;
-            item.file = file;
-            item.steamId = fileSteamId != 0 ? fileSteamId : pkgSteamId;
-            memcpy(item.remoteHash, remoteHash, 32);
-            std::string rawTag;
-            if (target->RemoteTag(file, rawTag) && !rawTag.empty()) {
-                item.remoteTag = ToUtf8(target->Name()) + "|" + rawTag;
-            }
-            item.selected = true; // All selected by default
-
-            // Parse Meta info
-            for (const auto& [n, data] : pkgFiles) {
-                if (n == "Meta/name.txt" && !data.empty()) {
-                    item.name = FromUtf8(std::string(data.begin(), data.end()));
-                } else if (n == "Meta/origin_game.txt" && !data.empty()) {
-                    item.originGameKey = FromUtf8(std::string(data.begin(), data.end()));
-                } else if (n == "Meta/games.txt" && !data.empty()) {
-                    std::string str(data.begin(), data.end());
-                    size_t pos = 0;
-                    while (pos < str.size()) {
-                        size_t next = str.find('\n', pos);
-                        if (next == std::string::npos) next = str.size();
-                        std::string line = str.substr(pos, next - pos);
-                        pos = next + 1;
-                        size_t eq = line.find('=');
-                        if (eq != std::string::npos) {
-                            GameUse g{ FromUtf8(line.substr(0, eq)), FromUtf8(line.substr(eq + 1)) };
-                            item.games.push_back(g);
-                        }
-                    }
-                } else if (n == "Meta/stock_avatar.txt" && !data.empty()) {
-                    item.stockAvatar = atoi(std::string(data.begin(), data.end()).c_str());
-                } else if (n == "Meta/playtime.txt" && !data.empty()) {
-                    item.playtimeSeconds = _strtoui64(std::string(data.begin(), data.end()).c_str(), nullptr, 10);
-                } else if (n == "Meta/saved_at.txt" && !data.empty()) {
-                    item.cloudSavedAt = _strtoui64(std::string(data.begin(), data.end()).c_str(), nullptr, 10);
-                } else if (n == "Profile/avatar.png" && !data.empty()) {
-                    item.customAvatar = true;
-                    item.avatarBytes = data;
-                }
-            }
-            if (item.cloudSavedAt == 0) {
-                item.cloudSavedAt = target->ModifiedTime(file);
-            }
-
-            if (item.name.empty()) {
-                item.name = file;
-            }
-
-            // Check if this profile already exists locally (by SteamID, local ID, or profile name)
-            const Profile* match = nullptr;
-            for (const auto& p : allProfiles) {
-                if (item.steamId != 0 && p.steamId == item.steamId) {
-                    match = &p;
-                    break;
-                }
-                if (!fileLocalId.empty() && _wcsicmp(p.id.c_str(), fileLocalId.c_str()) == 0) {
-                    match = &p;
-                    break;
-                }
-                if (!p.guest && !item.name.empty() && _wcsicmp(p.name.c_str(), item.name.c_str()) == 0) {
-                    match = &p;
-                    break;
-                }
-            }
-
-            if (match) {
-                const std::vector<Entry> localFiles = Collect(*match);
-                uint8_t localHash[32] = {};
-                StateHash(localFiles, localHash);
-                const std::string localHex = ToUtf8(Hex(localHash, 32));
-                const std::string remoteHex = ToUtf8(Hex(remoteHash, 32));
-                if ((memcmp(localHash, remoteHash, 32) == 0 || remoteHex == LastRemoteHash(*match)) &&
-                    LastHash(*match) == localHex) {
-                    continue; // Identical and already synced
-                }
-                item.hasLocalMatch = true;
-                item.localProfileId = match->id;
-                uint64_t localTime = match->lastUsed;
-                for (const Entry& e : localFiles) {
-                    if (e.mtime > localTime) localTime = e.mtime;
-                }
-                item.localSavedAt = localTime;
-                item.action = (item.cloudSavedAt >= item.localSavedAt) ? CloudImportAction::UseCloud : CloudImportAction::UseLocal;
-            } else {
-                item.action = CloudImportAction::ImportNew;
-            }
-
-            auto cleanGameDisplay = [&](std::wstring raw) -> std::wstring {
-                if (raw.empty()) return {};
-                auto stripPrefix = [&](const wchar_t* pfx) {
-                    const size_t n = wcslen(pfx);
-                    if (raw.size() > n && _wcsnicmp(raw.c_str(), pfx, n) == 0) {
-                        raw = raw.substr(n);
-                        return true;
-                    }
-                    return false;
-                };
-                if (stripPrefix(L"Unity_Roaming_")) {
-                    if (raw.size() > 6 && _wcsicmp(raw.c_str() + raw.size() - 6, L"_Saves") == 0) raw.resize(raw.size() - 6);
-                    else if (raw.size() > 11 && _wcsicmp(raw.c_str() + raw.size() - 11, L"_SavesLocal") == 0) raw.resize(raw.size() - 11);
-                } else if (stripPrefix(L"Unity_")) {
-                    const size_t sep = raw.find(L'_');
-                    if (sep != std::wstring::npos && sep + 1 < raw.size()) {
-                        raw = raw.substr(sep + 1);
-                    }
-                } else {
-                    stripPrefix(L"UE_") || stripPrefix(L"SavedGames_") || stripPrefix(L"MyGames_") ||
-                    stripPrefix(L"LocalLow_") || stripPrefix(L"Local_") || stripPrefix(L"Roaming_");
-                }
-                for (wchar_t& c : raw) if (c == L'_') c = L' ';
-                while (!raw.empty() && raw.back() == L' ') raw.pop_back();
-                return raw;
-            };
-
-            // Fallback for older packages
-            if (item.originGameKey.empty() && !item.games.empty()) {
-                item.originGameKey = item.games.front().key;
-                item.originGameName = item.games.front().name;
-            }
-
-            if (item.originGameName.empty()) {
-                for (const auto& g : item.games) {
-                    if (g.key == item.originGameKey) {
-                        item.originGameName = g.name;
-                        break;
-                    }
-                }
-            }
-
-            if (item.originGameKey.empty()) {
-                for (const auto& [n, _] : pkgFiles) {
-                    if (n.rfind("Saves/", 0) == 0 && n.size() > 6) {
-                        size_t nextSlash = n.find('/', 6);
-                        std::string label = (nextSlash != std::string::npos) ? n.substr(6, nextSlash - 6) : n.substr(6);
-                        item.originGameName = FromUtf8(label);
-                        item.originGameKey = FromUtf8(label);
-                        break;
-                    } else if (n.rfind("Profile/Cloud/", 0) == 0 && n.size() > 14) {
-                        size_t nextSlash = n.find('/', 14);
-                        std::string appIdStr = (nextSlash != std::string::npos) ? n.substr(14, nextSlash - 14) : n.substr(14);
-                        if (appIdStr == "730") {
-                            item.originGameKey = L"csgo";
-                            item.originGameName = L"Counter-Strike: Global Offensive";
-                        } else if (appIdStr == "1966720") {
-                            item.originGameKey = L"lethalcompany";
-                            item.originGameName = L"Lethal Company";
-                        } else {
-                            item.originGameKey = FromUtf8(appIdStr);
-                            item.originGameName = FromUtf8(appIdStr);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if (item.originGameName.empty()) {
-                item.originGameName = i18n::Spanish() ? L"Juego desconocido" : L"Unknown Game";
-            }
-
-            // Current game AppIDs and save labels for accurate per-game breakdown
-            std::set<uint32_t> curAppIds;
-            if (uint32_t aid = UnrealSteamEmu::GetAppID()) curAppIds.insert(aid);
-            for (uint32_t aid : refix::mods::GameAppIds()) if (aid != 0) curAppIds.insert(aid);
-            std::set<std::string> curSaveLabels;
-            for (const saves::Location& loc : saves::DetectLocations()) curSaveLabels.insert(ToUtf8(loc.label));
-
-            // Compute total weight, save counts, achievements, and stats/inventory counts
-            item.totalBytes = pkg.size();
-            for (const auto& [n, data] : pkgFiles) {
-                item.totalBytes += data.size();
-                if (n.rfind("Meta/", 0) == 0 || n == "Profile/avatar.png") continue;
-                if (n.rfind("Saves/", 0) == 0 && n.size() > 6) {
-                    ++item.totalSaves;
-                    const size_t sl = n.find('/', 6);
-                    const std::string lbl = (sl != std::string::npos) ? n.substr(6, sl - 6) : n.substr(6);
-                    bool isCur = curSaveLabels.count(lbl) > 0;
-                    if (!isCur) {
-                        std::string lowerLbl = lbl, lowerKey = ToUtf8(curGame);
-                        for (char& c : lowerLbl) c = (char)tolower((unsigned char)c);
-                        for (char& c : lowerKey) c = (char)tolower((unsigned char)c);
-                        if (!lowerKey.empty() && lowerLbl.find(lowerKey) != std::string::npos) isCur = true;
-                    }
-                    if (isCur) ++item.currentGameSaves;
-                } else if (n.rfind("Profile/Cloud/", 0) == 0 && n.size() > 14) {
-                    ++item.totalSaves;
-                    const size_t sl = n.find('/', 14);
-                    const uint32_t aid = (uint32_t)strtoul(n.substr(14, sl == std::string::npos ? std::string::npos : sl - 14).c_str(), nullptr, 10);
-                    if (aid != 0 && curAppIds.count(aid)) ++item.currentGameSaves;
-                } else if (n.rfind("Profile/Stats/", 0) == 0 && n.size() > 14) {
-                    const size_t sl = n.find('/', 14);
-                    const uint32_t aid = (uint32_t)strtoul(n.substr(14, sl == std::string::npos ? std::string::npos : sl - 14).c_str(), nullptr, 10);
-                    const bool isCurApp = (aid != 0 && curAppIds.count(aid) > 0);
-                    std::string text(data.begin(), data.end()), line, sec;
-                    size_t pos = 0;
-                    while (pos < text.size()) {
-                        size_t nl = text.find('\n', pos);
-                        if (nl == std::string::npos) nl = text.size();
-                        line = text.substr(pos, nl - pos);
-                        pos = nl + 1;
-                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
-                        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
-                        if (line[0] == '[') {
-                            size_t rb = line.find(']');
-                            sec = (rb != std::string::npos) ? line.substr(1, rb - 1) : "";
-                            continue;
-                        }
-                        const size_t eq = line.find('=');
-                        if (eq == std::string::npos || eq == 0) continue;
-                        if (sec == "Achievements") {
-                            std::string v = line.substr(eq + 1);
-                            if (!v.empty() && v != "0") {
-                                ++item.totalAchievements;
-                                if (isCurApp) ++item.currentGameAchievements;
-                            }
-                        } else if (sec == "IntStats" || sec == "FloatStats" || sec == "AchievementProgress") {
-                            ++item.otherDataCount;
-                        }
-                    }
-                } else if (n.rfind("Profile/Inventory/", 0) == 0 || n.rfind("Profile/Data/", 0) == 0) {
-                    ++item.otherDataCount;
-                }
-            }
-
-            // Check if profile has data for current game
-            item.hasCurrentGame = (item.currentGameSaves > 0 || item.currentGameAchievements > 0);
-            std::wstring currentGameDisplay = curGameName;
-            if (!item.originGameKey.empty() && _wcsicmp(item.originGameKey.c_str(), curGame.c_str()) == 0) {
-                item.hasCurrentGame = true;
-            }
-            for (const auto& g : item.games) {
-                if (_wcsicmp(g.key.c_str(), curGame.c_str()) == 0) {
-                    item.hasCurrentGame = true;
-                    if (!g.name.empty() && _wcsicmp(g.name.c_str(), curGame.c_str()) != 0) {
-                        currentGameDisplay = g.name;
-                    }
-                    break;
-                }
-            }
-            if (!item.hasCurrentGame) {
-                for (const auto& [n, _] : pkgFiles) {
-                    if (n.find(ToUtf8(curGame)) != std::string::npos) {
-                        item.hasCurrentGame = true;
-                        break;
-                    }
-                }
-            }
-            if (item.playtimeSeconds == 0 && match && match->playtimeSeconds > 0) {
-                item.playtimeSeconds = match->playtimeSeconds;
-            }
-
-            std::set<std::wstring> distinctGames;
-            for (const auto& g : item.games) {
-                std::wstring k = g.key;
-                for (wchar_t& c : k) c = (wchar_t)towlower(c);
-                if (!k.empty()) distinctGames.insert(k);
-            }
-            if (item.hasCurrentGame && !curGame.empty()) {
-                std::wstring k = curGame;
-                for (wchar_t& c : k) c = (wchar_t)towlower(c);
-                distinctGames.insert(k);
-            }
-            item.extraGamesCount = distinctGames.size() > 1 ? (int)distinctGames.size() - 1 : 0;
-
-            const std::wstring primaryName = item.hasCurrentGame
-                ? cleanGameDisplay(currentGameDisplay.empty() ? curGameName : currentGameDisplay)
-                : cleanGameDisplay(item.originGameName);
-            std::string disp = ToUtf8(primaryName.empty() ? item.originGameName : primaryName);
-            if (item.extraGamesCount > 0) {
-                disp += " +" + std::to_string(item.extraGamesCount);
-            }
-            item.originDisplay = disp;
-            item.pkgFiles = std::move(pkgFiles);
-
-            candidates.push_back(std::move(item));
-        }
-
-        if (candidates.empty()) return;
-
-        // Sort: current game profiles first, then largest weight (bytes) descending, then name
-        std::stable_sort(candidates.begin(), candidates.end(), [](const CloudProfileItem& a, const CloudProfileItem& b) {
-            if (a.hasCurrentGame != b.hasCurrentGame) return a.hasCurrentGame > b.hasCurrentGame;
-            if (a.totalBytes != b.totalBytes) return a.totalBytes > b.totalBytes;
-            return a.name < b.name;
-        });
-
-        {
-            std::lock_guard<std::mutex> lock(g_cloudImportMu);
-            if (g_cloudImportActive) return;
-            g_cloudImportItems = std::move(candidates);
-            g_cloudImportActive = true;
-        }
-        App::Get().Post([] {});
+        CheckCloudForProfilesSync();
     }).detach();
 }
 
@@ -1301,19 +1828,26 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
                 updated.name = item.name;
                 updated.stockAvatar = item.stockAvatar;
                 updated.customAvatar = item.customAvatar;
+                if (item.playtimeSeconds > updated.playtimeSeconds) {
+                    updated.playtimeSeconds = item.playtimeSeconds;
+                }
                 for (const auto& g : item.games) {
                     profiles::AddGame(updated, g.key, g.name, false);
                 }
                 if (item.hasCurrentGame) {
                     profiles::AddGame(updated, curGame, curGameName, false);
                 }
+                const std::vector<Entry> oldLocal = Collect(updated);
+                uint8_t oldHash[32] = {};
+                StateHash(oldLocal, oldHash);
+                Backup(updated, oldLocal, oldHash);
                 if (profiles::Save(updated)) {
                     Apply(updated, item.pkgFiles);
                     MarkSyncedAfterApply(updated, item.remoteHash, item.remoteTag);
                     *it = updated;
                     ReFixLog("[Sync] Cloud overwrote local profile %s (%s)",
                              ToUtf8(updated.id).c_str(), ToUtf8(updated.name).c_str());
-                    if (g_profile && g_profile->id == updated.id) {
+                    if (IsActiveProfileId(updated.id)) {
                         ach::ReloadFromDisk();
                         App::Get().Post([id = updated.id] { App::Get().RestartWithProfile(id, false); });
                     }
@@ -1323,15 +1857,27 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
         }
 
         // ImportNew or KeepBoth
-        const std::wstring newName = (item.action == CloudImportAction::KeepBoth && item.hasLocalMatch)
-                                         ? (item.name + L" (Cloud)")
-                                         : item.name;
+        const bool isKeepBoth = (item.action == CloudImportAction::KeepBoth && item.hasLocalMatch);
+        const std::wstring newName = isKeepBoth ? (item.name + L" (Cloud)") : item.name;
         Profile newP = profiles::MakeNew(newName, allProfiles);
-        if (item.steamId != 0 && !(item.action == CloudImportAction::KeepBoth && item.hasLocalMatch)) {
-            newP.steamId = item.steamId;
+        if (!isKeepBoth) {
+            if (IsValidProfileIdHex(item.originalProfileId)) {
+                const bool idTaken = std::any_of(allProfiles.begin(), allProfiles.end(), [&](const Profile& existing) {
+                    return _wcsicmp(existing.id.c_str(), item.originalProfileId.c_str()) == 0;
+                });
+                if (!idTaken) newP.id = item.originalProfileId;
+            }
+            if (item.steamId != 0) {
+                const bool sidTaken = std::any_of(allProfiles.begin(), allProfiles.end(), [&](const Profile& existing) {
+                    return existing.steamId == item.steamId;
+                });
+                if (!sidTaken) newP.steamId = item.steamId;
+            }
+            newP.importedFromSteam = item.isSteamProfile;
         }
         newP.stockAvatar = item.stockAvatar;
         newP.customAvatar = item.customAvatar;
+        newP.playtimeSeconds = item.playtimeSeconds;
         newP.originGame = item.originGameKey.empty() ? curGame : item.originGameKey;
 
         if (!item.games.empty()) {
@@ -1359,6 +1905,10 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
             struct Guard {
                 ~Guard() { g_manualPushPending = false; }
             } guard;
+            while (g_busy.exchange(true)) Sleep(20);
+            struct BusyGuard {
+                ~BusyGuard() { g_busy = false; }
+            } busyGuard;
             auto target = Target();
             if (!target || !target->Ready()) return;
             for (const auto& job : jobs) {
@@ -1366,11 +1916,16 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
                 uint8_t localHash[32] = {};
                 StateHash(local, localHash);
                 std::vector<uint8_t> pkg;
-                if (BuildPackage(job.profile, local, localHash, pkg) && target->Write(job.file, pkg)) {
-                    SetSyncHashes(job.profile, localHash, localHash);
+                uint8_t actualHash[32] = {};
+                if (BuildPackage(job.profile, local, actualHash, pkg) && target->Write(job.file, pkg)) {
+                    SetSyncHashes(job.profile, localHash, actualHash);
                     std::string rTag;
                     if (target->RemoteTag(job.file, rTag) && !rTag.empty()) {
                         SetRemoteTag(job.profile, ToUtf8(target->Name()) + "|" + rTag);
+                    }
+                    if (IsActiveProfileId(job.profile.id)) {
+                        g_seenRemote = true;
+                        SetState(State::Synced);
                     }
                     ReFixLog("[Sync] Local overwrote cloud profile %s (%s)",
                              ToUtf8(job.profile.id).c_str(), ToUtf8(job.file).c_str());

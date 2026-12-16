@@ -3,6 +3,7 @@
 #include "refix_lan_types.h"
 #include "refix_lan_wire.h"
 #include "refix_lan_firewall.h"
+#include "refix_vpn_discovery.h"
 
 #include <memory>
 #include <functional>
@@ -72,6 +73,8 @@ public:
 
     LanEndpoint GetLocalDataEndpoint() const { return m_localDataEndpoint; }
     uint16_t GetDiscoveryPort() const { return m_discoveryPort; }
+    bool IsLocalHostIp(uint32_t ipHostOrder) const;
+    std::vector<LanEndpoint> GetKnownPeerEndpoints() const;
 
     // Transmission APIs
     bool BroadcastDiscovery(const void* data, size_t len, uint16_t targetPort = 0);
@@ -139,8 +142,8 @@ public:
     bool IsSameOrEquivalentEndpoint(const LanEndpoint& a, const LanEndpoint& b) const noexcept {
         if (a == b) return true;
         if (a.port == b.port && a.port != 0) {
-            bool aLocal = (a.ipv4 == 0x7F000001 || (m_localDataEndpoint.ipv4 != 0 && a.ipv4 == m_localDataEndpoint.ipv4));
-            bool bLocal = (b.ipv4 == 0x7F000001 || (m_localDataEndpoint.ipv4 != 0 && b.ipv4 == m_localDataEndpoint.ipv4));
+            bool aLocal = IsLocalHostIp(a.ipv4);
+            bool bLocal = IsLocalHostIp(b.ipv4);
             if (aLocal && bLocal) return true;
         }
         return false;
@@ -226,6 +229,12 @@ private:
     LanEndpoint m_localDataEndpoint;
     uint8_t m_localPrefixLen = 24;
     std::vector<uint32_t> m_interfaceBroadcasts;
+    void RefreshDiscoveryInterfacesLocked();
+    mutable std::mutex m_discoveryNetMutex;
+    std::vector<refix_vpn::EligibleInterface> m_eligibleInterfaces;
+    std::vector<refix_vpn::SubnetProbeTarget> m_vpnSubnetProbes;
+    std::vector<uint32_t> m_vpnDirectPeers;
+    uint64_t m_lastDiscoveryRefreshMs = 0;
     std::atomic<ILanTransportListener*> m_listener{nullptr};
     std::function<bool(const PeerId&)> m_admissionFilter;
     std::function<bool(const PeerId&, const LanEndpoint&)> m_endpointValidator;

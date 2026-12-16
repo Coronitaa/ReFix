@@ -120,4 +120,8 @@ bool ReplaceWithSteamOverlay();
 // Disable overlay completely: writes Enabled=false, BlockSteamOverlay=true to ReFix.ini
 bool DisableOverlayCompletely();
 
+// Preferred Windows network adapter name (empty = automatic following Windows default route / metrics).
+std::string PreferredNetworkAdapter();
+void SetPreferredNetworkAdapter(const std::string& adapter);
+
 } // namespace refix::overlay::settings

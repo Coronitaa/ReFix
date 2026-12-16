@@ -25,6 +25,8 @@
 #include <cstdarg>
 #include <cstring>
 #include "playfab/pf_http.h"
+#include "lan_core/refix_lan_core.h"
+#include "lan_core/refix_lan_transport.h"
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -339,86 +341,15 @@ namespace SteamP2PHook {
         static uint32_t s_localIp = 0;
         if (s_localIp != 0) return s_localIp;
 
-        const std::vector<uint32_t> customTargets = LoadCustomBroadcastIpv4s();
-
-        ULONG size = 16 * 1024;
-        std::vector<uint8_t> buf(size);
-        auto* aa = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-        ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-        if (GetAdaptersAddresses(AF_INET, flags, nullptr, aa, &size) == ERROR_BUFFER_OVERFLOW) {
-            buf.resize(size);
-            aa = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-        }
-        if (GetAdaptersAddresses(AF_INET, flags, nullptr, aa, &size) == NO_ERROR) {
-            uint32_t bestIp = 0;
-            int bestScore = -1;
-            for (auto* a = aa; a; a = a->Next) {
-                if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-                std::wstring fn = a->FriendlyName ? a->FriendlyName : L"";
-                std::wstring desc = a->Description ? a->Description : L"";
-                for (auto& c : fn) c = towlower(c);
-                for (auto& c : desc) c = towlower(c);
-                const wchar_t* vmKw[] = { L"vethernet", L"wsl", L"hyper-v", L"default switch", L"docker",
-                                          L"vmware", L"virtualbox", L"host-only", nullptr };
-                bool isVm = false;
-                for (int i = 0; vmKw[i]; ++i) {
-                    if (fn.find(vmKw[i]) != std::wstring::npos || desc.find(vmKw[i]) != std::wstring::npos) {
-                        isVm = true;
-                        break;
-                    }
-                }
-                if (isVm) continue;
-
-                const wchar_t* vpnKw[] = { L"radmin", L"zerotier", L"hamachi", L"tailscale", L"wireguard", L"tap", L"tun", nullptr };
-                bool isGamingVpn = false;
-                for (int i = 0; vpnKw[i]; ++i) {
-                    if (fn.find(vpnKw[i]) != std::wstring::npos || desc.find(vpnKw[i]) != std::wstring::npos) {
-                        isGamingVpn = true;
-                        break;
-                    }
-                }
-
-                bool hasGateway = (a->FirstGatewayAddress != nullptr);
-                for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
-                    if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
-                    uint32_t ip = ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
-                    if (ip == 0 || (ip >> 24) == 127 || (ip >> 16) == 0xA9FE) continue;
-
-                    uint8_t prefixLen = (u->OnLinkPrefixLength >= 1 && u->OnLinkPrefixLength <= 32) ? u->OnLinkPrefixLength : 24;
-                    uint32_t mask = (~0u) << (32 - prefixLen);
-                    bool matchesCustom = false;
-                    for (uint32_t t : customTargets) {
-                        if ((ip & mask) == (t & mask)) {
-                            matchesCustom = true;
-                            break;
-                        }
-                        // Radmin (26/8) and Hamachi (25/8) sometimes report /24 or /32 on Windows while peers span /8.
-                        if (((t >> 24) == 26 && (ip >> 24) == 26) || ((t >> 24) == 25 && (ip >> 24) == 25)) {
-                            matchesCustom = true;
-                            break;
-                        }
-                    }
-
-                    // Prefer adapters on the same subnet as CustomBroadcasts (e.g. gateway-less Radmin 26.x.x.x).
-                    int score = 0;
-                    if (matchesCustom) score += 500;
-                    if (!isGamingVpn && hasGateway) score += 200;
-                    else if (!isGamingVpn) score += 100;
-                    else if (hasGateway) score += 80;
-                    else score += 50;
-
-                    if (score > bestScore) {
-                        bestScore = score;
-                        bestIp = ip;
-                    }
-                }
-            }
-            if (bestIp != 0) {
-                s_localIp = bestIp;
+        if (refix::lan::ILanCore::Get().Transport().IsRunning()) {
+            uint32_t epIp = refix::lan::ILanCore::Get().Transport().GetLocalDataEndpoint().ipv4;
+            if (epIp != 0 && epIp != 0x7F000001u) {
+                s_localIp = epIp;
                 return s_localIp;
             }
         }
-        s_localIp = 0x7F000001u;
+        uint32_t resolved = refix::lan::ResolveLocalIpv4();
+        s_localIp = (resolved != 0) ? resolved : 0x7F000001u;
         return s_localIp;
     }
 

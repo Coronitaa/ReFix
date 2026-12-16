@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "upnp_firewall.h"
+#include "lan_core/refix_vpn_discovery.h"
 #include <natupnp.h>
 #include <wininet.h>
 #include <netfw.h>
@@ -142,6 +143,19 @@ void UnmapUPnPPort(uint16_t port) {
 std::string GetLocalIP() {
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return "127.0.0.1";
+
+    std::string preferredFilter = refix_vpn::ReadGlobalPreferredAdapter();
+    auto candidates = refix_vpn::CollectAdapterSelectCandidates({}, nullptr);
+    int bestIdx = refix_vpn::SelectBestAdapterIndex(candidates, preferredFilter);
+    if (bestIdx >= 0 && candidates[bestIdx].ipHostOrder != 0 && candidates[bestIdx].ipHostOrder != 0x7F000001u) {
+        const uint32_t ipHost = candidates[bestIdx].ipHostOrder;
+        char ipBuf[INET_ADDRSTRLEN] = {};
+        in_addr addr{};
+        addr.s_addr = htonl(ipHost);
+        if (inet_ntop(AF_INET, &addr, ipBuf, sizeof(ipBuf))) {
+            return ipBuf;
+        }
+    }
 
     char hostname[256];
     if (gethostname(hostname, sizeof(hostname)) == SOCKET_ERROR) {

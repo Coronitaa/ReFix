@@ -282,6 +282,10 @@ void MigrateOldRoot(const std::wstring& roaming) {
 } // namespace
 
 std::wstring RootDir() {
+    wchar_t overrideBuf[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"REFIX_APPDATA_OVERRIDE", overrideBuf, MAX_PATH) > 0 && overrideBuf[0]) {
+        return std::wstring(overrideBuf) + kRootName;
+    }
     static std::once_flag once;
     PWSTR roaming = nullptr;
     std::wstring root;

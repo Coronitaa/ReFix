@@ -6,6 +6,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <set>
+#include <unordered_set>
 #include <vector>
 #include <algorithm>
 
@@ -55,8 +57,8 @@ void DisableUdpConnReset(SOCKET s) {
 }
 
 std::string ResolveConfiguredLocalIp(const char*& outSource) {
-    for (const char* envName : { "REFIX_LOCAL_IP", "REFIX_LAN_INTERFACE_IP", "REFIX_BIND_IP" }) {
-        char buf[128] = {};
+    for (const char* envName : { "REFIX_LOCAL_IP", "REFIX_LAN_INTERFACE_IP", "REFIX_BIND_IP", "REFIX_NETWORK_LOCALIP", "REFIX_NETWORK_ADAPTER" }) {
+        char buf[256] = {};
         DWORD n = GetEnvironmentVariableA(envName, buf, (DWORD)sizeof(buf));
         if (n > 0 && n < sizeof(buf)) {
             std::string trimmed = Trim(std::string(buf, n));
@@ -70,6 +72,16 @@ std::string ResolveConfiguredLocalIp(const char*& outSource) {
     if (!cfgIp.empty()) {
         outSource = "[Network] LocalIP";
         return cfgIp;
+    }
+    std::string cfgAdapter = Trim(Config::Get().GetString("Network", "NetworkAdapter", ""));
+    if (!cfgAdapter.empty()) {
+        outSource = "[Network] NetworkAdapter";
+        return cfgAdapter;
+    }
+    std::string globalPref = refix_vpn::ReadGlobalPreferredAdapter();
+    if (!globalPref.empty()) {
+        outSource = "[Overlay] PreferredAdapter";
+        return globalPref;
     }
     return "";
 }
@@ -100,36 +112,8 @@ std::vector<uint32_t> ParseCustomBroadcastIps() {
     return out;
 }
 
-bool MatchesCustomBroadcastSubnet(uint32_t ip, uint8_t prefixLen, const std::vector<uint32_t>& targets) {
-    if (targets.empty()) return false;
-    uint32_t mask = (prefixLen >= 1 && prefixLen < 32) ? (~0u << (32 - prefixLen)) : 0xFFFFFFFFu;
-    for (uint32_t target : targets) {
-        if ((ip & mask) == (target & mask)) return true;
-        // Gaming VPNs share a fixed overlay block even when Windows reports a tighter adapter mask.
-        if ((ip & 0xFF000000u) == 0x1A000000u && (target & 0xFF000000u) == 0x1A000000u) return true;
-        if ((ip & 0xFF000000u) == 0x19000000u && (target & 0xFF000000u) == 0x19000000u) return true;
-        if ((ip & 0xFFC00000u) == 0x64400000u && (target & 0xFFC00000u) == 0x64400000u) return true;
-    }
-    return false;
-}
-
-// Best-effort local IPv4 with [Network] LocalIP override and adapter scoring.
+// Best-effort local IPv4 using Windows-preferred adapter scoring and [Network] LocalIP/NetworkAdapter override.
 LocalIpv4Info DiscoverLocalIpv4() {
-    ULONG outBufLen = 15000;
-    std::vector<uint8_t> buffer(outBufLen);
-    PIP_ADAPTER_ADDRESSES pAddresses = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-
-#ifndef GAA_FLAG_INCLUDE_GATEWAYS
-#define GAA_FLAG_INCLUDE_GATEWAYS 0x0080
-#endif
-    ULONG flags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
-    DWORD ret = GetAdaptersAddresses(AF_INET, flags, nullptr, pAddresses, &outBufLen);
-    if (ret == ERROR_BUFFER_OVERFLOW) {
-        buffer.resize(outBufLen);
-        pAddresses = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-        ret = GetAdaptersAddresses(AF_INET, flags, nullptr, pAddresses, &outBufLen);
-    }
-
     const char* explicitSource = nullptr;
     std::string explicitStr = ResolveConfiguredLocalIp(explicitSource);
     uint32_t explicitNetIp = 0;
@@ -138,135 +122,38 @@ LocalIpv4Info DiscoverLocalIpv4() {
         if (inet_pton(AF_INET, explicitStr.c_str(), &parsed) == 1 &&
             parsed.s_addr != 0 && parsed.s_addr != INADDR_NONE) {
             explicitNetIp = parsed.s_addr;
-        } else {
-            RFLOG(Net, "Transport: ignoring invalid %s '%s'", explicitSource, explicitStr.c_str());
         }
     }
 
-    struct Candidate {
-        uint32_t ip; // host byte order
-        uint8_t  prefixLen;
-        int      score;
-    };
-    std::vector<Candidate> candidates;
     const std::vector<uint32_t> customTargets = ParseCustomBroadcastIps();
+    std::vector<refix_vpn::AdapterSelectCandidate> candidates =
+        refix_vpn::CollectAdapterSelectCandidates(customTargets, nullptr);
 
-    if (ret == NO_ERROR) {
-        for (PIP_ADAPTER_ADDRESSES curr = pAddresses; curr != nullptr; curr = curr->Next) {
-            if (curr->OperStatus != IfOperStatusUp) continue;
-            if (curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-
-            std::string nameLower;
-            if (curr->FriendlyName) {
-                int len = WideCharToMultiByte(CP_UTF8, 0, curr->FriendlyName, -1, nullptr, 0, nullptr, nullptr);
-                if (len > 0) {
-                    nameLower.resize(len - 1);
-                    WideCharToMultiByte(CP_UTF8, 0, curr->FriendlyName, -1, &nameLower[0], len, nullptr, nullptr);
-                    std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(), [](unsigned char c){ return static_cast<char>(::tolower(c)); });
-                }
+    if (!candidates.empty()) {
+        std::string reason;
+        int bestIdx = refix_vpn::SelectBestAdapterIndex(candidates, explicitStr, &reason);
+        if (bestIdx >= 0) {
+            const auto& best = candidates[bestIdx];
+            if (explicitSource && !explicitStr.empty()) {
+                RFLOG(Net, "Transport: using configured %s '%s' -> %u.%u.%u.%u/%u [%s]",
+                      explicitSource, explicitStr.c_str(),
+                      (best.ipHostOrder >> 24) & 0xFF, (best.ipHostOrder >> 16) & 0xFF,
+                      (best.ipHostOrder >> 8) & 0xFF, best.ipHostOrder & 0xFF,
+                      (unsigned)best.prefixLen, best.friendlyName.c_str());
+            } else {
+                RFLOG(Net, "Transport: selected %u.%u.%u.%u/%u [%s] (%s, metric=%u, speed=%lluMbps)",
+                      (best.ipHostOrder >> 24) & 0xFF, (best.ipHostOrder >> 16) & 0xFF,
+                      (best.ipHostOrder >> 8) & 0xFF, best.ipHostOrder & 0xFF,
+                      (unsigned)best.prefixLen, best.friendlyName.c_str(), reason.c_str(),
+                      best.ipv4Metric, static_cast<unsigned long long>(best.linkSpeedBps / 1000000ULL));
             }
-            std::string descLower;
-            if (curr->Description) {
-                int len = WideCharToMultiByte(CP_UTF8, 0, curr->Description, -1, nullptr, 0, nullptr, nullptr);
-                if (len > 0) {
-                    descLower.resize(len - 1);
-                    WideCharToMultiByte(CP_UTF8, 0, curr->Description, -1, &descLower[0], len, nullptr, nullptr);
-                    std::transform(descLower.begin(), descLower.end(), descLower.begin(), [](unsigned char c){ return static_cast<char>(::tolower(c)); });
-                }
-            }
-
-            bool isGamingVpn = false;
-            const char* vpnKeywords[] = { "zerotier", "tailscale", "radmin", "hamachi", "wireguard", "wintun" };
-            for (const char* kw : vpnKeywords) {
-                if (nameLower.find(kw) != std::string::npos || descLower.find(kw) != std::string::npos) {
-                    isGamingVpn = true;
-                    break;
-                }
-            }
-
-            bool isVirtual = false;
-            const char* vKeywords[] = {
-                "virtual", "vbox", "vmware", "hyper-v", "hyperv", "wsl", "docker",
-                "tap", "tun", "host-only", "vethernet", "veth", "switch", "conmutador",
-                "npcap", "pcap", "bridge", "multiplexor", "pseudo", "loopback", "vmnet"
-            };
-            for (const char* kw : vKeywords) {
-                if (nameLower.find(kw) != std::string::npos || descLower.find(kw) != std::string::npos) {
-                    isVirtual = true;
-                    break;
-                }
-            }
-
-            bool hasGateway = (curr->FirstGatewayAddress != nullptr);
-
-            for (PIP_ADAPTER_UNICAST_ADDRESS u = curr->FirstUnicastAddress; u != nullptr; u = u->Next) {
-                if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
-                auto* sin = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
-                uint32_t netIp = sin->sin_addr.s_addr;
-                uint32_t ip = ntohl(netIp);
-                uint8_t prefixLen = (u->OnLinkPrefixLength >= 1 && u->OnLinkPrefixLength <= 32) ? u->OnLinkPrefixLength : 24;
-
-                if (explicitNetIp != 0 && netIp == explicitNetIp) {
-                    RFLOG(Net, "Transport: using configured %s %s/%u", explicitSource, explicitStr.c_str(), (unsigned)prefixLen);
-                    return { explicitNetIp, prefixLen };
-                }
-
-                if ((ip & 0xFF000000) == 0x7F000000) continue; // Loopback
-
-                bool isRfc1918_10 = ((ip & 0xFF000000) == 0x0A000000);   // 10.0.0.0/8
-                bool isRfc1918_172 = ((ip & 0xFFF00000) == 0xAC100000);  // 172.16.0.0/12
-                bool isRfc1918_192 = ((ip & 0xFFFF0000) == 0xC0A80000);  // 192.168.0.0/16
-                bool isApipa = ((ip & 0xFFFF0000) == 0xA9FE0000);       // 169.254.0.0/16
-                bool isVBoxDefault = ((ip & 0xFFFFFF00) == 0xC0A83800); // 192.168.56.0/24
-
-                int score = 0;
-                if (isGamingVpn && !isVirtual) {
-                    score += hasGateway ? 90 : 45;
-                } else if (curr->IfType == IF_TYPE_ETHERNET_CSMACD && !isVirtual) {
-                    score += hasGateway ? 120 : 60;
-                } else if (curr->IfType == IF_TYPE_IEEE80211 && !isVirtual) {
-                    score += hasGateway ? 110 : 50;
-                } else if (!isVirtual) {
-                    score += hasGateway ? 70 : 30;
-                } else {
-                    score -= isGamingVpn ? 25 : 100;
-                }
-
-                if (hasGateway) {
-                    score += 50;
-                } else if (!isGamingVpn) {
-                    score -= 40;
-                }
-
-                if (isRfc1918_192 || isRfc1918_10) {
-                    score += 30;
-                } else if (isRfc1918_172) {
-                    if (hasGateway && !isVirtual) {
-                        score += 20;
-                    } else if (!isGamingVpn) {
-                        score -= 80;
-                    }
-                }
-
-                if (isApipa) score -= 100;
-                if (isVBoxDefault) score -= 150;
-                if (MatchesCustomBroadcastSubnet(ip, prefixLen, customTargets)) score += 250;
-
-                candidates.push_back({ip, prefixLen, score});
-            }
+            return { htonl(best.ipHostOrder), best.prefixLen };
         }
     }
 
     if (explicitNetIp != 0) {
         RFLOG(Net, "Transport: using configured %s %s/24", explicitSource, explicitStr.c_str());
         return { explicitNetIp, 24 };
-    }
-
-    if (!candidates.empty()) {
-        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-            return a.score > b.score;
-        });
-        return { htonl(candidates.front().ip), candidates.front().prefixLen };
     }
 
     char host[256] = {0};
@@ -337,6 +224,12 @@ bool Transport::Start() {
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&ifAddr, sizeof(ifAddr));
     }
 
+    // Populate eligible VPN/LAN discovery state before joining multicast groups.
+    {
+        std::lock_guard<std::mutex> lk(m_discoveryMutex);
+        RefreshDiscoveryStateLocked();
+    }
+
     sockaddr_in bound{};
     int boundLen = sizeof(bound);
     getsockname(s, (sockaddr*)&bound, &boundLen);
@@ -373,10 +266,18 @@ bool Transport::Start() {
             if (setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq)) != 0)
                 RFLOG(Net, "Transport: joining %s failed (%d) - LAN discovery may be limited",
                       group.c_str(), WSAGetLastError());
-            // Also join on the advertised adapter; ANY may resolve to a different one.
+            // Also join on the advertised adapter and all eligible LAN/VPN adapters; ANY may resolve to only one.
             if (localIp != 0 && localIp != htonl(INADDR_LOOPBACK)) {
                 mreq.imr_interface.s_addr = localIp;
                 setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq));
+            }
+            std::lock_guard<std::mutex> lk(m_discoveryMutex);
+            for (const auto& iface : m_eligibleInterfaces) {
+                uint32_t netIf = htonl(iface.ipHostOrder);
+                if (netIf != 0 && netIf != localIp && netIf != htonl(INADDR_LOOPBACK)) {
+                    mreq.imr_interface.s_addr = netIf;
+                    setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq));
+                }
             }
         }
     }
@@ -447,12 +348,48 @@ void Transport::Stop() {
     m_socket = m_groupSocket = (uintptr_t)-1;
 }
 
+void Transport::RefreshDiscoveryStateLocked() {
+    uint32_t dummyPrimary = 0;
+    std::vector<refix_vpn::SubnetProbeTarget> newProbes;
+    auto ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes, &dummyPrimary);
+    for (auto& np : newProbes) {
+        for (const auto& old : m_vpnSubnetProbes) {
+            if (old.networkHostOrder == np.networkHostOrder && old.prefixLen == np.prefixLen) {
+                np.cursor = old.cursor;
+                break;
+            }
+        }
+    }
+    std::set<uint32_t> vpnIfIndices;
+    for (const auto& iface : ifaces) {
+        if (iface.isGamingVpn) {
+            vpnIfIndices.insert(iface.ifIndex);
+        }
+    }
+    std::set<uint32_t> localIps = refix_vpn::CollectLocalIpv4Set();
+    std::vector<uint32_t> directPeers = vpnIfIndices.empty()
+        ? std::vector<uint32_t>{}
+        : refix_vpn::CollectVpnPeerCandidates(localIps, vpnIfIndices);
+    m_eligibleInterfaces = std::move(ifaces);
+    m_vpnSubnetProbes = std::move(newProbes);
+    m_vpnDirectPeers = std::move(directPeers);
+    m_lastDiscoveryRefreshMs = GetTickCount64();
+}
+
 bool Transport::SendTo(const Endpoint& to, const void* data, size_t len) {
     if (!m_running || !to.Valid()) return false;
     uint32_t ipHost = ntohl(to.Ipv4);
     if (!refix::lan::LanFirewall::Get().IsAllowedIpv4(ipHost)) {
         refix::lan::LanFirewall::Get().RecordBlockedEgress();
         return false;
+    }
+    if (to.Ipv4 != htonl(INADDR_LOOPBACK) && to.Ipv4 != htonl(INADDR_BROADCAST)) {
+        std::lock_guard<std::mutex> lk(m_discoveryMutex);
+        auto it = std::find(m_knownPeers.begin(), m_knownPeers.end(), to);
+        if (it == m_knownPeers.end()) {
+            if (m_knownPeers.size() >= 64) m_knownPeers.erase(m_knownPeers.begin());
+            m_knownPeers.push_back(to);
+        }
     }
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -464,6 +401,30 @@ bool Transport::SendTo(const Endpoint& to, const void* data, size_t len) {
 
 bool Transport::SendToGroup(const void* data, size_t len) {
     if (!m_running) return false;
+
+    std::vector<refix_vpn::EligibleInterface> ifacesCopy;
+    std::vector<uint32_t> vpnDirectPeers;
+    std::vector<uint32_t> vpnPacedProbes;
+    std::vector<Endpoint> knownPeersCopy;
+    {
+        std::lock_guard<std::mutex> lk(m_discoveryMutex);
+        if (m_lastDiscoveryRefreshMs == 0 || (GetTickCount64() - m_lastDiscoveryRefreshMs) > 15000) {
+            RefreshDiscoveryStateLocked();
+        }
+        ifacesCopy = m_eligibleInterfaces;
+        vpnDirectPeers = m_vpnDirectPeers;
+        knownPeersCopy = m_knownPeers;
+        if (!m_vpnSubnetProbes.empty()) {
+            static size_t s_eosProbeIdx = 0;
+            size_t idx = s_eosProbeIdx % m_vpnSubnetProbes.size();
+            ++s_eosProbeIdx;
+            auto& probe = m_vpnSubnetProbes[idx];
+            uint32_t nextCur = probe.cursor;
+            vpnPacedProbes = refix_vpn::GeneratePacedSubnetProbeSlice(
+                probe.networkHostOrder, probe.prefixLen, probe.localIpHostOrder, probe.cursor, 64, &nextCur);
+            probe.cursor = nextCur;
+        }
+    }
 
     auto blastPort = [&](uint32_t addr, uint16_t port) {
         if (!refix::lan::LanFirewall::Get().IsAllowedIpv4(ntohl(addr))) {
@@ -493,19 +454,68 @@ bool Transport::SendToGroup(const void* data, size_t len) {
     // because some networks and virtual adapters drop multicast: duplicate
     // announcements are harmless, a missed lobby is not.
     bool any = blast(m_groupAddr);
+    for (const auto& iface : ifacesCopy) {
+        uint32_t ifNet = htonl(iface.ipHostOrder);
+        if (ifNet != 0 && ifNet != m_local.Ipv4 && (iface.isGamingVpn || iface.broadcastHostOrder != 0)) {
+            in_addr mif{};
+            mif.s_addr = ifNet;
+            if (setsockopt((SOCKET)m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&mif, sizeof(mif)) == 0) {
+                any = blast(m_groupAddr) || any;
+            }
+        }
+    }
+    if (m_local.Ipv4 != 0 && m_local.Ipv4 != htonl(INADDR_LOOPBACK)) {
+        in_addr restoreIf{};
+        restoreIf.s_addr = m_local.Ipv4;
+        setsockopt((SOCKET)m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&restoreIf, sizeof(restoreIf));
+    }
+
     any = blast(htonl(INADDR_BROADCAST)) || any;
     any = blast(htonl(INADDR_LOOPBACK)) || any;
+    uint32_t primaryBcastNet = 0;
     if (m_local.Ipv4 != 0 && m_local.Ipv4 != htonl(INADDR_LOOPBACK)) {
         blast(m_local.Ipv4);
         uint32_t hostIp = ntohl(m_local.Ipv4);
         if (m_localPrefixLen >= 1 && m_localPrefixLen < 31) {
             uint32_t mask = (~0u) << (32 - m_localPrefixLen);
-            blast(htonl(hostIp | ~mask));
+            primaryBcastNet = htonl(hostIp | ~mask);
+            blast(primaryBcastNet);
+        }
+    }
+    for (const auto& iface : ifacesCopy) {
+        if (iface.broadcastHostOrder != 0) {
+            uint32_t bNet = htonl(iface.broadcastHostOrder);
+            if (bNet != primaryBcastNet && bNet != htonl(INADDR_BROADCAST)) {
+                any = blast(bNet) || any;
+            }
         }
     }
     for (const Endpoint& extra : m_extraBroadcasts) {
         if (extra.Port != 0) any = blastPort(extra.Ipv4, extra.Port) || any;
         else any = blast(extra.Ipv4) || any;
+    }
+
+    // Layer-3 TUN VPN unicast discovery (EasyTier/Tailscale/WireGuard/Radmin)
+    std::unordered_set<uint64_t> sentUnicast;
+    auto sendUnicast = [&](uint32_t netIp, uint16_t port) {
+        if (netIp == 0 || port == 0 || netIp == m_local.Ipv4 || netIp == htonl(INADDR_LOOPBACK)) return;
+        uint64_t key = (static_cast<uint64_t>(netIp) << 16) | port;
+        if (!sentUnicast.insert(key).second) return;
+        any = blastPort(netIp, port) || any;
+    };
+    for (const auto& kp : knownPeersCopy) {
+        sendUnicast(kp.Ipv4, kp.Port);
+        sendUnicast(kp.Ipv4, m_groupPort);
+    }
+    for (uint32_t vpnHostIp : vpnDirectPeers) {
+        uint32_t netIp = htonl(vpnHostIp);
+        sendUnicast(netIp, m_groupPort);
+        for (uint16_t alt = kEosDiscoveryPortBase; alt <= kEosDiscoveryPortLast && alt <= kEosDiscoveryPortBase + 2; ++alt) {
+            sendUnicast(netIp, alt);
+        }
+    }
+    for (uint32_t probeHostIp : vpnPacedProbes) {
+        sendUnicast(htonl(probeHostIp), m_groupPort);
     }
     return any;
 }
@@ -535,6 +545,17 @@ void Transport::ReceiveLoop() {
             Endpoint ep;
             ep.Ipv4 = from.sin_addr.s_addr;
             ep.Port = ntohs(from.sin_port);
+            if (ep.Valid() && ep.Ipv4 != m_local.Ipv4 && ep.Ipv4 != htonl(INADDR_LOOPBACK)) {
+                auto localIps = refix_vpn::CollectLocalIpv4Set();
+                if (localIps.count(ntohl(ep.Ipv4)) == 0) {
+                    std::lock_guard<std::mutex> lk(m_discoveryMutex);
+                    auto it = std::find(m_knownPeers.begin(), m_knownPeers.end(), ep);
+                    if (it == m_knownPeers.end()) {
+                        if (m_knownPeers.size() >= 64) m_knownPeers.erase(m_knownPeers.begin());
+                        m_knownPeers.push_back(ep);
+                    }
+                }
+            }
             if (m_handler) m_handler(ep, buf.data(), (size_t)n);
         }
     }

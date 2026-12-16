@@ -4,6 +4,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../lan_core/refix_vpn_discovery.h"
 #include "overlay_app.h"
 #include "nvidia_reflex_block.h"
 #include "overlay_i18n.h"
@@ -406,7 +407,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     }
     if (!settingsOpen_) return;
     // Yield while a higher-priority sync modal is active so two modals never fight over OpenPopupStack[0].
-    if (sync::HasConflict() || sync::HasCloudImportModal()) return;
+    if (sync::HasConflict() || sync::HasCompareModal() || sync::HasCloudImportModal()) return;
     if (!ImGui::IsPopupOpen("##settings")) {
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
         ImGui::OpenPopup("##settings");
@@ -466,8 +467,12 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         { "PERSONALIZATION", "PERSONALIZACIÓN", { { kAppearance, ui::icon::Edit, "Appearance", "Aspecto" },
                                                   { kSound, ui::icon::Volume, "Sound", "Sonido" },
                                                   { kBlu, ui::icon::StarFill, "BLU membership", "Membresía BLU" } }, 3 },
-        { "GAME", "JUEGO", { { kPerformance, ui::icon::Speed, "Performance", "Rendimiento" },
-                             { kEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 2 },
+        { "GAME", "JUEGO", { { kPerformance, ui::icon::Speed, "Performance", "Rendimiento" }
+#if REFIX_STEAM_LINK
+                           , { kEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 2 },
+#else
+                           }, 1 },
+#endif
         { "PROFILES", "PERFILES", { { kSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
     };
     ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + headerH));
@@ -635,6 +640,59 @@ void App::DrawSettingsModal(ImVec2 viewport) {
             ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), rowStartY + btnH + ui::S(4)));
         }
 
+        SyncSection(ui::icon::Lan, i18n::T("Network Adapter", "Adaptador de Red"));
+        {
+            static std::vector<refix_vpn::EligibleInterface> s_ifaces;
+            static ULONGLONG s_lastIfaceRefresh = 0;
+            const ULONGLONG nowMs = GetTickCount64();
+            if (s_lastIfaceRefresh == 0 || (nowMs - s_lastIfaceRefresh) > 3000) {
+                s_ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces();
+                s_lastIfaceRefresh = nowMs;
+            }
+            const std::string curPref = settings::PreferredNetworkAdapter();
+            std::vector<std::string> adLabels;
+            std::vector<std::string> adValues;
+            adLabels.push_back(i18n::T("Automatic (Windows preferred)", "Automático (preferido de Windows)"));
+            adValues.push_back("");
+            int curAdIdx = 0;
+
+            for (const auto& iface : s_ifaces) {
+                if (iface.friendlyName.empty() || iface.ipHostOrder == 0) continue;
+                char ipBuf[32] = {};
+                snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u",
+                         (iface.ipHostOrder >> 24) & 0xFF, (iface.ipHostOrder >> 16) & 0xFF,
+                         (iface.ipHostOrder >> 8) & 0xFF, iface.ipHostOrder & 0xFF);
+                std::string lbl = iface.friendlyName + " — " + ipBuf;
+                if (iface.linkSpeedBps >= 1000000000ULL) {
+                    const uint64_t gbps = iface.linkSpeedBps / 1000000000ULL;
+                    lbl += " (" + std::to_string(gbps) + " Gbps)";
+                } else if (iface.linkSpeedBps >= 1000000ULL) {
+                    const uint64_t mbps = iface.linkSpeedBps / 1000000ULL;
+                    lbl += " (" + std::to_string(mbps) + " Mbps)";
+                }
+                if (iface.isWindowsBestRoute) {
+                    lbl += i18n::T(" [Default]", " [Predet.]");
+                }
+                if (!curPref.empty() && _stricmp(curPref.c_str(), iface.friendlyName.c_str()) == 0) {
+                    curAdIdx = static_cast<int>(adLabels.size());
+                }
+                adLabels.push_back(std::move(lbl));
+                adValues.push_back(iface.friendlyName);
+            }
+            if (!curPref.empty() && curAdIdx == 0) {
+                adLabels.push_back(curPref + i18n::T(" (Not connected)", " (Desconectado)"));
+                adValues.push_back(curPref);
+                curAdIdx = static_cast<int>(adLabels.size()) - 1;
+            }
+            if (ComboRow("net_adapter_combo",
+                         i18n::T("Preferred network adapter", "Adaptador de red preferido"),
+                         i18n::T("By default ReFix uses Windows' preferred interface (default route, metric, link speed). Override it here; applies on next launch.",
+                                 "Por defecto ReFix usa la interfaz preferida de Windows (ruta por defecto, métrica y velocidad). Puedes fijar otra aquí; aplica al reiniciar el juego."),
+                         adLabels[curAdIdx].c_str(), adLabels, &curAdIdx)) {
+                settings::SetPreferredNetworkAdapter(adValues[curAdIdx]);
+            }
+        }
+
         SyncSection(ui::icon::Switch, i18n::T("Overlay Mode", "Modo del Overlay"));
         ImGui::PushFont(f.caption);
         ui::TextColored(ui::color::Muted,
@@ -774,6 +832,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         g_draftPerGameDisplay = v.perGameDisplay;
         settings::Set(v);
         ui::ApplyStyle(ui::F().scale);
+        settings::SetPreferredNetworkAdapter("");
         settings::SetBridgeSettings(settings::BridgeSettings{ settings::BridgeMode::Spacewar, 0 });
 #if REFIX_STEAM_LINK
         steamlink::SetMaskAppId(0);
@@ -1577,6 +1636,12 @@ void App::DrawSyncSettings() {
         sync::SetFolder(sync::kLocalOnly);
     if (!chosen.empty() && ui::LinkButton(i18n::T("Back to automatic", "Volver a automática")))
         sync::SetFolder(L"");
+    if (active_ && !active_->guest && !effective.empty()) {
+        ImGui::Dummy(ImVec2(0, ui::S(4)));
+        if (ui::SecondaryButton(i18n::T("Compare local vs cloud", "Comparar local vs nube"), ImVec2(ui::S(240), ui::S(36)))) {
+            sync::StartCompareActiveProfile();
+        }
+    }
     bool autoSync = sync::AutoSync();
     if (SettingRow("autosync", i18n::T("Autosync", "Autosincronizar"),
                    i18n::T("Syncs a few seconds after the game saves, at most once every 5 minutes.",

@@ -263,11 +263,15 @@ void App::ImportFromSteam() {
                          "Conectando a Steam. Intenta importar de nuevo cuando se conecte.");
         return;
     }
-#endif
     steamImportRequested_ = true;
+#endif
 }
 
 void App::DrawSteamImportPopup() {
+#if !REFIX_STEAM_LINK
+    steamImportRequested_ = false;
+    return;
+#else
     static std::vector<ImportCardItem> s_items;
     static std::string s_emptyMsg;
     if (steamImportRequested_) {
@@ -397,6 +401,7 @@ void App::DrawSteamImportPopup() {
     else
         editor_.info = avatar ? T("Imported Steam name and avatar.", "Importados el nombre y el avatar de Steam.")
                               : T("Imported Steam name.", "Importado el nombre de Steam.");
+#endif
 }
 
 // "Import from another game": non-Steam profiles on this PC that this game does not list yet.
@@ -451,7 +456,7 @@ std::string FormatSavedTime(uint64_t ticks) {
 }
 
 void App::DrawCloudImportModal() {
-    if (sync::HasConflict() || !sync::HasCloudImportModal()) return;
+    if (sync::HasConflict() || sync::HasCompareModal() || !sync::HasCloudImportModal()) return;
     auto& items = sync::GetCloudImportItems();
     if (items.empty()) return;
 
@@ -470,7 +475,7 @@ void App::DrawCloudImportModal() {
 
     const ImVec2 vp = ImGui::GetIO().DisplaySize;
     constexpr float kWidth = 820.0f;
-    const float kCardH = anyConflict ? 258.0f : 208.0f;
+    const float kCardH = anyConflict ? 286.0f : 208.0f;
     constexpr float kGap = 12.0f;
     constexpr int kColumns = 3;
 
@@ -659,8 +664,21 @@ void App::DrawCloudImportModal() {
 
         if (item.hasLocalMatch) {
             const std::string localDate = FormatSavedTime(item.localSavedAt);
-            const std::string localLine = std::string(T("Local: ", "Local: ")) + (localDate.empty() ? T("Unknown", "Desconocida") : localDate);
-            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { localLine, ui::color::Muted } });
+            char localMetrics[192];
+            snprintf(localMetrics, sizeof(localMetrics),
+                     T("Local: %d saves · %d ach · %s", "Local: %d part · %d logros · %s"),
+                     item.localSummary.totalSaves, item.localSummary.totalAchievements,
+                     (localDate.empty() ? T("Unknown", "Desconocida") : localDate.c_str()));
+            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { localMetrics, ui::color::Muted } });
+            curY += lineH;
+
+            if (!item.diff.identical) {
+                char diffSummary[128];
+                snprintf(diffSummary, sizeof(diffSummary),
+                         T("Diff: %d mod · %d local+ · %d cloud+", "Dif: %d mod · %d local+ · %d nube+"),
+                         item.diff.filesModified, item.diff.filesOnlyLocal, item.diff.filesOnlyCloud);
+                drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { diffSummary, ui::color::SyncPending } });
+            }
 
             // 3-way conflict resolution pills: Cloud / Local / Both
             struct ChoiceOpt {

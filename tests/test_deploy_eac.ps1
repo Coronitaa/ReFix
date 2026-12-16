@@ -107,7 +107,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
 }
 '@
     [System.IO.File]::WriteAllText($childSrc, $childCode)
-    $compileCmd = "call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>&1 && cl /nologo /O2 /EHsc /utf-8 `"$childSrc`" /Fe`"$c1Exe`" user32.lib kernel32.lib /link /SUBSYSTEM:WINDOWS"
+    $compileArgs = "`"$childSrc`" /Fe`"$c1Exe`" user32.lib kernel32.lib /link /SUBSYSTEM:WINDOWS"
+    $vcVars = @(
+        "$env:ProgramFiles\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat",
+        "$env:ProgramFiles\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat",
+        "$env:ProgramFiles\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+        "$env:ProgramFiles\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+        "$env:ProgramFiles\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
+        "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ((Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+        $compileCmd = "cl /nologo /O2 /EHsc /utf-8 $compileArgs"
+    } elseif ($vcVars) {
+        $compileCmd = "call `"$vcVars`" >nul 2>&1 && cl /nologo /O2 /EHsc /utf-8 $compileArgs"
+    } else {
+        throw "Could not find cl.exe or vcvars64.bat to compile probe_child.exe"
+    }
     cmd /c $compileCmd | Out-Null
     Assert-True ($LASTEXITCODE -eq 0) "Failed to compile probe_child.exe"
 
@@ -191,6 +207,32 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     $d5 = Parse-Detect $c5
     Assert-True ($d5["ENGINE_TYPE"] -eq "Godot") "Case 5 expected Godot for embedded GDPC, got $($d5['ENGINE_TYPE'])"
     Write-Output "[PASS] Case 5: Godot embedded GDPC detection"
+
+    # -----------------------------------------------------------------
+    # Case 6: ReFix LAN (lanoffline) deploy without Steam Online helpers & InternetAccess=allow
+    # -----------------------------------------------------------------
+    $c6 = Join-Path $tmpRoot "lanoffline_case"
+    $c6Plug = Join-Path $c6 "TestGame_Data\Plugins\x86_64"
+    New-Item -ItemType Directory -Path (Join-Path $c6 "TestGame_Data\Managed"), $c6Plug -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c6 "TestGame.exe")
+    [System.IO.File]::WriteAllBytes((Join-Path $c6Plug "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIG_UNITY_STEAM"))
+    # Plant stale Steam Online helper artifacts from an older Mixed deploy to verify cleanup
+    [System.IO.File]::WriteAllBytes((Join-Path $c6Plug "refix_steamhost64.exe"), [System.Text.Encoding]::ASCII.GetBytes("STALE_HOST"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c6Plug "refix_steamlink64.dll"), [System.Text.Encoding]::ASCII.GetBytes("STALE_LINK"))
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c6 -BinDir $binDir -ExeDir $c6 `
+        -OnlineMode "lanoffline" -OverlayMode "steam" -GameName "TestLanOnly" -RealAppId "1478500" -MaskAppId "1478500" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 6 lanoffline deploy_helper exited with $LASTEXITCODE"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c6Plug "refix_steamhost64.exe"))) "Case 6 lanoffline must remove refix_steamhost64.exe"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c6Plug "refix_steamlink64.dll"))) "Case 6 lanoffline must remove refix_steamlink64.dll"
+    $deployedBytes = (Get-Item -LiteralPath (Join-Path $c6Plug "steam_api64.dll")).Length
+    $pureBytes = (Get-Item -LiteralPath (Join-Path $binDir "lan_offline\steam_api64.dll")).Length
+    Assert-True ($deployedBytes -eq $pureBytes) "Case 6 must deploy bin\lan_offline\steam_api64.dll"
+    $ini6 = Get-Content (Join-Path $c6 "ReFix.ini") -Raw
+    Assert-True ($ini6 -match "InternetAccess\s*=\s*allow") "Case 6 ReFix.ini must preserve InternetAccess = allow"
+    Assert-True ($ini6 -match "BlockSteamOverlay\s*=\s*true") "Case 6 ReFix.ini must block Steam overlay in ReFix LAN"
+    Write-Output "[PASS] Case 6: ReFix LAN (lanoffline) deploy without Steam helpers & InternetAccess=allow"
 
     Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
 } finally {

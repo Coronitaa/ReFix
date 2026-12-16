@@ -1101,7 +1101,7 @@ public:
             std::string name = r.ReadString();
             LanEndpoint ep = ViaTunnel(sender, r.ReadEndpoint());
             if (!ep.IsValid()) ep = sender;
-            if (sender.ipv4 == 0x7F000001 || (m_transport.GetLocalDataEndpoint().ipv4 != 0 && sender.ipv4 == m_transport.GetLocalDataEndpoint().ipv4)) ep.ipv4 = 0x7F000001;
+            if (m_transport.IsLocalHostIp(sender.ipv4)) ep.ipv4 = 0x7F000001;
 
             uint64_t extSteamId = 0;
             if (r.Remaining() >= 8) {
@@ -1178,7 +1178,7 @@ public:
             rec.revision = r.ReadU32();
             rec.hostEndpoint = ViaTunnel(sender, r.ReadEndpoint());
             if (!rec.hostEndpoint.IsValid()) rec.hostEndpoint = sender;
-            if (sender.ipv4 == 0x7F000001 || (m_transport.GetLocalDataEndpoint().ipv4 != 0 && sender.ipv4 == m_transport.GetLocalDataEndpoint().ipv4)) rec.hostEndpoint.ipv4 = 0x7F000001;
+            if (m_transport.IsLocalHostIp(sender.ipv4)) rec.hostEndpoint.ipv4 = 0x7F000001;
 
             uint32_t attrCount = r.ReadU32();
             if (!r.HasError() && attrCount <= 1000) {
@@ -1196,7 +1196,17 @@ public:
                     LobbyMember m;
                     m.peerId = r.ReadPeerId();
                     m.displayName = r.ReadString();
-                    m.endpoint = lan_bridge::Incoming(sender, pid, m.peerId, r.ReadEndpoint());
+                    LanEndpoint rawEp = r.ReadEndpoint();
+                    if (m.peerId == pid) {
+                        m.endpoint = ViaTunnel(sender, rawEp);
+                        if (!m.endpoint.IsValid()) m.endpoint = sender;
+                        if (m_transport.IsLocalHostIp(sender.ipv4)) m.endpoint.ipv4 = 0x7F000001;
+                    } else {
+                        m.endpoint = lan_bridge::Incoming(sender, pid, m.peerId, rawEp);
+                        if (m.endpoint.IsValid() && m_transport.IsLocalHostIp(m.endpoint.ipv4) && m_transport.IsLocalHostIp(sender.ipv4)) {
+                            m.endpoint.ipv4 = 0x7F000001;
+                        }
+                    }
                     m.isOwner = r.ReadBool();
                     if (r.HasError()) break;
                     rec.members.push_back(m);
@@ -1253,7 +1263,8 @@ public:
                             memInfo.machineId = m.peerId.high;
                             memInfo.state = PeerTransportState::Discovered;
                         }
-                        if (m.endpoint.IsValid()) memInfo.endpoint = m.endpoint;
+                        if (m.peerId == rec.ownerPeerId && rec.hostEndpoint.IsValid()) memInfo.endpoint = rec.hostEndpoint;
+                        else if (m.endpoint.IsValid()) memInfo.endpoint = m.endpoint;
                         else if (!memInfo.endpoint.IsValid()) memInfo.endpoint = rec.hostEndpoint;
                         if (!m.displayName.empty()) memInfo.displayName = m.displayName;
                         memInfo.externalId.platform = ExternalPlatform::Steam;
@@ -1314,7 +1325,7 @@ public:
             if (r.HasError()) return;
 
             LanEndpoint replyEp = clientEp.IsValid() ? clientEp : sender;
-            if (sender.ipv4 == 0x7F000001 || (m_transport.GetLocalDataEndpoint().ipv4 != 0 && sender.ipv4 == m_transport.GetLocalDataEndpoint().ipv4)) replyEp.ipv4 = 0x7F000001;
+            if (m_transport.IsLocalHostIp(sender.ipv4)) replyEp.ipv4 = 0x7F000001;
 
             auto lobOpt = m_lobby.GetLobby(lobbyId);
             if (!lobOpt || !m_lobby.IsHosting(lobbyId)) {
@@ -1411,7 +1422,7 @@ public:
                 rec.revision = r.ReadU32();
                 rec.hostEndpoint = ViaTunnel(sender, r.ReadEndpoint());
                 if (!rec.hostEndpoint.IsValid()) rec.hostEndpoint = sender;
-                if (sender.ipv4 == 0x7F000001 || (m_transport.GetLocalDataEndpoint().ipv4 != 0 && sender.ipv4 == m_transport.GetLocalDataEndpoint().ipv4)) rec.hostEndpoint.ipv4 = 0x7F000001;
+                if (m_transport.IsLocalHostIp(sender.ipv4)) rec.hostEndpoint.ipv4 = 0x7F000001;
 
                 uint32_t attrCount = r.ReadU32();
                 if (!r.HasError() && attrCount <= 1000) {
@@ -1429,7 +1440,17 @@ public:
                         LobbyMember m;
                         m.peerId = r.ReadPeerId();
                         m.displayName = r.ReadString();
-                        m.endpoint = lan_bridge::Incoming(sender, pid, m.peerId, r.ReadEndpoint());
+                        LanEndpoint rawEp = r.ReadEndpoint();
+                        if (m.peerId == pid) {
+                            m.endpoint = ViaTunnel(sender, rawEp);
+                            if (!m.endpoint.IsValid()) m.endpoint = sender;
+                            if (m_transport.IsLocalHostIp(sender.ipv4)) m.endpoint.ipv4 = 0x7F000001;
+                        } else {
+                            m.endpoint = lan_bridge::Incoming(sender, pid, m.peerId, rawEp);
+                            if (m.endpoint.IsValid() && m_transport.IsLocalHostIp(m.endpoint.ipv4) && m_transport.IsLocalHostIp(sender.ipv4)) {
+                                m.endpoint.ipv4 = 0x7F000001;
+                            }
+                        }
                         m.isOwner = r.ReadBool();
                         if (r.HasError()) break;
                         rec.members.push_back(m);

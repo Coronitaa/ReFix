@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal disabledelayedexpansion
-title ReFix - Universal AutoDeploy Tool v2.7.0
+title ReFix - Universal AutoDeploy Tool v2.7.4
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
@@ -14,7 +14,7 @@ echo:
 
 if not exist "%BIN_DIR%\online\steam_api64.dll" if not exist "%BIN_DIR%\lan\steam_api64.dll" if not exist "%BIN_DIR%\lan_offline\steam_api64.dll" if not exist "%BIN_DIR%\steam_api64.dll" (
     echo [ERROR] Required binaries not found in "%BIN_DIR%"!
-    echo Please make sure 'bin\lan' ^(ReFix Mixed, LAN + Online^), 'bin\lan_offline' ^(ReFix Offline LAN^) and/or 'bin\online' ^(ReFix Online Legacy^) contain steam_api64.dll.
+    echo Please make sure 'bin\lan' ^(ReFix Mixed, LAN + Online^), 'bin\lan_offline' ^(ReFix LAN without Steam^) and/or 'bin\online' ^(ReFix Online Legacy^) contain steam_api64.dll.
     goto ERROR_EXIT
 )
 
@@ -219,8 +219,8 @@ echo        to the same rooms over the Internet.
 echo      - Automatic per-PC identity: copy the patched game to other PCs as-is.
 echo      - Profile sync to Google Drive, OneDrive or a USB drive (overlay settings).
 echo:
-echo  [2] ReFix Offline LAN
-echo      - The LAN version of the previous release: local network only, no Steam services.
+echo  [2] ReFix LAN ^(No Steam Online Services^)
+echo      - Latest LAN emulator, overlay, protocols ^& Cloud Sync, without Steam online services.
 echo:
 echo  [3] ReFix Online Legacy via Steam
 echo      - The Online version of the previous release: uses the Steam client and Spacewar (AppID 480).

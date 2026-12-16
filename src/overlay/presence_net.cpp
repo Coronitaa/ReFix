@@ -16,6 +16,8 @@
 
 #include "../steam_p2p_hook.h"
 #include "../lan_core/refix_lan_core.h"
+#include "../lan_core/refix_vpn_discovery.h"
+#include <unordered_set>
 
 #if REFIX_STEAM_LINK
 #include "../steam_link/steam_link.h"
@@ -110,6 +112,8 @@ std::vector<Invite> g_inbox;
 // Remember retries briefly, rather than retaining every invite for the whole game session.
 std::map<std::pair<uint64_t, uint32_t>, ULONGLONG> g_seenInvites;
 std::vector<uint32_t> g_broadcasts;
+std::vector<uint32_t> g_vpnDirectPeers;
+std::vector<refix_vpn::SubnetProbeTarget> g_vpnProbes;
 // A new sender process must not reuse IDs starting at 1 while peers are still running.
 static uint32_t InitInviteId() {
     uint32_t id = (uint32_t)(GetTickCount64() ^ GetCurrentProcessId());
@@ -133,70 +137,83 @@ void SendTo(SOCKET s, uint32_t ip, uint16_t port, const std::vector<uint8_t>& da
 
 void RefreshBroadcasts() {
     std::vector<uint32_t> out = { 0xFFFFFFFFu, 0x7F000001u };
-    ULONG size = 16 * 1024;
-    std::vector<uint8_t> buf(size);
-    auto* aa = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    if (GetAdaptersAddresses(AF_INET, flags, nullptr, aa, &size) == ERROR_BUFFER_OVERFLOW) {
-        buf.resize(size);
-        aa = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    }
-    if (GetAdaptersAddresses(AF_INET, flags, nullptr, aa, &size) == NO_ERROR) {
-        for (auto* a = aa; a; a = a->Next) {
-            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-            if (a->FriendlyName || a->Description) {
-                std::wstring fn = a->FriendlyName ? a->FriendlyName : L"";
-                std::wstring desc = a->Description ? a->Description : L"";
-                for (auto& c : fn) c = towlower(c);
-                for (auto& c : desc) c = towlower(c);
-                const wchar_t* vkw[] = { L"vethernet", L"wsl", L"hyper-v", L"default switch", L"docker",
-                                         L"vmware", L"virtualbox", L"zerotier", L"hamachi", L"tap", L"tun",
-                                         L"tailscale", L"wireguard", L"host-only", nullptr };
-                bool isVirt = false;
-                for (int i = 0; vkw[i]; ++i) {
-                    if (fn.find(vkw[i]) != std::wstring::npos || desc.find(vkw[i]) != std::wstring::npos) {
-                        isVirt = true;
-                        break;
-                    }
-                }
-                if (isVirt) continue;
-            }
-            for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
-                if (u->Address.lpSockaddr->sa_family != AF_INET) continue;
-                const uint32_t ip = ntohl(reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr)->sin_addr.s_addr);
-                const uint8_t prefix = u->OnLinkPrefixLength;
-                if (prefix == 0 || prefix >= 31) continue;
-                const uint32_t mask = 0xFFFFFFFFu << (32 - prefix);
-                const uint32_t bcast = (ip & mask) | ~mask;
-                if (std::find(out.begin(), out.end(), bcast) == out.end()) out.push_back(bcast);
+    std::vector<refix_vpn::SubnetProbeTarget> newProbes;
+    auto ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes);
+    std::set<uint32_t> vpnIfIndices;
+    for (const auto& iface : ifaces) {
+        if (iface.broadcastHostOrder != 0 && iface.broadcastHostOrder != 0xFFFFFFFFu) {
+            if (std::find(out.begin(), out.end(), iface.broadcastHostOrder) == out.end()) {
+                out.push_back(iface.broadcastHostOrder);
             }
         }
-        if (std::find(out.begin(), out.end(), 0xFFFFFFFFu) == out.end()) out.push_back(0xFFFFFFFFu);
+        if (iface.isGamingVpn) {
+            vpnIfIndices.insert(iface.ifIndex);
+        }
     }
-    char iniPath[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, iniPath, MAX_PATH);
-    char* lastSlash = strrchr(iniPath, '\\');
-    if (lastSlash) *(lastSlash + 1) = '\0';
-    strcat_s(iniPath, "ReFix.ini");
+    std::set<uint32_t> localIps = refix_vpn::CollectLocalIpv4Set();
+    std::vector<uint32_t> directPeers = vpnIfIndices.empty()
+        ? std::vector<uint32_t>{}
+        : refix_vpn::CollectVpnPeerCandidates(localIps, vpnIfIndices);
+
+    std::vector<std::string> iniPaths;
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&RefreshBroadcasts), &hm) && hm) {
+        char modPath[MAX_PATH] = {};
+        if (GetModuleFileNameA(hm, modPath, MAX_PATH) > 0) {
+            std::string dp(modPath);
+            size_t slash = dp.find_last_of("\\/");
+            if (slash != std::string::npos) iniPaths.push_back(dp.substr(0, slash + 1) + "ReFix.ini");
+        }
+    }
+    char exePath[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        std::string ed(exePath);
+        size_t slash = ed.find_last_of("\\/");
+        if (slash != std::string::npos) ed = ed.substr(0, slash + 1);
+        iniPaths.push_back(ed + "ReFix.ini");
+        iniPaths.push_back(ed + "..\\ReFix.ini");
+        iniPaths.push_back(ed + "..\\..\\ReFix.ini");
+        iniPaths.push_back(ed + "..\\..\\..\\ReFix.ini");
+    }
+
     char customBuf[512] = {};
-    GetPrivateProfileStringA("Network", "CustomBroadcasts", "", customBuf, sizeof(customBuf), iniPath);
-    if (!customBuf[0]) {
-        GetPrivateProfileStringA("Unreal.Networking", "CustomBroadcasts", "", customBuf, sizeof(customBuf), iniPath);
+    for (const auto& cand : iniPaths) {
+        if (GetFileAttributesA(cand.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        GetPrivateProfileStringA("Network", "CustomBroadcasts", "", customBuf, sizeof(customBuf), cand.c_str());
+        if (!customBuf[0]) {
+            GetPrivateProfileStringA("Unreal.Networking", "CustomBroadcasts", "", customBuf, sizeof(customBuf), cand.c_str());
+        }
+        if (customBuf[0]) break;
     }
     if (customBuf[0]) {
         char* ctx = nullptr;
         char* token = strtok_s(customBuf, ",; ", &ctx);
         while (token) {
-            unsigned long ip = inet_addr(token);
+            std::string tok(token);
+            size_t colon = tok.find(':');
+            if (colon != std::string::npos) tok = tok.substr(0, colon);
+            unsigned long ip = inet_addr(tok.c_str());
             if (ip != INADDR_NONE && ip != 0) {
                 uint32_t nip = ntohl(ip);
                 if (std::find(out.begin(), out.end(), nip) == out.end()) out.push_back(nip);
+                if (std::find(directPeers.begin(), directPeers.end(), nip) == directPeers.end()) directPeers.push_back(nip);
             }
             token = strtok_s(nullptr, ",; ", &ctx);
         }
     }
     std::lock_guard<std::mutex> lock(g_mu);
+    for (auto& np : newProbes) {
+        for (const auto& old : g_vpnProbes) {
+            if (old.networkHostOrder == np.networkHostOrder && old.prefixLen == np.prefixLen) {
+                np.cursor = old.cursor;
+                break;
+            }
+        }
+    }
     g_broadcasts = std::move(out);
+    g_vpnDirectPeers = std::move(directPeers);
+    g_vpnProbes = std::move(newProbes);
 }
 
 std::vector<uint8_t> BuildPresence() {
@@ -442,12 +459,31 @@ void Housekeeping(ULONGLONG now, ULONGLONG& lastAnnounce, ULONGLONG& lastAdapter
     }
     std::vector<uint8_t> presence;
     std::vector<uint32_t> targets;
+    std::vector<uint32_t> unicastTargets;
+    std::vector<uint32_t> subnetProbeTargets;
     std::vector<std::pair<RemotePlayer, std::vector<uint8_t>>> resend;
     {
         std::lock_guard<std::mutex> lock(g_mu);
         if (g_local.steamId != 0 && (g_localDirty || now - lastAnnounce >= kAnnounceMs)) {
             presence = BuildPresence();
             targets = g_broadcasts;
+            unicastTargets = g_vpnDirectPeers;
+            for (const auto& kv : g_players) {
+                if (kv.second.ip != 0 && kv.second.ip != 0x7F000001u &&
+                    std::find(unicastTargets.begin(), unicastTargets.end(), kv.second.ip) == unicastTargets.end()) {
+                    unicastTargets.push_back(kv.second.ip);
+                }
+            }
+            if (!g_vpnProbes.empty()) {
+                static size_t s_presProbeIdx = 0;
+                size_t idx = s_presProbeIdx % g_vpnProbes.size();
+                ++s_presProbeIdx;
+                auto& probe = g_vpnProbes[idx];
+                uint32_t nextCur = probe.cursor;
+                subnetProbeTargets = refix_vpn::GeneratePacedSubnetProbeSlice(
+                    probe.networkHostOrder, probe.prefixLen, probe.localIpHostOrder, probe.cursor, 64, &nextCur);
+                probe.cursor = nextCur;
+            }
             g_localDirty = false;
             lastAnnounce = now;
         }
@@ -473,10 +509,25 @@ void Housekeeping(ULONGLONG now, ULONGLONG& lastAnnounce, ULONGLONG& lastAdapter
         g_outbox.erase(std::remove_if(g_outbox.begin(), g_outbox.end(), [](const PendingInvite& p) { return p.tries >= kInviteTries; }),
                        g_outbox.end());
     }
-    for (uint32_t ip : targets) {
-        SendTo(g_bcast, ip, kPresencePort, presence);
-        for (uint16_t alt = 47691; alt <= 47698; ++alt) {
-            SendTo(g_bcast, ip, alt, presence);
+    if (!presence.empty()) {
+        std::unordered_set<uint32_t> sentBcast;
+        for (uint32_t ip : targets) {
+            if (!sentBcast.insert(ip).second) continue;
+            SendTo(g_bcast, ip, kPresencePort, presence);
+            for (uint16_t alt = 47691; alt <= 47698; ++alt) {
+                SendTo(g_bcast, ip, alt, presence);
+            }
+        }
+        for (uint32_t ip : unicastTargets) {
+            if (!sentBcast.insert(ip).second) continue;
+            SendTo(g_bcast, ip, kPresencePort, presence);
+            for (uint16_t alt = 47691; alt <= 47694; ++alt) {
+                SendTo(g_bcast, ip, alt, presence);
+            }
+        }
+        for (uint32_t ip : subnetProbeTargets) {
+            if (!sentBcast.insert(ip).second) continue;
+            SendTo(g_bcast, ip, kPresencePort, presence);
         }
     }
 #if REFIX_STEAM_LINK

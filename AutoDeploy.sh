@@ -369,11 +369,13 @@ deploy_steam_x64() {
         fi
         cp -f "$src" "$d/steam_api64.dll"
         ok "Deployed ReFix $MODE steam_api64.dll to $d"
-        # ReFix Online + LAN: Valve's DLL and the helper for the optional Steam online services (overlay switch).
-        # Only products that ship the helper have them (not Offline LAN).
-        if [ "$MODE" = lan ] && [ -f "$PRODUCT_BIN/refix_steamhost64.exe" ] && [ -f "$BIN/valve/steam_api64.dll" ]; then
+        # ReFix Mixed: Valve's DLL and the helper for optional Steam online services (overlay switch).
+        # Pure ReFix LAN (lan_offline) never ships or leaves behind Steam online helpers.
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_steamhost64.exe" ] && [ -f "$BIN/valve/steam_api64.dll" ]; then
             cp -f "$BIN/valve/steam_api64.dll" "$d/refix_steamlink64.dll"
             cp -f "$PRODUCT_BIN/refix_steamhost64.exe" "$d/refix_steamhost64.exe"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$d/refix_steamlink64.dll" "$d/refix_steamhost64.exe"
         fi
     done < <({ dirs_with steam_api64.dll; dirs_with steam_api64_original.dll; } | sort -u)
 }
@@ -389,11 +391,13 @@ deploy_steam_x86() {
         backup_original "$d" steam_api.dll steam_api_original.dll
         cp -f "$src" "$d/steam_api.dll"
         ok "Deployed ReFix $MODE x86 steam_api.dll to $d"
-        if [ "$MODE" = lan ] && [ -f "$PRODUCT_BIN/x86/refix_steamhost.exe" ]; then
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/x86/refix_steamhost.exe" ]; then
             cp -f "$PRODUCT_BIN/x86/refix_steamhost.exe" "$d/refix_steamhost.exe"
             if [ -f "$BIN/valve/steam_api.dll" ]; then
                 cp -f "$BIN/valve/steam_api.dll" "$d/refix_steamlink.dll"
             fi
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$d/refix_steamlink.dll" "$d/refix_steamhost.exe"
         fi
     done < <({ dirs_with steam_api.dll; dirs_with steam_api_original.dll; } | sort -u)
 }
@@ -730,6 +734,7 @@ if [ "$MODE" = lan ] && [ -z "$OVERLAY" ] && [ -t 0 ]; then
     read -r -p "Overlay [1-3] (Enter = 1): " OVERLAY
 fi
 case "${OVERLAY,,}" in 2|steam) OVERLAY=steam ;; 3|none|off) OVERLAY=none ;; *) OVERLAY=refix ;; esac
+if [ "$PRODUCT_DIR" = lan_offline ] && [ "$OVERLAY" = steam ]; then OVERLAY=none; fi
 if [ "$OVERLAY" = refix ]; then OV_ENABLED=true; else OV_ENABLED=false; fi
 if [ "$OVERLAY" = steam ]; then OV_BLOCK=false; else OV_BLOCK=true; fi
 
@@ -768,16 +773,20 @@ else
        ! find "$GAME_DIR" -maxdepth 4 -type d -path '*/Plugins/x86_64' -print -quit 2>/dev/null | grep -q .; then
         cp -f "$PRODUCT_BIN/x86/steam_api.dll" "$EXE_DIR/steam_api.dll"
         ok "Deployed ReFix $MODE x86 steam_api.dll to $EXE_DIR"
-        if [ "$MODE" = lan ] && [ -f "$PRODUCT_BIN/x86/refix_steamhost.exe" ]; then
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/x86/refix_steamhost.exe" ]; then
             cp -f "$PRODUCT_BIN/x86/refix_steamhost.exe" "$EXE_DIR/refix_steamhost.exe"
             [ -f "$BIN/valve/steam_api.dll" ] && cp -f "$BIN/valve/steam_api.dll" "$EXE_DIR/refix_steamlink.dll"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$EXE_DIR/refix_steamhost.exe" "$EXE_DIR/refix_steamlink.dll"
         fi
     else
         cp -f "$PRODUCT_BIN/steam_api64.dll" "$EXE_DIR/steam_api64.dll"
         ok "Deployed ReFix $MODE steam_api64.dll to $EXE_DIR"
-        if [ "$MODE" = lan ] && [ -f "$PRODUCT_BIN/refix_steamhost64.exe" ] && [ -f "$BIN/valve/steam_api64.dll" ]; then
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_steamhost64.exe" ] && [ -f "$BIN/valve/steam_api64.dll" ]; then
             cp -f "$BIN/valve/steam_api64.dll" "$EXE_DIR/refix_steamlink64.dll"
             cp -f "$PRODUCT_BIN/refix_steamhost64.exe" "$EXE_DIR/refix_steamhost64.exe"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$EXE_DIR/refix_steamhost64.exe" "$EXE_DIR/refix_steamlink64.dll"
         fi
     fi
 fi

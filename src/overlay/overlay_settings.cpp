@@ -7,6 +7,7 @@
 #include "overlay_appearance_store.h"
 #include "overlay_sound.h"
 #include "overlay_sound_wav.h"
+#include "overlay_text.h"
 #include "profile_store.h"
 
 #include <windows.h>
@@ -396,13 +397,22 @@ const char* GetShortcutNameEs(OverlayShortcut sc) {
 }
 
 SteamOnline SteamOnlineChoice() {
+#if !REFIX_STEAM_LINK
+    return SteamOnline::Off;
+#else
     const int v = ReadBool(Ini(), kSection, L"SteamOnline");
     return v < 0 ? SteamOnline::Auto : v == 1 ? SteamOnline::On : SteamOnline::Off;
+#endif
 }
 
 void SetSteamOnline(bool on) {
+#if !REFIX_STEAM_LINK
+    (void)on;
+    return;
+#else
     CreateDirectoryW(profiles::RootDir().c_str(), nullptr);
     WritePrivateProfileStringW(kSection, L"SteamOnline", on ? L"1" : L"0", Ini().c_str());
+#endif
 }
 
 namespace {
@@ -527,6 +537,19 @@ bool DisableOverlayCompletely() {
     WritePrivateProfileStringA("Overlay", "Enabled", "false", ini.c_str());
     WritePrivateProfileStringA("Overlay", "BlockSteamOverlay", "true", ini.c_str());
     return true;
+}
+
+std::string PreferredNetworkAdapter() {
+    wchar_t buf[256] = {};
+    GetPrivateProfileStringW(L"Network", L"PreferredAdapter", L"", buf, 256, Ini().c_str());
+    return ToUtf8(Trim(buf));
+}
+
+void SetPreferredNetworkAdapter(const std::string& adapter) {
+    CreateDirectoryW(profiles::RootDir().c_str(), nullptr);
+    const std::wstring wval = FromUtf8(adapter);
+    WritePrivateProfileStringW(L"Network", L"PreferredAdapter", wval.empty() ? nullptr : wval.c_str(), Ini().c_str());
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, Ini().c_str());
 }
 
 } // namespace refix::overlay::settings

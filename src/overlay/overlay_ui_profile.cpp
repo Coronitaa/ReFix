@@ -278,13 +278,162 @@ void App::DrawSwitchConfirm() {
     ImGui::EndPopup();
 }
 
+namespace {
+
+std::string FormatSyncTimestamp(uint64_t ticks) {
+    if (ticks == 0) return {};
+    FILETIME ft{ (DWORD)(ticks & 0xFFFFFFFFULL), (DWORD)(ticks >> 32) };
+    FILETIME localFt{};
+    SYSTEMTIME st{};
+    if (!FileTimeToLocalFileTime(&ft, &localFt) || !FileTimeToSystemTime(&localFt, &st)) return {};
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%02u/%02u/%04u %02u:%02u", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute);
+    return buf;
+}
+
+std::string FormatSyncBytes(uint64_t bytes) {
+    char buf[32];
+    if (bytes >= 1024ULL * 1024ULL) {
+        snprintf(buf, sizeof(buf), "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        snprintf(buf, sizeof(buf), "%llu KB", (unsigned long long)((bytes + 1023ULL) / 1024ULL));
+    } else {
+        snprintf(buf, sizeof(buf), "%llu B", (unsigned long long)bytes);
+    }
+    return buf;
+}
+
+std::string FormatSyncPlaytime(uint64_t sec) {
+    if (sec == 0) return "0m";
+    const uint64_t mins = sec / 60;
+    const uint64_t hrs = mins / 60;
+    if (hrs > 0) return std::to_string(hrs) + "h " + std::to_string(mins % 60) + "m";
+    if (mins > 0) return std::to_string(mins) + "m";
+    return std::to_string(sec) + "s";
+}
+
+void DrawSyncSummaryCard(const char* id, const char* title, const char* iconGlyph, bool isNewer,
+                         bool missing, const sync::DataSnapshotSummary& sum, float width, float height) {
+    const ui::Fonts& f = ui::F();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + width, p0.y + height);
+
+    ui::DrawElement(dl, p0, p1, isNewer ? ui::color::AccentSoft : ui::color::Row, ui::S(12));
+    dl->AddRect(p0, p1, isNewer ? ui::color::Accent : ui::color::Border, ui::S(12), 0, isNewer ? ui::S(1.5f) : 1.0f);
+
+    const float pad = ui::S(12);
+    float y = p0.y + pad;
+
+    // Header: icon + title + optional "Newer" badge
+    ui::GlyphCentered(dl, f.body, f.body->FontSize, ImVec2(p0.x + pad + ui::S(8), y + f.strong->FontSize * 0.5f),
+                      isNewer ? ui::color::Accent : ui::color::Muted, iconGlyph);
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad + ui::S(24), y), ui::color::Text, title);
+    if (isNewer && !missing) {
+        const char* badge = T("Newer", "Más reciente");
+        const ImVec2 bsz = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, badge);
+        const float bpH = ui::S(6), bpV = ui::S(2);
+        const ImVec2 b1(p1.x - pad, y + f.caption->FontSize + bpV * 2);
+        const ImVec2 b0(b1.x - bsz.x - bpH * 2, y);
+        dl->AddRectFilled(b0, b1, ui::color::Accent, ui::S(6));
+        dl->AddText(f.caption, f.caption->FontSize, ImVec2(b0.x + bpH, b0.y + bpV), ui::color::AccentInk, badge);
+    }
+    y += f.strong->FontSize + ui::S(8);
+
+    if (missing) {
+        dl->AddText(f.body, f.body->FontSize, ImVec2(p0.x + pad, y), ui::color::Muted,
+                    T("No data stored here yet.", "Aún no hay datos aquí."), nullptr, width - pad * 2);
+        ImGui::SetCursorScreenPos(p0);
+        ImGui::Dummy(ImVec2(width, height));
+        (void)id;
+        return;
+    }
+
+    auto line = [&](const char* label, const std::string& val, ImU32 valCol = ui::color::Text) {
+        dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, y), ui::color::Muted, label);
+        const ImVec2 vsz = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, val.c_str());
+        dl->AddText(f.caption, f.caption->FontSize, ImVec2(p1.x - pad - vsz.x, y), valCol, val.c_str());
+        y += f.caption->FontSize + ui::S(5);
+    };
+
+    const std::string dt = FormatSyncTimestamp(sum.savedAt);
+    line(T("Saved:", "Guardado:"), dt.empty() ? std::string(T("Unknown", "Desconocido")) : dt);
+
+    std::string savesVal = std::to_string(sum.totalSaves);
+    if (sum.currentGameSaves > 0) savesVal += " (" + std::to_string(sum.currentGameSaves) + T(" here", " aquí") + ")";
+    line(T("Saves:", "Partidas:"), savesVal, sum.totalSaves > 0 ? ui::color::Text : ui::color::Muted);
+
+    std::string achVal = std::to_string(sum.totalAchievements);
+    if (sum.currentGameAchievements > 0) achVal += " (" + std::to_string(sum.currentGameAchievements) + T(" here", " aquí") + ")";
+    line(T("Achievements:", "Logros:"), achVal, sum.totalAchievements > 0 ? ui::color::Text : ui::color::Muted);
+
+    line(T("Stats & data:", "Stats y datos:"), std::to_string(sum.otherDataCount),
+         sum.otherDataCount > 0 ? ui::color::Text : ui::color::Muted);
+    line(T("Playtime:", "Tiempo:"), FormatSyncPlaytime(sum.playtimeSeconds));
+    line(T("Files / size:", "Archivos / tamaño:"),
+         std::to_string(sum.totalFiles) + " · " + FormatSyncBytes(sum.totalBytes));
+
+    ImGui::SetCursorScreenPos(p0);
+    ImGui::Dummy(ImVec2(width, height));
+    (void)id;
+}
+
+void DrawSyncComparisonPanel(const sync::DataSnapshotSummary& localSum, const sync::DataSnapshotSummary& cloudSum,
+                             bool cloudExists, const sync::SyncDiffDetails& diff) {
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float gap = ui::S(10);
+    const float cardW = (availW - gap) * 0.5f;
+    const float cardH = ui::S(168);
+
+    const bool localNewer = cloudExists && localSum.savedAt > cloudSum.savedAt;
+    const bool cloudNewer = cloudExists && cloudSum.savedAt > localSum.savedAt;
+
+    DrawSyncSummaryCard("##localcard", T("Local (This PC)", "Local (Este PC)"), ui::icon::Folder,
+                        localNewer, false, localSum, cardW, cardH);
+    ImGui::SameLine(0, gap);
+    DrawSyncSummaryCard("##cloudcard", T("Cloud", "Nube"), ui::icon::Cloud,
+                        cloudNewer, !cloudExists, cloudSum, cardW, cardH);
+
+    ImGui::Dummy(ImVec2(0, ui::S(6)));
+    ImGui::PushFont(ui::F().caption);
+    if (!cloudExists) {
+        ui::TextColored(ui::color::SyncPending,
+                        T("No cloud backup exists yet for this profile.", "Aún no existe copia en la nube para este perfil."));
+    } else if (diff.identical) {
+        ui::TextColored(ui::color::SyncOk,
+                        T("Local and cloud data are identical (up to date).",
+                          "Los datos locales y de la nube son idénticos (al día)."));
+    } else {
+        char dline[256];
+        snprintf(dline, sizeof(dline),
+                 T("Differences: %d modified · %d only local · %d only cloud (%d unchanged)",
+                   "Diferencias: %d modificados · %d solo local · %d solo nube (%d sin cambios)"),
+                 diff.filesModified, diff.filesOnlyLocal, diff.filesOnlyCloud, diff.filesSame);
+        ui::TextColored(ui::color::SyncPending, dline);
+
+        if (!diff.changedPaths.empty()) {
+            ImGui::Dummy(ImVec2(0, ui::S(4)));
+            const float listH = std::min(ui::S(86), (float)diff.changedPaths.size() * (ui::F().caption->FontSize + ui::S(3)) + ui::S(10));
+            ImGui::BeginChild("##syncdiffpaths", ImVec2(0, listH), ImGuiChildFlags_Borders, ImGuiWindowFlags_None);
+            for (const std::string& p : diff.changedPaths) {
+                ui::TextColored(ui::color::Muted, p.c_str());
+            }
+            ImGui::EndChild();
+        }
+    }
+    ImGui::PopFont();
+}
+
+} // namespace
+
 void App::DrawSyncConflictModal() {
     if (!sync::HasConflict()) return;
     if (!ImGui::IsPopupOpen("##syncconflict")) {
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !ImGui::IsPopupOpen("##settings")) return;
         ImGui::OpenPopup("##syncconflict");
     }
-    if (!BeginCenteredModal("##syncconflict", 520)) return;
+    const float modalW = std::min(680.0f, ImGui::GetIO().DisplaySize.x / std::max(0.5f, ui::F().scale) - 24.0f);
+    if (!BeginCenteredModal("##syncconflict", modalW)) return;
 
     const sync::ConflictInfo info = sync::GetConflict();
 
@@ -300,14 +449,16 @@ void App::DrawSyncConflictModal() {
     ImGui::PushTextWrapPos(0.0f);
     char buf[512];
     snprintf(buf, sizeof(buf),
-             T("Different saved data was found in Google Drive / Cloud for profile '%s'.\nWhich version do you want to keep?",
-               "Se encontraron datos guardados diferentes en Google Drive / Nube para el perfil '%s'.\n¿Qué versión prefieres conservar?"),
+             T("Different saved data was found in the cloud for profile '%s'. Compare both copies and choose which one to keep:",
+               "Se encontraron datos guardados diferentes en la nube para el perfil '%s'. Compara ambas copias y elige cuál conservar:"),
              ToUtf8(info.profileName).c_str());
     ui::TextColored(ui::color::Text, buf);
     ImGui::PopTextWrapPos();
     ImGui::PopFont();
 
-    ImGui::Dummy(ImVec2(0, ui::S(14)));
+    ImGui::Dummy(ImVec2(0, ui::S(10)));
+    DrawSyncComparisonPanel(info.localSummary, info.cloudSummary, true, info.diff);
+    ImGui::Dummy(ImVec2(0, ui::S(12)));
 
     const float availW = ImGui::GetContentRegionAvail().x;
     const float gap = ui::S(8);
@@ -348,6 +499,109 @@ void App::DrawSyncConflictModal() {
                       "Consejo: 'Conservar ambos' crea un perfil adicional '(Nube)' con las partidas descargadas para no perder nada."));
     ImGui::PopTextWrapPos();
     ImGui::PopFont();
+
+    ImGui::EndPopup();
+}
+
+void App::DrawSyncCompareModal() {
+    if (!sync::HasCompareModal()) return;
+    if (!ImGui::IsPopupOpen("##synccompare")) {
+        if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !ImGui::IsPopupOpen("##settings")) return;
+        ImGui::OpenPopup("##synccompare");
+    }
+    const float modalW = std::min(680.0f, ImGui::GetIO().DisplaySize.x / std::max(0.5f, ui::F().scale) - 24.0f);
+    if (!BeginCenteredModal("##synccompare", modalW)) return;
+
+    const sync::CompareReport rep = sync::GetCompareReport();
+
+    ImGui::PushFont(ui::F().heading);
+    ui::TextColored(ui::color::Accent, ui::icon::Cloud);
+    ImGui::SameLine();
+    ImGui::TextUnformatted(T("Compare Local vs Cloud", "Comparar Local vs Nube"));
+    ImGui::PopFont();
+
+    ImGui::PushFont(ui::F().caption);
+    ui::TextColored(ui::color::Muted,
+                    (ToUtf8(rep.profileName) + (rep.destination.empty() ? "" : " · " + ToUtf8(rep.destination))).c_str());
+    ImGui::PopFont();
+
+    ImGui::Dummy(ImVec2(0, ui::S(10)));
+
+    if (rep.loading) {
+        ImGui::PushFont(ui::F().body);
+        ui::TextColored(ui::color::Accent, T("Reading cloud data and comparing files...",
+                                             "Leyendo datos de la nube y comparando archivos..."));
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, ui::S(12)));
+        if (ui::SecondaryButton(T("Cancel", "Cancelar"), ImVec2(ui::S(130), ui::S(38))) ||
+            ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            sync::DismissCompareModal();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    if (!rep.error.empty()) {
+        ImGui::PushFont(ui::F().body);
+        ui::TextColored(ui::color::Danger, rep.error.c_str());
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, ui::S(12)));
+        if (ui::SecondaryButton(T("Close", "Cerrar"), ImVec2(ui::S(130), ui::S(38))) ||
+            ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            sync::DismissCompareModal();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    DrawSyncComparisonPanel(rep.local, rep.cloud, rep.cloudExists, rep.diff);
+    ImGui::Dummy(ImVec2(0, ui::S(12)));
+
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const float gap = ui::S(8);
+    if (!rep.cloudExists) {
+        const float btnW = (availW - gap) * 0.5f;
+        const ImVec2 bs(btnW, ui::S(38));
+        if (ui::PrimaryButton(T("Upload local to cloud", "Subir local a la nube"), bs)) {
+            sync::ApplyCompareUseLocal();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (ui::SecondaryButton(T("Close", "Cerrar"), bs) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            sync::DismissCompareModal();
+            ImGui::CloseCurrentPopup();
+        }
+    } else if (rep.diff.identical) {
+        if (ui::PrimaryButton(T("Close", "Cerrar"), ImVec2(ui::S(140), ui::S(38))) ||
+            ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            sync::DismissCompareModal();
+            ImGui::CloseCurrentPopup();
+        }
+    } else {
+        const float btnW = (availW - gap * 3.0f) / 4.0f;
+        const ImVec2 bs(btnW, ui::S(38));
+        if (ui::PrimaryButton(T("Use Cloud", "Usar Nube"), bs)) {
+            sync::ApplyCompareUseCloud();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (ui::SecondaryButton(T("Use Local", "Usar Local"), bs)) {
+            sync::ApplyCompareUseLocal();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (ui::SecondaryButton(T("Keep Both", "Ambos"), bs)) {
+            sync::ApplyCompareKeepBoth();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (ui::SecondaryButton(T("Close", "Cerrar"), bs) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            sync::DismissCompareModal();
+            ImGui::CloseCurrentPopup();
+        }
+    }
 
     ImGui::EndPopup();
 }
@@ -552,6 +806,7 @@ bool App::DrawEditorBody(bool firstRun) {
     ImGui::SetCursorScreenPos(ImVec2(top.x, g0.y + rows * cell + ui::S(10)));
 
     // Import buttons.
+#if REFIX_STEAM_LINK
     const float bw = (w - ui::S(10)) * 0.5f;
     const std::string imgLabel = std::string(ui::icon::Folder) + "  " + T("Import picture…", "Importar imagen…") + "##img";
     const std::string steamLabel = std::string(ui::icon::Import) + "  " + T("Import from Steam…", "Importar desde Steam…") + "##steam";
@@ -560,6 +815,10 @@ bool App::DrawEditorBody(bool firstRun) {
     if (ui::SecondaryButton(steamLabel.c_str(), ImVec2(bw, ui::S(40)))) ImportFromSteam();
     ui::Tooltip(T("Choose a Steam profile from this PC or an account signed in to Steam",
                   "Elige un perfil de Steam de este PC o una cuenta iniciada en Steam"));
+#else
+    const std::string imgLabel = std::string(ui::icon::Folder) + "  " + T("Import picture…", "Importar imagen…") + "##img";
+    if (ui::SecondaryButton(imgLabel.c_str(), ImVec2(w, ui::S(40)))) ImportImage();
+#endif
     if (editor_.creating) {
         const bool others = !profiles::FromOtherGames(allProfiles_, profiles::GameKey()).empty();
         const std::string otherLabel = std::string(ui::icon::Game) + "  " +
@@ -590,6 +849,7 @@ bool App::DrawEditorBody(bool firstRun) {
     }
     if (editor_.steamId) {
         std::string steamLabel = std::to_string(editor_.steamId);
+#if REFIX_STEAM_LINK
         if (editor_.steamIdFromSteam) {
             static uint64_t s_edSid = 0;
             static std::string s_edName;
@@ -607,9 +867,13 @@ bool App::DrawEditorBody(bool firstRun) {
                 steamLabel = s_edName + " (" + steamLabel + ")";
             }
         }
+#endif
         ImGui::PushFont(f.caption);
-        ui::TextColored(ui::color::Faint, (std::string(editor_.steamIdFromSteam ? T("Steam account: ", "Cuenta de Steam: ")
-                                                                  : T("Imported SteamID: ", "SteamID importado: ")) +
+        ui::TextColored(ui::color::Faint, (std::string(
+#if REFIX_STEAM_LINK
+                                                        editor_.steamIdFromSteam ? T("Steam account: ", "Cuenta de Steam: ") :
+#endif
+                                                        T("Imported SteamID: ", "SteamID importado: ")) +
                          steamLabel).c_str());
         ImGui::PopFont();
     }
