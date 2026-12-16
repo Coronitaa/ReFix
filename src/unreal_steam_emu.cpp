@@ -10008,6 +10008,13 @@ namespace UnrealSteamEmu {
     bool Networking_CloseP2PSessionWithUser(uint64_t steamIDRemote) {
         return g_steamNetworkingInstance.CloseP2PSessionWithUser(CSteamID(steamIDRemote));
     }
+    bool Networking_HasLanPeer(uint64_t steamIDRemote) {
+        auto target = ResolvePeerTargetFromSteamId(steamIDRemote);
+        if (target.found && target.endpoint.IsValid()) return true;
+        std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
+        auto it = g_peers.find(steamIDRemote);
+        return it != g_peers.end() && it->second.ip != 0 && it->second.port != 0;
+    }
 
 
     static void PatchEngineSecurityChecks() {

@@ -521,6 +521,22 @@ public:
     void AddServerBrowserPresenceKey(const char* key) override {
         UnrealSteamEmu::AddServerBrowserPresenceKey(key);
     }
+
+    bool GetP2PRelayBindIp(char* outBuf, size_t maxLen) override {
+        return CopyUtf8(ReFixP2PRelay::BindIp(), outBuf, maxLen);
+    }
+
+    void SetP2PRelayHandler(P2PRelayLocalUdpFn onLocalUdp, P2PRelayPeerPacketFn onPeerPacket, void* userData) override {
+        ReFixP2PRelay::SetPacketHandler(onLocalUdp, onPeerPacket, userData);
+    }
+
+    bool SendP2PRelayToLocalUdp(const void* data, size_t len, uint32_t targetIpHostOrder, uint16_t targetPort) override {
+        return ReFixP2PRelay::SendToLocalUdp(data, len, targetIpHostOrder, targetPort);
+    }
+
+    bool SendP2PRelayToPeer(uint64_t steamId, const void* data, size_t len, bool reliable) override {
+        return ReFixP2PRelay::SendToPeer(steamId, data, len, reliable);
+    }
 };
 
 LocalBackendImpl g_localBackend;

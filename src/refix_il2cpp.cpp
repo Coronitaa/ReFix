@@ -1401,13 +1401,51 @@ public:
     void LogLoadedAssemblies() override {
         ReFixIL2CPPScene::LogLoadedAssemblies();
     }
+    static bool IsHookableCodeTarget(const void* code) {
+        const uint8_t* p = static_cast<const uint8_t*>(code);
+        for (int hops = 0; hops < 4; ++hops) {
+            if (!p) return false;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) return false;
+            constexpr DWORD kExecFlags = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+            if ((mbi.Protect & kExecFlags) == 0) return false;
+            uintptr_t remain = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) - reinterpret_cast<uintptr_t>(p);
+            if (remain < 5) return false;
+
+            if (p[0] == 0xC3 || p[0] == 0xC2 || p[0] == 0xCC) return false;
+            if ((p[0] == 0x33 || p[0] == 0x31) && p[1] == 0xC0 && (p[2] == 0xC3 || p[2] == 0xC2)) return false;
+            if (p[0] == 0x32 && p[1] == 0xC0 && (p[2] == 0xC3 || p[2] == 0xC2)) return false;
+            if ((p[0] == 0xB0 || p[0] == 0x3C) && (p[2] == 0xC3 || p[2] == 0xC2)) return false;
+            if ((p[0] == 0x48 || p[0] == 0x66) && (p[1] == 0x33 || p[1] == 0x31) && p[2] == 0xC0 &&
+                (p[3] == 0xC3 || p[3] == 0xC2)) {
+                return false;
+            }
+            if (p[0] == 0xE9) {
+                int32_t rel = 0;
+                memcpy(&rel, p + 1, sizeof(rel));
+                p = p + 5 + rel;
+                continue;
+            }
+            return true;
+        }
+        return true;
+    }
+
     bool CreateHook(void* targetCode, void* detourFn, void** origFnOut) override {
         if (!targetCode || !detourFn) return false;
+        if (!IsHookableCodeTarget(targetCode)) {
+            ReFixLog("[IL2CPP] Refusing CreateHook on tiny ICF stub %p", targetCode);
+            return false;
+        }
         MH_Initialize();
         return MH_CreateHook(targetCode, detourFn, origFnOut) == MH_OK && MH_EnableHook(targetCode) == MH_OK;
     }
     bool QueueHook(void* targetCode, void* detourFn, void** origFnOut) override {
         if (!targetCode || !detourFn) return false;
+        if (!IsHookableCodeTarget(targetCode)) {
+            ReFixLog("[IL2CPP] Refusing QueueHook on tiny ICF stub %p", targetCode);
+            return false;
+        }
         MH_Initialize();
         return MH_CreateHook(targetCode, detourFn, origFnOut) == MH_OK && MH_QueueEnableHook(targetCode) == MH_OK;
     }
@@ -1463,6 +1501,16 @@ public:
     void* ThreadAttach() override { return ReFixIL2CPPScene::ThreadAttach(); }
     void ThreadDetach(void* threadHandle) override { ReFixIL2CPPScene::ThreadDetach(threadHandle); }
     uint32_t GcHandleNew(void* obj, bool pinned) override { return ReFixIL2CPPScene::GcHandleNew(obj, pinned); }
+    void* AllocObject(void* klass) override { return ReFixIL2CPPScene::AllocObject(klass); }
+    void* GetMethodReturnClass(void* method) override { return ReFixIL2CPPScene::GetMethodReturnClass(method); }
+    uint32_t GetClassValueSize(void* klass) override { return ReFixIL2CPPScene::GetClassValueSize(klass); }
+    void* UnboxObject(void* boxedObj) override { return ReFixIL2CPPScene::UnboxObject(boxedObj); }
+    void* FindMethodBySuffix(void* klass, const char* methodSuffix, int argc) override {
+        return ReFixIL2CPPScene::FindMethodBySuffix(klass, methodSuffix, argc);
+    }
+    bool HookMethodSlot(void* klass, void* method, void* detourFn, void** origFnOut) override {
+        return ReFixIL2CPPScene::HookMethodSlot(klass, method, detourFn, origFnOut);
+    }
 };
 
 static Il2CppRuntimeImpl g_runtimeImpl;

@@ -1,4 +1,9 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include "refix_il2cpp_scene.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -56,6 +61,12 @@ struct Api {
     void* (*class_get_methods)(void*, void**) = nullptr;
     const char* (*method_get_name)(void*) = nullptr;
     int (*class_get_rank)(void*) = nullptr;
+    void* (*method_get_return_type)(void*) = nullptr;
+    uint32_t (*method_get_param_count)(void*) = nullptr;
+    void* (*class_from_il2cpp_type)(void*) = nullptr;
+    void* (*class_from_type)(void*) = nullptr;
+    int32_t (*class_value_size)(void*, uint32_t*) = nullptr;
+    void* (*object_unbox)(void*) = nullptr;
     bool ready = false;
 };
 
@@ -102,6 +113,12 @@ const Api* GetApi() {
         Resolve(ga, g_api.class_get_methods, "il2cpp_class_get_methods");
         Resolve(ga, g_api.method_get_name, "il2cpp_method_get_name");
         Resolve(ga, g_api.class_get_rank, "il2cpp_class_get_rank");
+        Resolve(ga, g_api.method_get_return_type, "il2cpp_method_get_return_type");
+        Resolve(ga, g_api.method_get_param_count, "il2cpp_method_get_param_count");
+        Resolve(ga, g_api.class_from_il2cpp_type, "il2cpp_class_from_il2cpp_type");
+        Resolve(ga, g_api.class_from_type, "il2cpp_class_from_type");
+        Resolve(ga, g_api.class_value_size, "il2cpp_class_value_size");
+        Resolve(ga, g_api.object_unbox, "il2cpp_object_unbox");
         g_api.ready = g_api.domain_get && g_api.thread_attach && g_api.domain_get_assemblies &&
                       g_api.assembly_get_image && g_api.class_from_name && g_api.class_get_method_from_name &&
                       g_api.runtime_invoke && g_api.object_get_class && g_api.class_get_name &&
@@ -725,6 +742,61 @@ uint32_t GcHandleNew(void* obj, bool pinned) {
     return (api && api->gchandle_new && obj) ? api->gchandle_new(obj, pinned) : 0;
 }
 
+void* AllocObject(void* klass) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    return (api && api->object_new && klass) ? api->object_new(klass) : nullptr;
+}
+
+void* GetMethodReturnClass(void* method) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api || !method || !api->method_get_return_type) return nullptr;
+    void* retType = api->method_get_return_type(method);
+    if (!retType) return nullptr;
+    if (api->class_from_il2cpp_type) return api->class_from_il2cpp_type(retType);
+    if (api->class_from_type) return api->class_from_type(retType);
+    return nullptr;
+}
+
+uint32_t GetClassValueSize(void* klass) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api || !klass || !api->class_value_size) return 0;
+    uint32_t align = 0;
+    int32_t sz = api->class_value_size(klass, &align);
+    return sz > 0 ? static_cast<uint32_t>(sz) : 0;
+}
+
+void* UnboxObject(void* boxedObj) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    return (api && boxedObj && api->object_unbox) ? api->object_unbox(boxedObj) : nullptr;
+}
+
+void* FindMethodBySuffix(void* klass, const char* methodSuffix, int argc) {
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api || !klass || !methodSuffix || !api->class_get_methods || !api->method_get_name) return nullptr;
+    const size_t suffixLen = strlen(methodSuffix);
+    for (void* cur = klass; cur; cur = api->class_get_parent ? api->class_get_parent(cur) : nullptr) {
+        void* iter = nullptr;
+        while (void* m = api->class_get_methods(cur, &iter)) {
+            if (argc >= 0 && api->method_get_param_count && static_cast<int>(api->method_get_param_count(m)) != argc) {
+                continue;
+            }
+            const char* name = api->method_get_name(m);
+            if (!name) continue;
+            size_t len = strlen(name);
+            if (len >= suffixLen && strcmp(name + len - suffixLen, methodSuffix) == 0 &&
+                (len == suffixLen || name[len - suffixLen - 1] == '.')) {
+                return m;
+            }
+        }
+    }
+    return nullptr;
+}
+
 std::string ObjectToDisplayString(void* obj) {
     const Api* api = GetApi();
     ScopedAttach il2cppAttach(api);
@@ -872,6 +944,71 @@ void LogLoadedAssemblies() {
         const char* name = img ? api->image_get_name(img) : nullptr;
         ReFixLog("[IL2CPP-Scene]   [%zu] %s", i, name ? name : "?");
     }
+}
+
+namespace {
+
+bool IsExecutableCodePtr(const void* ptr) {
+    if (!ptr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) return false;
+    constexpr DWORD kExecFlags = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & kExecFlags) != 0;
+}
+
+} // namespace
+
+bool HookMethodSlot(void* klass, void* method, void* detourFn, void** origFnOut) {
+    if (!klass || !method || !detourFn) return false;
+    const Api* api = GetApi();
+    ScopedAttach il2cppAttach(api);
+    if (!api) return false;
+
+    void* origCode = GetMethodCodeFromMethod(method);
+    if (!origCode) return false;
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(klass, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) return false;
+    constexpr DWORD kReadFlags = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                 PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadFlags) == 0) return false;
+
+    uintptr_t baseAddr = reinterpret_cast<uintptr_t>(klass);
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    size_t scanLimit = static_cast<size_t>(std::min<uintptr_t>(regionEnd - baseAddr, 0x2000));
+    uint8_t* bytes = static_cast<uint8_t*>(klass);
+
+    size_t patchedSlots = 0;
+    void* savedOrig = nullptr;
+    for (size_t off = 0xE0; off + sizeof(void*) * 2 <= scanLimit; off += sizeof(void*)) {
+        auto** pair = reinterpret_cast<void**>(bytes + off);
+        if (pair[1] == method && IsExecutableCodePtr(pair[0])) {
+            if (!savedOrig) savedOrig = pair[0];
+            pair[0] = detourFn;
+            ++patchedSlots;
+        }
+    }
+
+    // Unity 2021.2+ (IL2CPP v29+) stores methodPointer at [0], virtualMethodPointer at [1], and klass at [4].
+    bool patchedMethodInfo = false;
+    MEMORY_BASIC_INFORMATION mbiMethod{};
+    if (VirtualQuery(method, &mbiMethod, sizeof(mbiMethod)) != 0 && mbiMethod.State == MEM_COMMIT &&
+        (mbiMethod.Protect & kReadFlags) != 0) {
+        uintptr_t mEnd = reinterpret_cast<uintptr_t>(mbiMethod.BaseAddress) + mbiMethod.RegionSize;
+        if (reinterpret_cast<uintptr_t>(method) + sizeof(void*) * 5 <= mEnd) {
+            auto** mf = static_cast<void**>(method);
+            if (mf[0] == origCode && mf[1] == origCode && mf[4] == klass) {
+                if (!savedOrig) savedOrig = mf[0];
+                mf[0] = detourFn;
+                mf[1] = detourFn;
+                patchedMethodInfo = true;
+            }
+        }
+    }
+
+    if (patchedSlots == 0 && !patchedMethodInfo) return false;
+    if (origFnOut) *origFnOut = savedOrig ? savedOrig : origCode;
+    return true;
 }
 
 } // namespace ReFixIL2CPPScene

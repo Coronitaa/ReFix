@@ -62,6 +62,11 @@ namespace ReFixIL2CPPScene {
     void* ThreadAttach();
     void ThreadDetach(void* threadHandle);
     uint32_t GcHandleNew(void* obj, bool pinned);
+    void* AllocObject(void* klass);
+    void* GetMethodReturnClass(void* method);
+    uint32_t GetClassValueSize(void* klass);
+    void* UnboxObject(void* boxedObj);
+    void* FindMethodBySuffix(void* klass, const char* methodSuffix, int argc);
 
     // UTF-8 text of a System.String; other objects as "<Namespace.Class> " + ToString().
     std::string ObjectToDisplayString(void* obj);
@@ -102,4 +107,7 @@ namespace ReFixIL2CPPScene {
 
     // Logs the names of all assemblies currently loaded in the IL2CPP domain (includes hot-update DLLs).
     void LogLoadedAssemblies();
+
+    // Patches a specific class vtable / MethodInfo slot without detouring shared ICF stubs.
+    bool HookMethodSlot(void* klass, void* method, void* detourFn, void** origFnOut);
 }

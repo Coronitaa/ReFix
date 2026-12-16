@@ -190,6 +190,12 @@ struct IIl2CppRuntime {
     virtual void* ThreadAttach() = 0;
     virtual void ThreadDetach(void* threadHandle) = 0;
     virtual uint32_t GcHandleNew(void* obj, bool pinned) = 0;
+    virtual void* AllocObject(void* klass) = 0;
+    virtual void* GetMethodReturnClass(void* method) = 0;
+    virtual uint32_t GetClassValueSize(void* klass) = 0;
+    virtual void* UnboxObject(void* boxedObj) = 0;
+    virtual void* FindMethodBySuffix(void* klass, const char* methodSuffix, int argc) = 0;
+    virtual bool HookMethodSlot(void* klass, void* method, void* detourFn, void** origFnOut) = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -200,6 +206,8 @@ using LocalHttpHandlerFn = bool (*)(const char* method, const char* host, const 
                                     const char* body, size_t bodyLen,
                                     LocalHttpReplyFn reply, void* replyCtx, void* userData);
 using RichPresenceEnumFn = void (*)(uint64_t steamId, const char* value, void* userData);
+using P2PRelayLocalUdpFn = void (*)(const uint8_t* data, size_t len, uint32_t srcIpHost, uint16_t srcPortHost, void* userData);
+using P2PRelayPeerPacketFn = void (*)(uint64_t fromSteamId, const uint8_t* data, size_t len, void* userData);
 
 struct ILocalBackend {
     virtual ~ILocalBackend() = default;
@@ -221,6 +229,10 @@ struct ILocalBackend {
     virtual bool GetFriendRichPresence(uint64_t steamId, const char* key, char* outBuf, size_t maxLen) = 0;
     virtual void EnumerateFriendsWithRichPresence(const char* key, RichPresenceEnumFn cb, void* userData) = 0;
     virtual void AddServerBrowserPresenceKey(const char* key) = 0;
+    virtual bool GetP2PRelayBindIp(char* outBuf, size_t maxLen) = 0;
+    virtual void SetP2PRelayHandler(P2PRelayLocalUdpFn onLocalUdp, P2PRelayPeerPacketFn onPeerPacket, void* userData) = 0;
+    virtual bool SendP2PRelayToLocalUdp(const void* data, size_t len, uint32_t targetIpHostOrder, uint16_t targetPort) = 0;
+    virtual bool SendP2PRelayToPeer(uint64_t steamId, const void* data, size_t len, bool reliable) = 0;
 };
 
 // ---------------------------------------------------------------------------

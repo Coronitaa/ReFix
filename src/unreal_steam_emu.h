@@ -203,6 +203,7 @@ namespace UnrealSteamEmu {
     bool Networking_ReadP2PPacket(void* pubDest, uint32_t cubDest, uint32_t* pcubMsgSize, uint64_t* psteamIDRemote, int nChannel);
     bool Networking_AcceptP2PSessionWithUser(uint64_t steamIDRemote);
     bool Networking_CloseP2PSessionWithUser(uint64_t steamIDRemote);
+    bool Networking_HasLanPeer(uint64_t steamIDRemote);
     int Matchmaking_GetFavoriteGameCount();
     bool Matchmaking_GetFavoriteGame(int iGame, uint32_t* pnAppID, uint32_t* pnIP, uint16_t* pnConnPort, uint16_t* pnQueryPort, uint32_t* punFlags, uint32_t* pRTime32LastPlayedOnServer);
     int Matchmaking_AddFavoriteGame(uint32_t nAppID, uint32_t nIP, uint16_t nConnPort, uint16_t nQueryPort, uint32_t unFlags, uint32_t rTime32);
