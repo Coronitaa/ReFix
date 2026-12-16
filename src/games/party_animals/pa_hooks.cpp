@@ -231,7 +231,51 @@ bool ActivateP2PModeInternal() {
     return success;
 }
 
+static std::atomic<bool> s_hotUpdateLoadFinished{ false };
+static std::atomic<DWORD> s_hotUpdateGateWaitStart{ 0 };
+static std::atomic<bool> s_enteredGateApplied{ false };
+
+typedef void (*fn_HotUpdateAssemblyGate_MarkLoadFinished_t)(void* method);
+static fn_HotUpdateAssemblyGate_MarkLoadFinished_t g_orig_HotUpdateAssemblyGate_MarkLoadFinished = nullptr;
+
+typedef uint8_t (*fn_HotUpdateNode_Predicate_t)(void* self, void* method);
+static fn_HotUpdateNode_Predicate_t g_orig_HotUpdateNode_Predicate = nullptr;
+
+void Hooked_HotUpdateAssemblyGate_MarkLoadFinished(void* method) {
+    if (g_orig_HotUpdateAssemblyGate_MarkLoadFinished) {
+        g_orig_HotUpdateAssemblyGate_MarkLoadFinished(method);
+    }
+    s_hotUpdateLoadFinished.store(true);
+    PaLog("[PA-Hooks] HotUpdateAssemblyGate.MarkLoadFinished -> all hot-update assemblies ready");
+}
+
+uint8_t Hooked_HotUpdateNode_WaitPredicate(void* self, void* method) {
+    uint8_t ready = g_orig_HotUpdateNode_Predicate ? g_orig_HotUpdateNode_Predicate(self, method) : 1;
+    if (!ready) return 0;
+    if (s_hotUpdateLoadFinished.load()) return 1;
+
+    // Allow immediate exit if HotUpdateManager hit a terminal failure phase (8).
+    if (void* mgr = AutoSingleton("Recreate", "HotUpdateManager")) {
+        if (ReadIntGetter(mgr, "get_phase") == 8) {
+            s_hotUpdateLoadFinished.store(true);
+            return 1;
+        }
+    }
+
+    DWORD now = GetTickCount();
+    if (now == 0) now = 1;
+    DWORD expected = 0;
+    s_hotUpdateGateWaitStart.compare_exchange_strong(expected, now);
+    if (now - s_hotUpdateGateWaitStart.load() < 20000) {
+        return 0;
+    }
+    PaLog("[PA-Hooks] HotUpdateNode gate timeout (20s); releasing login flow");
+    s_hotUpdateLoadFinished.store(true);
+    return 1;
+}
+
 bool SetCanEnterNemoLandOnInstance(void* instance, bool canEnter) {
+    if (canEnter && !s_hotUpdateLoadFinished.load()) return false;
     auto* rt = Il2cpp();
     if (!rt || !instance) return false;
     void* attached = rt->ThreadAttach();
@@ -479,9 +523,15 @@ void DrainPurchaseQueuesOnMainThread() {
 void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
     if (self) g_pSoundManagerInstance.store(self);
     if (g_orig_SoundManager_FixedUpdate) g_orig_SoundManager_FixedUpdate(self, method);
+    if (s_hotUpdateLoadFinished.load() && !s_enteredGateApplied.exchange(true)) {
+        if (void* loader = GetMenuSceneLoaderInstance()) {
+            SetCanEnterNemoLandOnInstance(loader, true);
+        }
+    }
     if (s_pendingMainThreadTransition.exchange(false)) {
         ConnectToP2PAndEnterMainMenu(g_pSelectServerPaneUiInstance.load());
     }
+    if (!pa::offline::IsFinished()) pa::offline::Tick();
     pa::offline::MainThreadTick();
     DrainPurchaseQueuesOnMainThread();
     TryShowLocalGameUiOnMainThread();
@@ -541,20 +591,11 @@ bool RunTransitionWatchdog() {
 }
 
 DWORD WINAPI PaWatcherThreadProc(LPVOID) {
-    auto* rt = Il2cpp();
-    if (!rt) return 0;
-
     bool watchdogDone = false;
     while (g_running.load()) {
         bool engaged = pa::offline::IsEngaged();
         Sleep(engaged ? 200 : kWatcherPollMs);
         if (!g_running.load()) break;
-        if (!pa::offline::IsFinished()) {
-            void* attached = rt->ThreadAttach();
-            pa::offline::Tick();
-            rt->ThreadDetach(attached);
-            engaged = pa::offline::IsEngaged();
-        }
         if (engaged && !s_offlineProbesArmed.exchange(true)) {
             ArmPostTransitionProbes(false);
         }
@@ -1572,17 +1613,38 @@ void InstallHooks() {
 
     HookBridgeLaunchAnimationDone();
 
+    if (void* kGate = rt->FindClass("Recreate", "HotUpdateAssemblyGate")) {
+        if (void* cGate = rt->GetMethodCode(kGate, "MarkLoadFinished", 0)) {
+            if (rt->QueueHook(cGate, (void*)&Hooked_HotUpdateAssemblyGate_MarkLoadFinished,
+                              (void**)&g_orig_HotUpdateAssemblyGate_MarkLoadFinished)) {
+                PaLog("[PA-Hooks] Hooked Recreate.HotUpdateAssemblyGate.MarkLoadFinished at %p", cGate);
+                queue("Recreate.LoginFlow", "HotUpdateNode/<>c", "<Execute>b__3_0", 0,
+                      (void*)&Hooked_HotUpdateNode_WaitPredicate,
+                      (void**)&g_orig_HotUpdateNode_Predicate);
+            }
+        }
+    }
+    if (!g_orig_HotUpdateAssemblyGate_MarkLoadFinished) {
+        s_hotUpdateLoadFinished.store(true);
+    }
+
     if (ReadIniBool("P2P", "ForwardGameLog", false)) {
         rt->InstallLogForward("Recreate", "RecreateLogger");
     }
 
     rt->ApplyQueuedHooks();
-    if (void* loader = GetMenuSceneLoaderInstance()) {
-        SetCanEnterNemoLandOnInstance(loader, true);
+    if (s_hotUpdateLoadFinished.load()) {
+        if (void* loader = GetMenuSceneLoaderInstance()) {
+            SetCanEnterNemoLandOnInstance(loader, true);
+        }
     }
 }
 
 } // namespace
+
+bool IsHotUpdateFinished() {
+    return s_hotUpdateLoadFinished.load();
+}
 
 void OnIl2CppReady() {
     auto* rt = Il2cpp();

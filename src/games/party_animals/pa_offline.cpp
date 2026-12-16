@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "pa_offline.h"
+#include "pa_hooks.h"
 #include "pa_mod_context.h"
 #include "pa_services.h"
 #include "pa_state.h"
@@ -344,7 +345,6 @@ void CompleteClientConfig() {
     void* retriever = AutoSingleton("Recreate.Scripts.Network.Account", "ConfigAsyncRetriever");
     void* klassResult = rt->FindClass("Recreate.Scripts.Network.Account", "ConfigRetrieverResult");
     if (!retriever || !klassResult) return;
-    g_configCompleted = true;
 
     void* lazy = nullptr;
     rt->GetField(retriever, "m_ConfigLazy", &lazy);
@@ -356,6 +356,7 @@ void CompleteClientConfig() {
     if (lazy) rt->GetField(lazy, "completionSource", &completion);
     void* result = completion ? BuildLocalConfigResult(klassResult) : nullptr;
     bool ok = result && rt->CallMethodWithObject(completion, "TrySetResult", result);
+    if (ok) g_configCompleted = true;
     PaLog("[PA-Offline] Client config %s (lazy=%p completionSource=%p)",
           ok ? "completed locally" : "could NOT be completed", lazy, completion);
 }
@@ -531,7 +532,7 @@ void Tick() {
 }
 
 void MainThreadTick() {
-    if (!g_engaged.load()) return;
+    if (!g_engaged.load() || !pa::hooks::IsHotUpdateFinished()) return;
     // Always let runtime catalog sync check ConfigDataManager & Shop tabs on main thread first
     pa::state::SyncRuntimeCatalogOnMainThread();
     if (g_mainThreadDone.load()) return;

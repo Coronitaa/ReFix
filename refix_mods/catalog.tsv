@@ -9,4 +9,4 @@
 #   sha256      SHA-256 of the package; a download that does not match is discarded
 # id	product	exe	match_file	match_text	file	sha256
 refix.csgo.lan_overhaul	lan	csgo.exe	csgo/steam.inf	ProductName=csgo	refix.csgo.lan_overhaul.rfmod	97f42e5611d4cdf3c6fb054abb7d796c38bea18e36030b2bbf5d6db56494da41
-refix.partyanimals.lan_overhaul	Party Animals	PartyAnimals.exe			refix.partyanimals.lan_overhaul.rfmod	ac60d0fcfdad3adb8b710e44742feb022697e3775c7cc4171faaacb2f7bf9912
+refix.partyanimals.lan_overhaul	Party Animals	PartyAnimals.exe			refix.partyanimals.lan_overhaul.rfmod	40319807c63c6fd282fe43a46e319b2f8bc48cda1c907a759f64636a50dc387b
