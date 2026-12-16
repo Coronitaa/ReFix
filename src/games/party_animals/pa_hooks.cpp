@@ -521,6 +521,36 @@ void DrainPurchaseQueuesOnMainThread() {
     }
 }
 
+void SyncNetworkStateCheckerOnMainThread() {
+    static DWORD s_lastCheckMs = 0;
+    DWORD now = GetTickCount();
+    if (now - s_lastCheckMs < 500) return;
+    s_lastCheckMs = now;
+
+    auto* rt = Il2cpp();
+    if (!rt || !rt->IsAvailable() || !pa::offline::IsFinished()) return;
+
+    void* kNsc = rt->FindClass("Recreate.Scripts.Network.Utilities", "NetworkStateChecker");
+    if (!kNsc) return;
+    void* mGet = rt->FindMethod(kNsc, "get_singleton", 0);
+    void* exc = nullptr;
+    void* nsc = mGet ? rt->InvokeMethod(mGet, nullptr, nullptr, &exc) : nullptr;
+    if (exc || !nsc) return;
+
+    bool authed = false;
+    int32_t state = 2; // NetworkState.Unknown
+    rt->GetField(nsc, "m_Authed", &authed);
+    rt->GetField(nsc, "m_State", &state);
+    if (!authed || state != 0) {
+        if (void* mConn = rt->FindMethod(kNsc, "Connected", 0)) {
+            void* exc2 = nullptr;
+            rt->InvokeMethod(mConn, nsc, nullptr, &exc2);
+            PaLog("[PA-Hooks] NetworkStateChecker.Connected() called (was authed=%d state=%d exc=%p)",
+                  authed ? 1 : 0, state, exc2);
+        }
+    }
+}
+
 void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
     if (self) g_pSoundManagerInstance.store(self);
     if (g_orig_SoundManager_FixedUpdate) g_orig_SoundManager_FixedUpdate(self, method);
@@ -534,6 +564,7 @@ void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
     }
     if (!pa::offline::IsFinished()) pa::offline::Tick();
     pa::offline::MainThreadTick();
+    SyncNetworkStateCheckerOnMainThread();
     DrainPurchaseQueuesOnMainThread();
     TryShowLocalGameUiOnMainThread();
     TickLocalScheduleJob();

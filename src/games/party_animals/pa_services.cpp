@@ -1,3 +1,5 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "pa_services.h"
 #include "pa_mod_context.h"
 #include "pa_rooms.h"
@@ -5,8 +7,10 @@
 #include "refix_gql.h"
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -498,15 +502,7 @@ std::string HandleOtherAccountsQuery(const std::string& query, bool byPlatformId
 }
 
 std::string BuildAccountKartInventoryObjectJson() {
-    static std::atomic<int64_t> s_kartVersion{ 1 };
-    int64_t ver = s_kartVersion.fetch_add(1, std::memory_order_relaxed);
-    return "{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
-           ",\"ownKartBody\":" + ReFixGql::JsonString(pa::state::GetOwnKartBodyJson()) +
-           ",\"ownKartComp\":" + ReFixGql::JsonString(pa::state::GetOwnKartCompJson()) +
-           ",\"equippedBodyInfo\":" + ReFixGql::JsonString(pa::state::GetEquippedBodyInfoJson()) +
-           ",\"equippedSeriesInfo\":" + ReFixGql::JsonString(pa::state::GetEquippedSeriesInfoJson()) +
-           ",\"lastEquippedSeriesId\":" + ReFixGql::JsonString(pa::state::GetLastEquippedSeriesId()) +
-           ",\"copyTimestamp\":0,\"version\":" + std::to_string(ver) + "}";
+    return pa::state::GetKartInventoryJson(LocalFakeId());
 }
 
 bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
@@ -754,8 +750,7 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
     }
     if (MatchesOp(operation, query, "accountKartLevelInfo")) {
         return send(200, ReFixGql::Success("accountKartLevelInfo",
-            "[{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
-            ",\"level\":1,\"exp\":0,\"nextExp\":100,\"hasPaidTicket\":false,\"collectedFreeRewards\":\"\",\"collectedPaidRewards\":\"\",\"version\":1}]"));
+            "[" + pa::state::GetKartLevelInfoJson(LocalFakeId()) + "]"));
     }
     if (MatchesOp(operation, query, "accountKartResearch")) {
         return send(200, ReFixGql::Success("accountKartResearch",
@@ -772,26 +767,24 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
             pa::state::UpdatePickedResearchingComp(LocalFakeId(), updates)));
     }
     if (MatchesOp(operation, query, "transferGeneralRP")) {
+        std::string bid = ReFixGql::StringArg(query, "bodyId");
+        int32_t rp = atoi(ReFixGql::ScalarArg(query, "generalRP").c_str());
         return send(200, ReFixGql::Success("transferGeneralRP",
-            "{\"research\":" + pa::state::GetKartResearchJson(LocalFakeId()) +
-            ",\"finance\":" + pa::state::GetFinanceJson() + "}"));
+            pa::state::TransferGeneralRP(LocalFakeId(), bid, rp)));
     }
     if (MatchesOp(operation, query, "unlockKartPaidLevel")) {
-        return send(200, ReFixGql::Success("unlockKartPaidLevel",
-            "{\"finance\":" + pa::state::GetFinanceJson() + "}"));
+        std::string finJson;
+        return send(200, ReFixGql::Success("unlockKartPaidLevel", pa::state::UnlockKartPaidLevel(finJson)));
     }
     if (MatchesOp(operation, query, "purchaseKartLevel")) {
+        int32_t fromLvl = atoi(ReFixGql::ScalarArg(query, "fromLevel").c_str());
+        int32_t targetLvl = atoi(ReFixGql::ScalarArg(query, "targetLevel").c_str());
         return send(200, ReFixGql::Success("purchaseKartLevel",
-            "{\"finance\":" + pa::state::GetFinanceJson() +
-            ",\"kartLevelInfo\":{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
-            ",\"level\":1,\"exp\":0,\"nextExp\":100,\"hasPaidTicket\":true,\"collectedFreeRewards\":\"\",\"collectedPaidRewards\":\"\",\"version\":2}}"));
+            pa::state::PurchaseKartLevel(LocalFakeId(), fromLvl, targetLvl)));
     }
     if (MatchesOp(operation, query, "claimKartLevelRewards")) {
         return send(200, ReFixGql::Success("claimKartLevelRewards",
-            "{\"kartLevelInfo\":{\"accountId\":" + ReFixGql::JsonString(LocalFakeId()) +
-            ",\"level\":1,\"exp\":0,\"nextExp\":100,\"hasPaidTicket\":false,\"collectedFreeRewards\":\"\",\"collectedPaidRewards\":\"\",\"version\":2}"
-            ",\"kartInventory\":" + BuildAccountKartInventoryObjectJson() +
-            ",\"kartResearch\":" + pa::state::GetKartResearchJson(LocalFakeId()) + "}"));
+            pa::state::ClaimKartLevelRewards(LocalFakeId())));
     }
 
     // Fishing & Seasonal / Events
@@ -863,11 +856,28 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
     }
 
     // Lobby / Matchmaking / Party
+    static std::mutex s_lobbyMutex;
     static std::string s_lastMatchPool = "None";
     static int s_lastMatchingMode = 486;
+    static std::string s_trackingNumber;
+    static uint32_t s_trackingSeq = 0;
+    static uint32_t s_ticketSeq = 0;
+    static bool s_matchmakingActive = false;
+    static uint64_t s_matchmakingStartMs = 0;
+    static std::string s_activeTicketId;
+    static uint64_t s_lastLobbyQueryMs = 0;
+
+    auto nextLobbyQueryMs = [&]() -> uint64_t {
+        uint64_t nowMs = (uint64_t)time(nullptr) * 1000ULL;
+        if (nowMs <= s_lastLobbyQueryMs) nowMs = s_lastLobbyQueryMs + 1;
+        s_lastLobbyQueryMs = nowMs;
+        return nowMs;
+    };
+
     if (MatchesOp(operation, query, "createAndJoinLobby")) {
         std::string mp = ReFixGql::StringArg(query, "matchPool");
         std::string mm = ReFixGql::ScalarArg(query, "matchingMode");
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
         if (!mp.empty()) s_lastMatchPool = mp;
         if (!mm.empty()) s_lastMatchingMode = atoi(mm.c_str());
         uint64_t steamId = Backend() ? Backend()->GetLocalSteamId() : 0;
@@ -888,21 +898,103 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         uint64_t steamId = Backend() ? Backend()->GetLocalSteamId() : 0;
         uint64_t nowSec = (uint64_t)time(nullptr);
         std::string fid = LocalFakeId();
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        uint64_t qMs = nextLobbyQueryMs();
         std::string inner =
             "{\"CreateTime\":" + std::to_string(nowSec) + ",\"Owner\":" + ReFixGql::JsonString(fid) +
             ",\"Members\":[" + ReFixGql::JsonString(fid) + "],\"GameState\":\"Idle\",\"Region\":\"us-east-1\""
             ",\"Id\":" + ReFixGql::JsonString("refix_lobby_" + std::to_string(steamId)) +
-            ",\"TicketId\":\"\",\"QueryTimestamp\":" + std::to_string(nowSec * 1000ULL) +
+            ",\"TicketId\":" + ReFixGql::JsonString(s_matchmakingActive ? s_activeTicketId : "") +
+            ",\"QueryTimestamp\":" + std::to_string(qMs) +
             ",\"IsXboxOnly\":0,\"IsPlayStationOnly\":0,\"FPInviters\":\"{}\",\"PSPlayerSessionId\":\"\""
             ",\"MatchPool\":" + ReFixGql::JsonString(s_lastMatchPool) +
             ",\"MatchingMode\":" + std::to_string(s_lastMatchingMode) + "}";
         PaLog("[PA-Services] lobbyInfo served (pool=%s mode=%d)", s_lastMatchPool.c_str(), s_lastMatchingMode);
         return send(200, ReFixGql::Success("lobbyInfo", "{\"data\":" + ReFixGql::JsonString(inner) + "}"));
     }
-    if (MatchesOp(operation, query, "startLobbyMatchmakingV2") || MatchesOp(operation, query, "describeLobbyMatchmaking")) {
+    if (MatchesOp(operation, query, "setLobbyData")) {
+        std::string dataStr = ReFixGql::StringArg(query, "data");
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        std::string mm = ReFixGql::JsonScalarMember(dataStr, "MatchingMode");
+        if (!mm.empty()) s_lastMatchingMode = atoi(mm.c_str());
+        std::string mp = ReFixGql::JsonStringMember(dataStr, "MatchPool");
+        if (!mp.empty()) s_lastMatchPool = mp;
+        return send(200, ReFixGql::Success("setLobbyData", "{\"ok\":true}"));
+    }
+    if (MatchesOp(operation, query, "createPlayerTrackingNumber")) {
         uint64_t steamId = Backend() ? Backend()->GetLocalSteamId() : 0;
-        return send(200, ReFixGql::Success(operation.c_str(),
-            "{\"ticketId\":" + ReFixGql::JsonString("refix_ticket_" + std::to_string(steamId)) + ",\"status\":\"SEARCHING\"}"));
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        if (s_trackingNumber.empty()) {
+            uint32_t codeVal = (uint32_t)((steamId ^ (++s_trackingSeq * 0x9e3779b9u)) & 0xFFFFFFu);
+            char codeBuf[16] = {};
+            snprintf(codeBuf, sizeof(codeBuf), "%06X", codeVal);
+            s_trackingNumber = codeBuf;
+        }
+        PaLog("[PA-Services] createPlayerTrackingNumber -> %s", s_trackingNumber.c_str());
+        return send(200, ReFixGql::Success("createPlayerTrackingNumber",
+            "{\"playerTrackingNumber\":" + ReFixGql::JsonString(s_trackingNumber) + "}"));
+    }
+    if (MatchesOp(operation, query, "clearPlayerTrackingNumber")) {
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        s_trackingNumber.clear();
+        return send(200, ReFixGql::Success("clearPlayerTrackingNumber", "{\"ok\":true}"));
+    }
+    if (MatchesOp(operation, query, "extractTrackingNumber")) {
+        std::string tn = ReFixGql::StringArg(query, "playerTrackingNumber");
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        std::string matched = (!tn.empty() && tn == s_trackingNumber) ? LocalFakeId() : std::string();
+        return send(200, ReFixGql::Success("extractTrackingNumber",
+            "{\"accountId\":" + ReFixGql::JsonString(matched) + "}"));
+    }
+    if (MatchesOp(operation, query, "joinLobbyByTrackingNumber")) {
+        std::string tn = ReFixGql::StringArg(query, "tn");
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        if (!tn.empty() && tn == s_trackingNumber) {
+            return send(200, "{\"code\":2416,\"message\":\"Already in target lobby\",\"result\":null}");
+        }
+        return send(200, "{\"code\":2425,\"message\":\"Invalid player tracking number\",\"result\":null}");
+    }
+    if (MatchesOp(operation, query, "startLobbyMatchmakingV2")) {
+        uint64_t steamId = Backend() ? Backend()->GetLocalSteamId() : 0;
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        s_activeTicketId = "refix_ticket_" + std::to_string(steamId) + "_" + std::to_string(++s_ticketSeq);
+        s_matchmakingActive = true;
+        s_matchmakingStartMs = GetTickCount64();
+        std::string inner = "{\"ticketId\":" + ReFixGql::JsonString(s_activeTicketId) +
+                            ",\"status\":\"SEARCHING\",\"punishTimeLeft\":0}";
+        PaLog("[PA-Services] startLobbyMatchmakingV2 ticket=%s", s_activeTicketId.c_str());
+        return send(200, ReFixGql::Success("startLobbyMatchmakingV2", "{\"data\":" + ReFixGql::JsonString(inner) + "}"));
+    }
+    if (MatchesOp(operation, query, "describeLobbyMatchmaking")) {
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        std::string status = "CANCELLED";
+        std::string reason;
+        std::string message;
+        if (s_matchmakingActive) {
+            uint64_t elapsed = GetTickCount64() - s_matchmakingStartMs;
+            if (elapsed < 10000ULL) {
+                status = "SEARCHING";
+            } else {
+                s_matchmakingActive = false;
+                status = "TIMED_OUT";
+                reason = "NoServerAvailable";
+                message = "Online matchmaking servers unavailable";
+            }
+        }
+        std::string inner = "{\"ticketId\":" + ReFixGql::JsonString(s_activeTicketId) +
+                            ",\"status\":" + ReFixGql::JsonString(status) +
+                            ",\"statusReason\":" + ReFixGql::JsonString(reason) +
+                            ",\"statusMessage\":" + ReFixGql::JsonString(message) + "}";
+        return send(200, ReFixGql::Success("describeLobbyMatchmaking", "{\"data\":" + ReFixGql::JsonString(inner) + "}"));
+    }
+    if (MatchesOp(operation, query, "cancelLobbyMatchmaking")) {
+        uint64_t steamId = Backend() ? Backend()->GetLocalSteamId() : 0;
+        std::lock_guard<std::mutex> lock(s_lobbyMutex);
+        s_matchmakingActive = false;
+        return send(200, ReFixGql::Success("cancelLobbyMatchmaking",
+            "{\"lobbyId\":" + ReFixGql::JsonString("refix_lobby_" + std::to_string(steamId)) +
+            ",\"ticketId\":" + ReFixGql::JsonString(s_activeTicketId) +
+            ",\"gameSessionConnectionInfo\":\"\",\"chosenSceneIds\":\"\"}"));
     }
 
     struct StaticOp { const char* name; const char* json; };
@@ -921,9 +1013,7 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         { "addLocalPlayer", "{\"ok\":true}" },
         { "removeLocalPlayer", "{\"ok\":true}" },
         { "removeLocalPlayers", "{\"ok\":true}" },
-        { "setLobbyData", "{\"ok\":true}" },
         { "disbandLobby", "{\"ok\":true}" },
-        { "cancelLobbyMatchmaking", "{\"ok\":true}" },
         { "fakeMatch", "{\"ok\":true}" },
         { "pingLobby", "{\"ok\":true}" },
         { "getMessage", "{\"messages\":[]}" },

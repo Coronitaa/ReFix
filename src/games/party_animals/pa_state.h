@@ -97,6 +97,13 @@ std::string GetKartResearchJson(const std::string& fakeAccountId);
 std::string UpdatePickedResearchingBody(const std::string& fakeAccountId, const std::string& bodyId);
 std::string UpdatePickedResearchingComp(const std::string& fakeAccountId,
                                         const std::vector<std::pair<std::string, std::string>>& updates);
+std::string TransferGeneralRP(const std::string& fakeAccountId, const std::string& bodyId, int32_t rp);
+int64_t NextKartInventoryVersion();
+std::string GetKartInventoryJson(const std::string& fakeAccountId);
+std::string GetKartLevelInfoJson(const std::string& fakeAccountId);
+std::string UnlockKartPaidLevel(std::string& outFinanceJson);
+std::string PurchaseKartLevel(const std::string& fakeAccountId, int32_t fromLevel, int32_t targetLevel);
+std::string ClaimKartLevelRewards(const std::string& fakeAccountId);
 
 // Store catalog & products
 bool LookupProduct(const std::string& productId, ProductMeta& out);

@@ -85,6 +85,26 @@ std::set<std::string> g_knownKartBodies;
 std::set<std::string> g_knownKartComps;
 std::string g_pickedResearchBody;
 std::map<std::string, std::string> g_pickedResearchComp;
+std::map<std::string, int32_t> g_kartBodyResearchRP;
+int32_t g_kartPassLevel = 1;
+int32_t g_kartPassExp = 0;
+bool g_kartPassPaid = false;
+int64_t g_kartPassVersion = 1;
+std::set<int32_t> g_kartPassFreeClaimed;
+std::set<int32_t> g_kartPassPaidClaimed;
+std::atomic<int64_t> g_kartInventoryVersion{ 1 };
+std::atomic<int64_t> g_kartResearchVersion{ 1 };
+
+struct KartLevelRewardMeta {
+    std::string itemId;
+    int32_t qty = 1;
+};
+struct KartLevelEntryMeta {
+    int32_t level = 1;
+    int32_t exp = 0;
+    std::vector<KartLevelRewardMeta> freeRewards;
+    std::vector<KartLevelRewardMeta> paidRewards;
+};
 
 // Live runtime catalog from IL2CPP ConfigDataManager & Shop
 std::mutex g_catalogMutex;
@@ -92,8 +112,10 @@ std::atomic<bool> g_catalogReady{ false };
 std::atomic<bool> g_shopPrefixesReady{ false };
 std::atomic<bool> g_defaultsSeeded{ false };
 std::atomic<bool> g_kartDefaultsSynced{ false };
+std::atomic<bool> g_kartLevelsSynced{ false };
 std::atomic<bool> g_locValidated{ false };
 std::atomic<DWORD> g_lastCatalogSyncMs{ 0 };
+std::map<int32_t, KartLevelEntryMeta> g_kartLevelEntries;
 std::map<int32_t, std::string> g_tabPrefixes;
 std::vector<ProductMeta> g_productList;
 std::map<std::string, ProductMeta> g_productById;
@@ -222,6 +244,39 @@ void ParseOwnItemsLocked(const std::string& json) {
     }
 }
 
+static std::string JoinIntSetCsv(const std::set<int32_t>& s) {
+    std::string out;
+    for (int32_t v : s) {
+        if (!out.empty()) out += ',';
+        out += std::to_string(v);
+    }
+    return out;
+}
+
+static std::set<int32_t> ParseIntSetCsv(const char* raw) {
+    std::set<int32_t> out;
+    if (!raw || !raw[0]) return out;
+    const char* p = raw;
+    while (*p) {
+        while (*p && !std::isdigit((unsigned char)*p) && *p != '-') ++p;
+        if (!*p) break;
+        int32_t v = (int32_t)strtol(p, const_cast<char**>(&p), 10);
+        if (v > 0) out.insert(v);
+    }
+    return out;
+}
+
+static std::string SerializeClaimedRewardsJsonMap(const std::set<int32_t>& s) {
+    std::string out = "{";
+    bool first = true;
+    for (int32_t lvl : s) {
+        if (!first) out += ',';
+        first = false;
+        out += "\"" + std::to_string(lvl) + "\":1";
+    }
+    return out + "}";
+}
+
 void SaveMetaLocked() {
     std::string ini = IniFile();
     WritePrivateProfileStringA("Profile", "DisplayName", g_displayName.c_str(), ini.c_str());
@@ -234,6 +289,13 @@ void SaveMetaLocked() {
     WritePrivateProfileStringA("Personalization", "AvatarFrameId", g_avatarFrameId.c_str(), ini.c_str());
     WritePrivateProfileStringA("Personalization", "PlayerCardBgId", g_playerCardBgId.c_str(), ini.c_str());
     WritePrivateProfileStringA("Kart", "LastEquippedSeriesId", g_lastEquippedSeriesId.c_str(), ini.c_str());
+    WritePrivateProfileStringA("Kart", "PickedResearchBody", g_pickedResearchBody.c_str(), ini.c_str());
+    WritePrivateProfileStringA("KartPass", "Level", std::to_string(g_kartPassLevel).c_str(), ini.c_str());
+    WritePrivateProfileStringA("KartPass", "Exp", std::to_string(g_kartPassExp).c_str(), ini.c_str());
+    WritePrivateProfileStringA("KartPass", "HasPaidTicket", g_kartPassPaid ? "1" : "0", ini.c_str());
+    WritePrivateProfileStringA("KartPass", "FreeClaimed", JoinIntSetCsv(g_kartPassFreeClaimed).c_str(), ini.c_str());
+    WritePrivateProfileStringA("KartPass", "PaidClaimed", JoinIntSetCsv(g_kartPassPaidClaimed).c_str(), ini.c_str());
+    WritePrivateProfileStringA("KartPass", "Version", std::to_string(g_kartPassVersion).c_str(), ini.c_str());
 }
 
 void SaveOwnItemsLocked() {
@@ -283,6 +345,18 @@ void LoadLocked() {
     g_playerCardBgId = buf;
     GetPrivateProfileStringA("Kart", "LastEquippedSeriesId", "", buf, sizeof(buf), ini.c_str());
     g_lastEquippedSeriesId = buf;
+    GetPrivateProfileStringA("Kart", "PickedResearchBody", "", buf, sizeof(buf), ini.c_str());
+    g_pickedResearchBody = buf;
+    g_kartPassLevel = (std::max<int32_t>)(1, (int32_t)readInt64("KartPass", "Level", 1));
+    g_kartPassExp = (std::max<int32_t>)(0, (int32_t)readInt64("KartPass", "Exp", 0));
+    g_kartPassPaid = readInt64("KartPass", "HasPaidTicket", 0) != 0;
+    g_kartPassVersion = (std::max<int64_t>)(1, readInt64("KartPass", "Version", 1));
+    char kpBuf[2048] = {};
+    GetPrivateProfileStringA("KartPass", "FreeClaimed", "", kpBuf, sizeof(kpBuf), ini.c_str());
+    g_kartPassFreeClaimed = ParseIntSetCsv(kpBuf);
+    kpBuf[0] = '\0';
+    GetPrivateProfileStringA("KartPass", "PaidClaimed", "", kpBuf, sizeof(kpBuf), ini.c_str());
+    g_kartPassPaidClaimed = ParseIntSetCsv(kpBuf);
 
     std::string s = ReadWholeFile(dir + "\\own_items.json");
     if (!s.empty()) ParseOwnItemsLocked(s);
@@ -945,8 +1019,58 @@ void SyncKartDefaultsOnMainThread() {
           g_knownKartBodies.size(), g_knownKartComps.size(), backfilled);
 }
 
+void SyncKartLevelConfigOnMainThread() {
+    if (g_kartLevelsSynced.load()) return;
+    auto* rt = Il2cpp();
+    if (!rt) return;
+
+    void* kLevelCfg = rt->FindClass("Recreate.Service.Kart", "KartLevelConfig");
+    if (!kLevelCfg) return;
+    void* mGet = rt->FindMethod(kLevelCfg, "get_singleton", 0);
+    void* exc = nullptr;
+    void* cfgObj = mGet ? rt->InvokeMethod(mGet, nullptr, nullptr, &exc) : nullptr;
+    if (exc || !cfgObj) return;
+
+    void* entriesCol = rt->CallObjectGetter(cfgObj, "get_entryList");
+    if (!entriesCol) return;
+
+    std::map<int32_t, KartLevelEntryMeta> parsed;
+    auto readRewards = [&](void* rewardCol, std::vector<KartLevelRewardMeta>& dst) {
+        if (!rewardCol) return;
+        IterateEnumerable(rewardCol, [&](void* rw) {
+            std::string iid = ReadStringPropOrField(rw, "get_itemId", "m_ItemId");
+            if (iid.empty()) return;
+            int32_t qty = ReadIntPropOrField(rw, "get_qty", "m_Qty", 1);
+            if (qty <= 0) qty = 1;
+            dst.push_back({ std::move(iid), qty });
+        });
+    };
+
+    IterateEnumerable(entriesCol, [&](void* entry) {
+        int32_t lvl = ReadIntPropOrField(entry, "get_level", "m_Level", 0);
+        if (lvl <= 0) return;
+        KartLevelEntryMeta meta;
+        meta.level = lvl;
+        meta.exp = ReadIntPropOrField(entry, "get_exp", "m_Exp", 0);
+        readRewards(rt->CallObjectGetter(entry, "get_freeRewardList"), meta.freeRewards);
+        readRewards(rt->CallObjectGetter(entry, "get_paidRewardList"), meta.paidRewards);
+        parsed[lvl] = std::move(meta);
+    });
+
+    if (parsed.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_catalogMutex);
+        g_kartLevelEntries = std::move(parsed);
+    }
+    g_kartLevelsSynced.store(true);
+    PaLog("[PA-State] Synced KartLevelConfig: %zu level entry(s)", g_kartLevelEntries.size());
+}
+
 void SyncRuntimeCatalogOnMainThread() {
-    if (g_catalogReady.load() && g_defaultsSeeded.load() && g_shopPrefixesReady.load() && g_locValidated.load()) return;
+    if (g_catalogReady.load() && g_defaultsSeeded.load() && g_shopPrefixesReady.load() &&
+        g_locValidated.load() && g_kartDefaultsSynced.load() && g_kartLevelsSynced.load()) {
+        return;
+    }
 
     auto* rt = Il2cpp();
     if (!rt || !rt->IsAvailable()) return;
@@ -978,6 +1102,7 @@ void SyncRuntimeCatalogOnMainThread() {
 
     if (g_catalogReady.load() && g_defaultsSeeded.load()) {
         SyncKartDefaultsOnMainThread();
+        SyncKartLevelConfigOnMainThread();
         ValidateCatalogLocalizationOnMainThread(GetConfigDataManagerInstance());
         return;
     }
@@ -1578,8 +1703,7 @@ bool SaveLastEquippedSeriesId(const std::string& seriesId) {
 }
 
 static std::string BuildKartResearchLocked(const std::string& fakeAccountId) {
-    static std::atomic<int64_t> s_researchVer{ 1 };
-    int64_t ver = s_researchVer.fetch_add(1, std::memory_order_relaxed);
+    int64_t ver = g_kartResearchVersion.fetch_add(1, std::memory_order_relaxed);
     std::string compMap = "{";
     bool first = true;
     for (const auto& [bid, cid] : g_pickedResearchComp) {
@@ -1589,9 +1713,18 @@ static std::string BuildKartResearchLocked(const std::string& fakeAccountId) {
         compMap += ReFixGql::JsonString(bid) + ':' + ReFixGql::JsonString(cid);
     }
     compMap += "}";
+    std::string bodyRpMap = "{";
+    first = true;
+    for (const auto& [bid, rp] : g_kartBodyResearchRP) {
+        if (bid.empty() || rp <= 0) continue;
+        if (!first) bodyRpMap += ',';
+        first = false;
+        bodyRpMap += ReFixGql::JsonString(bid) + ':' + std::to_string(rp);
+    }
+    bodyRpMap += "}";
     return "{\"accountId\":" + ReFixGql::JsonString(fakeAccountId) +
            ",\"pickedResearchingBody\":" + ReFixGql::JsonString(g_pickedResearchBody) +
-           ",\"researchingBody\":\"{}\""
+           ",\"researchingBody\":" + ReFixGql::JsonString(bodyRpMap) +
            ",\"pickedResearchingComp\":" + ReFixGql::JsonString(compMap) +
            ",\"researchingComp\":\"{}\",\"generalRP\":0,\"version\":" + std::to_string(ver) + "}";
 }
@@ -1606,6 +1739,7 @@ std::string UpdatePickedResearchingBody(const std::string& fakeAccountId, const 
     std::lock_guard<std::mutex> lock(g_stateMutex);
     LoadLocked();
     g_pickedResearchBody = bodyId;
+    SaveMetaLocked();
     return BuildKartResearchLocked(fakeAccountId);
 }
 
@@ -1617,6 +1751,176 @@ std::string UpdatePickedResearchingComp(const std::string& fakeAccountId,
         if (!bid.empty() && !cid.empty()) g_pickedResearchComp[bid] = cid;
     }
     return BuildKartResearchLocked(fakeAccountId);
+}
+
+std::string TransferGeneralRP(const std::string& fakeAccountId, const std::string& bodyId, int32_t rp) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    if (!bodyId.empty() && rp > 0) {
+        g_kartBodyResearchRP[bodyId] += rp;
+    }
+    std::string researchJson = BuildKartResearchLocked(fakeAccountId);
+    std::string financeJson = FinanceJsonLocked();
+    return "{\"research\":" + researchJson + ",\"finance\":" + financeJson + "}";
+}
+
+int64_t NextKartInventoryVersion() {
+    return g_kartInventoryVersion.fetch_add(1, std::memory_order_relaxed);
+}
+
+static std::string BuildKartInventoryJsonLocked(const std::string& fakeAccountId) {
+    int64_t ver = NextKartInventoryVersion();
+    return "{\"accountId\":" + ReFixGql::JsonString(fakeAccountId) +
+           ",\"ownKartBody\":" + ReFixGql::JsonString(SerializeOwnKartItemsLocked(true)) +
+           ",\"ownKartComp\":" + ReFixGql::JsonString(SerializeOwnKartItemsLocked(false)) +
+           ",\"equippedBodyInfo\":" + ReFixGql::JsonString(g_equippedBodyInfoJson) +
+           ",\"equippedSeriesInfo\":" + ReFixGql::JsonString(g_equippedSeriesInfoJson) +
+           ",\"lastEquippedSeriesId\":" + ReFixGql::JsonString(g_lastEquippedSeriesId) +
+           ",\"copyTimestamp\":0,\"version\":" + std::to_string(ver) + "}";
+}
+
+std::string GetKartInventoryJson(const std::string& fakeAccountId) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    return BuildKartInventoryJsonLocked(fakeAccountId);
+}
+
+static std::string BuildKartLevelInfoJsonLocked(const std::string& fakeAccountId, int32_t nextExp) {
+    return "{\"accountId\":" + ReFixGql::JsonString(fakeAccountId) +
+           ",\"level\":" + std::to_string(g_kartPassLevel) +
+           ",\"exp\":" + std::to_string(g_kartPassExp) +
+           ",\"nextExp\":" + std::to_string(nextExp) +
+           ",\"hasPaidTicket\":" + std::string(g_kartPassPaid ? "true" : "false") +
+           ",\"collectedFreeRewards\":" + ReFixGql::JsonString(SerializeClaimedRewardsJsonMap(g_kartPassFreeClaimed)) +
+           ",\"collectedPaidRewards\":" + ReFixGql::JsonString(SerializeClaimedRewardsJsonMap(g_kartPassPaidClaimed)) +
+           ",\"version\":" + std::to_string(g_kartPassVersion) + "}";
+}
+
+static int32_t LookupNextKartExp(int32_t currentLevel, int32_t* outLevelExp = nullptr, int32_t* outMaxLevel = nullptr) {
+    std::lock_guard<std::mutex> lock(g_catalogMutex);
+    if (outMaxLevel) {
+        *outMaxLevel = g_kartLevelEntries.empty() ? 100 : g_kartLevelEntries.rbegin()->first;
+    }
+    if (outLevelExp) {
+        auto itCur = g_kartLevelEntries.find(currentLevel);
+        *outLevelExp = (itCur != g_kartLevelEntries.end()) ? itCur->second.exp : ((currentLevel - 1) * 100);
+    }
+    auto itNext = g_kartLevelEntries.find(currentLevel + 1);
+    if (itNext != g_kartLevelEntries.end()) return itNext->second.exp;
+    auto itCur = g_kartLevelEntries.find(currentLevel);
+    return (itCur != g_kartLevelEntries.end()) ? itCur->second.exp : (currentLevel * 100);
+}
+
+std::string GetKartLevelInfoJson(const std::string& fakeAccountId) {
+    int32_t nextExp = LookupNextKartExp(1);
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    int32_t lvl = g_kartPassLevel;
+    nextExp = LookupNextKartExp(lvl);
+    return BuildKartLevelInfoJsonLocked(fakeAccountId, nextExp);
+}
+
+std::string UnlockKartPaidLevel(std::string& outFinanceJson) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    g_kartPassPaid = true;
+    ++g_kartPassVersion;
+    SaveMetaLocked();
+    outFinanceJson = FinanceJsonLocked();
+    return "{\"finance\":" + outFinanceJson + "}";
+}
+
+std::string PurchaseKartLevel(const std::string& fakeAccountId, int32_t fromLevel, int32_t targetLevel) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    int32_t maxLevel = 100;
+    LookupNextKartExp(g_kartPassLevel, nullptr, &maxLevel);
+    if (targetLevel < fromLevel) targetLevel = fromLevel;
+    if (targetLevel < g_kartPassLevel) targetLevel = g_kartPassLevel;
+    if (targetLevel > maxLevel) targetLevel = maxLevel;
+    int32_t delta = (std::max<int32_t>)(0, targetLevel - g_kartPassLevel);
+    g_kartPassLevel = targetLevel;
+    int32_t levelExp = 0;
+    int32_t nextExp = LookupNextKartExp(g_kartPassLevel, &levelExp);
+    if (g_kartPassExp < levelExp) g_kartPassExp = levelExp;
+    g_nemoBuck = (std::max<int64_t>)(0, g_nemoBuck - (int64_t)delta * 150);
+    ++g_kartPassVersion;
+    SaveMetaLocked();
+    return "{\"finance\":" + FinanceJsonLocked() +
+           ",\"kartLevelInfo\":" + BuildKartLevelInfoJsonLocked(fakeAccountId, nextExp) + "}";
+}
+
+std::string ClaimKartLevelRewards(const std::string& fakeAccountId) {
+    std::map<int32_t, KartLevelEntryMeta> entries;
+    {
+        std::lock_guard<std::mutex> lock(g_catalogMutex);
+        entries = g_kartLevelEntries;
+    }
+
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+
+    std::vector<std::pair<std::string, int32_t>> granted;
+    auto grantReward = [&](const KartLevelRewardMeta& r) {
+        if (r.itemId.empty() || r.qty <= 0) return;
+        if (r.itemId.rfind("CU0000@", 0) == 0) {
+            g_currency += r.qty;
+        } else if (r.itemId.rfind("CU0001@", 0) == 0 || r.itemId.rfind("NB", 0) == 0) {
+            g_nemoBuck += r.qty;
+        } else if (r.itemId.rfind("CU0004@", 0) == 0) {
+            g_kartCoin += r.qty;
+        } else if (r.itemId.rfind("CU0005@", 0) == 0) {
+            g_miniGameCoin += r.qty;
+        } else {
+            AddItemLocked(r.itemId, r.qty);
+        }
+        granted.emplace_back(r.itemId, r.qty);
+    };
+
+    for (const auto& [lvl, meta] : entries) {
+        if (lvl > g_kartPassLevel) break;
+        if (!meta.freeRewards.empty() && g_kartPassFreeClaimed.find(lvl) == g_kartPassFreeClaimed.end()) {
+            for (const auto& r : meta.freeRewards) grantReward(r);
+            g_kartPassFreeClaimed.insert(lvl);
+        }
+        if (g_kartPassPaid && !meta.paidRewards.empty() && g_kartPassPaidClaimed.find(lvl) == g_kartPassPaidClaimed.end()) {
+            for (const auto& r : meta.paidRewards) grantReward(r);
+            g_kartPassPaidClaimed.insert(lvl);
+        }
+    }
+
+    bool gotAny = !granted.empty();
+    if (gotAny) {
+        ++g_kartPassVersion;
+        SaveMetaLocked();
+        SaveOwnItemsLocked();
+    }
+
+    int32_t nextExp = 100;
+    auto itNext = entries.find(g_kartPassLevel + 1);
+    if (itNext != entries.end()) nextExp = itNext->second.exp;
+    else if (entries.count(g_kartPassLevel)) nextExp = entries[g_kartPassLevel].exp;
+
+    std::string newItemsJson = "[";
+    std::string newQtyJson = "[";
+    for (size_t i = 0; i < granted.size(); ++i) {
+        if (i > 0) { newItemsJson += ","; newQtyJson += ","; }
+        newItemsJson += ReFixGql::JsonString(granted[i].first);
+        newQtyJson += std::to_string(granted[i].second);
+    }
+    newItemsJson += "]";
+    newQtyJson += "]";
+
+    return "{\"kartLevelInfo\":" + BuildKartLevelInfoJsonLocked(fakeAccountId, nextExp) +
+           ",\"kartInventory\":" + BuildKartInventoryJsonLocked(fakeAccountId) +
+           ",\"kartResearch\":" + BuildKartResearchLocked(fakeAccountId) +
+           ",\"finance\":" + FinanceJsonLocked() +
+           ",\"ownItems\":" + ReFixGql::JsonString(SerializeOwnItemsLocked()) +
+           ",\"equippedInfo\":" + ReFixGql::JsonString(g_equippedInfoJson) +
+           ",\"getReward\":" + std::string(gotAny ? "true" : "false") +
+           ",\"newItems\":" + newItemsJson +
+           ",\"newItemQty\":" + newQtyJson +
+           ",\"existUnclaimedExceedOwnCapItem\":false}";
 }
 
 bool LookupProduct(const std::string& productId, ProductMeta& out) {
