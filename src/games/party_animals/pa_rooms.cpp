@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace pa::rooms {
@@ -13,9 +14,11 @@ namespace {
 
 constexpr const char* kPresenceKey = "refix_pa_room";
 constexpr const char* kPresenceVersion = "v1";
+constexpr const char* kPresenceVersionV2 = "v2";
 constexpr const char* kRelayHost = "127.0.0.1";
 constexpr size_t kMaxPresenceBytes = 255;
 constexpr size_t kPresenceFields = 7;
+constexpr size_t kPresenceFieldsV2 = 9;
 constexpr int kDefaultPing = 40;
 
 struct Room {
@@ -24,7 +27,9 @@ struct Room {
     std::string mode;
     std::string mapList;
     std::string curMapId = "0";
+    std::string pwdHash;
     int gamers = 1;
+    int closedSeatsMask = 0;
     bool isGaming = false;
     int64_t createTime = 0;
 };
@@ -32,6 +37,9 @@ struct Room {
 std::mutex g_mutex;
 bool g_hosting = false;
 Room g_ownRoom;
+std::set<uint64_t> g_knownFriends;
+int g_ownCurMapId = 0;
+int g_ownStartTime = 0;
 
 std::string OwnerAccountId(const std::string& steamId) {
     return "fake_" + steamId;
@@ -44,8 +52,9 @@ std::string Sanitize(const std::string& s) {
 }
 
 std::string EncodePresence(const Room& room) {
-    std::string value = std::string(kPresenceVersion) + "|" + std::to_string(room.gamers) + "|" +
-                        (room.isGaming ? "1" : "0") + "|" + Sanitize(room.curMapId) + "|" +
+    std::string value = std::string(kPresenceVersionV2) + "|" + std::to_string(room.gamers) + "|" +
+                        (room.isGaming ? "1" : "0") + "|" + std::to_string(room.closedSeatsMask) + "|" +
+                        Sanitize(room.pwdHash) + "|" + Sanitize(room.curMapId) + "|" +
                         Sanitize(room.mode) + "|" + Sanitize(room.mapList) + "|";
     std::string name = room.name;
     if (value.size() + name.size() > kMaxPresenceBytes) {
@@ -55,16 +64,33 @@ std::string EncodePresence(const Room& room) {
 }
 
 bool DecodePresence(uint64_t steamId, const std::string& value, Room& room) {
+    auto splitFixed = [&](size_t count, std::vector<std::string>& parts) {
+        parts.clear();
+        size_t start = 0;
+        while (parts.size() + 1 < count) {
+            size_t bar = value.find('|', start);
+            if (bar == std::string::npos) return false;
+            parts.push_back(value.substr(start, bar - start));
+            start = bar + 1;
+        }
+        parts.push_back(value.substr(start));
+        return true;
+    };
+
     std::vector<std::string> parts;
-    size_t start = 0;
-    while (parts.size() + 1 < kPresenceFields) {
-        size_t bar = value.find('|', start);
-        if (bar == std::string::npos) return false;
-        parts.push_back(value.substr(start, bar - start));
-        start = bar + 1;
+    if (value.rfind("v2|", 0) == 0 && splitFixed(kPresenceFieldsV2, parts)) {
+        room.roomId = std::to_string(steamId);
+        room.gamers = atoi(parts[1].c_str());
+        room.isGaming = parts[2] == "1";
+        room.closedSeatsMask = atoi(parts[3].c_str());
+        room.pwdHash = parts[4];
+        room.curMapId = parts[5].empty() ? "0" : parts[5];
+        room.mode = parts[6];
+        room.mapList = parts[7];
+        room.name = parts[8];
+        return true;
     }
-    parts.push_back(value.substr(start));
-    if (parts[0] != kPresenceVersion) return false;
+    if (!splitFixed(kPresenceFields, parts) || parts[0] != kPresenceVersion) return false;
     room.roomId = std::to_string(steamId);
     room.gamers = atoi(parts[1].c_str());
     room.isGaming = parts[2] == "1";
@@ -87,7 +113,9 @@ std::string RoomJson(const Room& room) {
     std::string ownerAcc = OwnerAccountId(room.roomId);
     return "{\"roomId\":" + JsonString(room.roomId) + ",\"roomOwnerId\":" + JsonString(ownerAcc) +
            ",\"roomName\":" + JsonString(room.name) + ",\"p2pServerIp\":" + JsonString(kRelayHost) +
-           ",\"curGamerNum\":" + std::to_string(room.gamers) + ",\"closedSeatsMask\":0,\"pwdHash\":\"\"" +
+           ",\"curGamerNum\":" + std::to_string(room.gamers) +
+           ",\"closedSeatsMask\":" + std::to_string(room.closedSeatsMask) +
+           ",\"pwdHash\":" + JsonString(room.pwdHash) +
            ",\"createTime\":" + std::to_string(room.createTime) + ",\"isGaming\":" + (room.isGaming ? "true" : "false") +
            ",\"mapIndexListStr\":" + JsonString(room.mapList) + ",\"curMapId\":" + digits +
            ",\"modeName\":" + JsonString(room.mode) + ",\"roomRegion\":\"us-east-1\",\"ping\":" + std::to_string(kDefaultPing) +
@@ -102,16 +130,21 @@ std::string OkJson(bool ok = true) {
     return ok ? "{\"ok\":true}" : "{\"ok\":false}";
 }
 
-Room LookupRoom(const std::string& roomId) {
+Room LookupRoom(const std::string& roomId, bool* outFound = nullptr) {
+    if (outFound) *outFound = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_hosting && roomId == g_ownRoom.roomId) return g_ownRoom;
+        if (g_hosting && roomId == g_ownRoom.roomId) {
+            if (outFound) *outFound = true;
+            return g_ownRoom;
+        }
     }
     Room room;
     uint64_t steamId = strtoull(roomId.c_str(), nullptr, 10);
     char rpBuf[512] = {};
     if (Backend() && Backend()->GetFriendRichPresence(steamId, kPresenceKey, rpBuf, sizeof(rpBuf)) &&
         DecodePresence(steamId, rpBuf, room)) {
+        if (outFound) *outFound = true;
         return room;
     }
     room = Room();
@@ -162,10 +195,14 @@ std::string CreateRoom(const std::string& query) {
     g_ownRoom.mode = ReFixGql::StringArg(query, "gameMode");
     if (g_ownRoom.mode.empty()) g_ownRoom.mode = ReFixGql::ScalarArg(query, "gameMode");
     g_ownRoom.mapList = ReFixGql::StringArg(query, "mapIndexListStr");
+    g_ownRoom.pwdHash = ReFixGql::StringArg(query, "pwdHash");
+    std::string mask = ReFixGql::ScalarArg(query, "closedSeatsMask");
+    if (!mask.empty()) g_ownRoom.closedSeatsMask = atoi(mask.c_str());
     g_ownRoom.createTime = (int64_t)time(nullptr);
     g_hosting = true;
-    PaLog("[PA-Rooms] createRoom id=%s name='%s' mode='%s' maps='%s'",
-          g_ownRoom.roomId.c_str(), g_ownRoom.name.c_str(), g_ownRoom.mode.c_str(), g_ownRoom.mapList.c_str());
+    PaLog("[PA-Rooms] createRoom id=%s name='%s' mode='%s' maps='%s' priv=%d",
+          g_ownRoom.roomId.c_str(), g_ownRoom.name.c_str(), g_ownRoom.mode.c_str(),
+          g_ownRoom.mapList.c_str(), g_ownRoom.pwdHash.empty() ? 0 : 1);
     PublishOwnRoomLocked();
     return "{\"roomInfo\":" + RoomJson(g_ownRoom) + "}";
 }
@@ -176,12 +213,17 @@ std::string UpdateRoom(const std::string& query) {
     if (!g_hosting || info.empty()) return OkJson();
     std::string gamers = ReFixGql::JsonScalarMember(info, "curGamerNum");
     std::string gaming = ReFixGql::JsonScalarMember(info, "isGaming");
+    std::string mask = ReFixGql::JsonScalarMember(info, "closedSeatsMask");
     std::string mapId = ReFixGql::JsonScalarMember(info, "curMapId");
     std::string name = ReFixGql::JsonStringMember(info, "roomName");
     std::string mode = ReFixGql::JsonStringMember(info, "modeName");
     std::string maps = ReFixGql::JsonStringMember(info, "mapIndexListStr");
     if (!gamers.empty()) g_ownRoom.gamers = atoi(gamers.c_str());
     if (!gaming.empty()) g_ownRoom.isGaming = gaming == "true";
+    if (!mask.empty()) g_ownRoom.closedSeatsMask = atoi(mask.c_str());
+    if (info.find("\"pwdHash\"") != std::string::npos) {
+        g_ownRoom.pwdHash = ReFixGql::JsonStringMember(info, "pwdHash");
+    }
     if (!mapId.empty()) g_ownRoom.curMapId = mapId;
     if (!name.empty()) g_ownRoom.name = name;
     if (!mode.empty()) g_ownRoom.mode = mode;
@@ -212,6 +254,88 @@ bool GetOwnRoomConfig(std::string& outMode, std::string& outMapList, std::string
     outMapList = g_ownRoom.mapList;
     outRoomName = g_ownRoom.name;
     return true;
+}
+
+static uint64_t ParseSteamIdFromAccountOrRaw(const std::string& id) {
+    std::string s = id;
+    if (s.rfind("fake_", 0) == 0) s = s.substr(5);
+    return strtoull(s.c_str(), nullptr, 10);
+}
+
+void RecordKnownFriendSteamIds(const std::vector<std::string>& steamIds) {
+    uint64_t localId = Backend() ? Backend()->GetLocalSteamId() : 0;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const auto& s : steamIds) {
+        uint64_t sid = ParseSteamIdFromAccountOrRaw(s);
+        if (sid != 0 && sid != localId) g_knownFriends.insert(sid);
+    }
+}
+
+void SetOwnGameState(const std::string& state, const std::string& /*matchType*/,
+                     const std::string& /*gameModeType*/, int curMapId, int startTime) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_ownCurMapId = curMapId;
+    g_ownStartTime = startTime;
+    if (g_hosting && (state == "CustomGameInGame" || state == "CustomGameInRoom")) {
+        g_ownRoom.isGaming = (state == "CustomGameInGame");
+        if (curMapId > 0) g_ownRoom.curMapId = std::to_string(curMapId);
+        PublishOwnRoomLocked();
+    }
+}
+
+std::string GetFriendRoomInfoJson(const std::string& friendAccountId) {
+    uint64_t sid = ParseSteamIdFromAccountOrRaw(friendAccountId);
+    if (sid == 0) {
+        return "{\"roomId\":\"\",\"roomMinVer\":\"\",\"roomGatewayRegion\":\"us-east-1\"}";
+    }
+    bool found = false;
+    Room room = LookupRoom(std::to_string(sid), &found);
+    return "{\"roomId\":" + ReFixGql::JsonString(found ? room.roomId : "") +
+           ",\"roomMinVer\":\"\",\"roomGatewayRegion\":\"us-east-1\"}";
+}
+
+std::string GetFriendAccountStateString(uint64_t steamId) {
+    if (steamId == 0) return "SteamOnline";
+    bool found = false;
+    Room room = LookupRoom(std::to_string(steamId), &found);
+    if (found) return room.isGaming ? "CustomGameInGame" : "CustomGameInRoom";
+    return "SteamOnline";
+}
+
+std::string GetFriendGameStatesJson() {
+    std::set<uint64_t> ids;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        ids = g_knownFriends;
+    }
+    struct RpCollect { std::set<uint64_t>* ids; uint64_t localId; };
+    uint64_t localId = Backend() ? Backend()->GetLocalSteamId() : 0;
+    RpCollect collect{ &ids, localId };
+    if (Backend()) {
+        Backend()->EnumerateFriendsWithRichPresence(kPresenceKey,
+            [](uint64_t steamId, const char* /*value*/, void* ud) {
+                auto* c = static_cast<RpCollect*>(ud);
+                if (c && steamId != 0 && steamId != c->localId) c->ids->insert(steamId);
+            }, &collect);
+    }
+    std::string out = "[";
+    bool first = true;
+    for (uint64_t sid : ids) {
+        bool inRoom = false;
+        Room room = LookupRoom(std::to_string(sid), &inRoom);
+        std::string state = inRoom ? (room.isGaming ? "CustomGameInGame" : "CustomGameInRoom") : "SteamOnline";
+        const char* matchType = inRoom ? "Custom" : "Unknown";
+        int curMapId = inRoom ? atoi(room.curMapId.c_str()) : 0;
+        if (!first) out += ',';
+        first = false;
+        out += "{\"accountId\":" + ReFixGql::JsonString(OwnerAccountId(std::to_string(sid))) +
+               ",\"accountInfoState\":" + ReFixGql::JsonString(state) +
+               ",\"matchType\":" + ReFixGql::JsonString(matchType) +
+               ",\"gameModeType\":\"Unknown\",\"curMapId\":" + std::to_string(curMapId) +
+               ",\"gameStartTime\":0}";
+    }
+    out += ']';
+    return out;
 }
 
 bool Handle(const std::string& operation, const std::string& query, std::string& dataJson) {

@@ -1654,9 +1654,6 @@ void Hooked_ConnectRoomHelper_InvokeOnCreateRoomFinished(void* self, void* statu
     rt->GetField(statusObj, "status", &status);
     rt->GetField(statusObj, "roomProperty", &roomProp);
     PaLog("[PA-Hooks] ConnectRoomHelper.InvokeOnCreateRoomFinished(status=%d, roomProperty=%p)", status, roomProp);
-    if (status == 1 && roomProp == nullptr) {
-        LaunchLocalRoomFromCreateRoom();
-    }
 }
 
 void InstallHooks() {

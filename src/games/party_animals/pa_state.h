@@ -23,6 +23,8 @@ struct ProductMeta {
     bool bundleValid = false;
     bool bundleHasOutfit = false;
     bool bundleHasEmote = false;
+    bool bundleHasNemoji = false;
+    bool bundleHasKart = false;
     std::string thumbnailId;
     std::string thumbnailSize;
     std::string recommendThumbnailId;
@@ -71,6 +73,8 @@ std::string GetPlayerCardBgId();
 bool SaveAvatar(const std::string& avatarId, const std::string& frameId, const std::string& cardBgId);
 
 std::string GetOwnItemsJson();
+std::string GetOwnKartBodyJson();
+std::string GetOwnKartCompJson();
 std::string GetEquippedInfoJson();
 bool GetEquippedAppearance(std::string& outHero, std::string& outOcc, std::string& outVar);
 bool SaveEquippedInfoJson(const std::string& equippedJson);
