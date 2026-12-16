@@ -185,6 +185,12 @@ std::string HandleCashPurchaseCreation(const std::string& operation, const std::
         grantKart = hasMeta && meta.quantity > 0 ? meta.quantity * qty : 1000 * qty;
     } else if (operation == "createMiniGameCoinTxn") {
         grantMini = hasMeta && meta.quantity > 0 ? meta.quantity * qty : 1000 * qty;
+    } else if (hasMeta && meta.itemType == 13 && !meta.bundleItems.empty()) {
+        for (const auto& bi : meta.bundleItems) {
+            if (!bi.first.empty()) {
+                extraItems.emplace_back(bi.first, bi.second * qty);
+            }
+        }
     } else if (hasMeta && !meta.itemId.empty()) {
         extraItems.emplace_back(meta.itemId, meta.quantity * qty);
     }
@@ -645,6 +651,9 @@ bool HandleHttp(const char* /*method*/, const char* /*host*/, const char* pathC,
         { "recordShutdown", "{\"totalTime\":3600}" },
         { "getAvoidList", "{\"avoidList\":[],\"nextRefreshTime\":4102444800000}" },
         { "getOrAssignClientRoutings", "[]" },
+        { "availableQuestionnaires", "[]" },
+        { "getBlacklist", "[]" },
+        { "getFriendInvitation", "[]" },
         { "achievementProgressData", "[]" },
         { "achievementPercent", "[]" },
         { "payForChangeName", "{\"currency\":0,\"nemoBuck\":0}" },

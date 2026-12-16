@@ -1077,6 +1077,28 @@ std::string GetEquippedInfoJson() {
     return g_equippedInfoJson;
 }
 
+bool GetEquippedAppearance(std::string& outHero, std::string& outOcc, std::string& outVar) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    LoadLocked();
+    outHero = ReFixGql::JsonStringMember(g_equippedInfoJson, "SelectedHero");
+    if (outHero.empty()) return false;
+    std::string needle = ReFixGql::JsonString(outHero) + ":";
+    size_t heroPos = g_equippedInfoJson.find(needle);
+    if (heroPos != std::string::npos) {
+        std::string tail = g_equippedInfoJson.substr(heroPos);
+        outOcc = ReFixGql::JsonStringMember(tail, "SelectedOccupation");
+        if (!outOcc.empty()) {
+            size_t occPos = tail.find(ReFixGql::JsonString(outOcc) + ":");
+            if (occPos != std::string::npos) {
+                outVar = ReFixGql::JsonStringMember(tail.substr(occPos), "SelectedVariant");
+            }
+        }
+    }
+    if (outOcc.empty()) outOcc = outHero + "_Default";
+    if (outVar.empty()) outVar = outOcc;
+    return true;
+}
+
 bool SaveEquippedInfoJson(const std::string& equippedJson) {
     if (equippedJson.empty()) return false;
     std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -1224,10 +1246,12 @@ std::string BuildProductPartitionsJson() {
     // ItemType: 3=Nemoji, 4=Avatar, 5=Currency, 7=Variant, 8=Emote, 10=Frame, 13=Bundle, 19=CardBg.
     // PriceType: 0=Currency, 1=NemoBuck, 2=Cash, 4=KartCoin, 5=MiniGameCoin.
     std::vector<ShopCardEntry> featuredBanners;
+    std::vector<ShopCardEntry> featuredDlcAndSets;
     std::vector<ShopCardEntry> featuredItems;
     std::vector<ShopCardEntry> weeklyEntries;
     std::vector<ShopCardEntry> dailyEntries;
     std::vector<ShopCardEntry> extraOutfitEntries;
+    std::vector<ShopCardEntry> kartBundleEntries;
     std::vector<ShopCardEntry> gestureBanners;
     std::vector<ShopCardEntry> gestureItems;
     std::vector<ShopCardEntry> hiddenAll;
@@ -1235,10 +1259,12 @@ std::string BuildProductPartitionsJson() {
     for (const auto& pm : products) {
         if (pm.isKart || pm.productId.empty() || pm.itemId.empty()) continue;
         if (pm.itemType == 13 && !pm.bundleValid) continue;
+        if (pm.itemType == 5 || pm.itemType == 14) continue;
 
         bool nameOk = !g_locValidated.load() || pm.hasValidName;
-        bool visibleInStore = pm.purchasable && nameOk && !pm.iconAsset.empty() &&
-                              pm.price > 0 && pm.priceType != 2 && pm.itemType != 5;
+        bool isBundleOrDlc = (pm.itemType == 13 || pm.priceType == 2);
+        bool hasVisual = !pm.iconAsset.empty() || isBundleOrDlc;
+        bool visibleInStore = pm.purchasable && nameOk && hasVisual && pm.price > 0;
         if (!visibleInStore) {
             if (pm.purchasable) hiddenAll.push_back({ pm.productId, 0 });
             continue;
@@ -1247,24 +1273,44 @@ std::string BuildProductPartitionsJson() {
         hiddenAll.push_back({ pm.productId, 0 });
         int cardSz = InferCardSizeFromProduct(pm);
 
-        if (pm.itemType == 7) {
-            if (!pm.recommendThumbnailId.empty() && pm.price >= 6000 && featuredItems.size() < 8) {
-                featuredItems.push_back({ pm.productId, 0 });
-            }
-            if (pm.price >= 3000 && weeklyEntries.size() < 10) {
-                weeklyEntries.push_back({ pm.productId, 0 });
-            } else if (dailyEntries.size() < 10) {
-                dailyEntries.push_back({ pm.productId, 0 });
-            } else {
-                extraOutfitEntries.push_back({ pm.productId, 0 });
-            }
-        } else if (pm.itemType == 13) {
+        if (pm.itemType == 13) {
             bool isGestureBundle = (pm.productId == "P0966@1.14") || (pm.itemId == "BD0230@1.14");
             if (isGestureBundle) {
                 gestureBanners.push_back({ pm.productId, cardSz > 0 ? cardSz : 5 });
+                featuredBanners.push_back({ pm.productId, cardSz > 0 ? cardSz : 5 });
+            } else if (pm.priceType == 4) {
+                kartBundleEntries.push_back({ pm.productId, cardSz });
             } else if (cardSz > 0) {
                 featuredBanners.push_back({ pm.productId, cardSz });
-                if (weeklyEntries.size() < 12) weeklyEntries.push_back({ pm.productId, cardSz });
+                weeklyEntries.push_back({ pm.productId, cardSz });
+            } else {
+                featuredDlcAndSets.push_back({ pm.productId, 0 });
+                weeklyEntries.push_back({ pm.productId, 0 });
+            }
+            continue;
+        }
+
+        if (pm.priceType == 2) {
+            if (cardSz > 0) {
+                featuredBanners.push_back({ pm.productId, cardSz });
+            } else {
+                featuredDlcAndSets.push_back({ pm.productId, 0 });
+            }
+            weeklyEntries.push_back({ pm.productId, cardSz });
+            if (pm.itemType == 7 && pm.rarity <= 200) {
+                dailyEntries.push_back({ pm.productId, 0 });
+            } else if (pm.itemType == 3 || pm.itemType == 8) {
+                gestureItems.push_back({ pm.productId, 0 });
+            }
+            continue;
+        }
+
+        if (pm.itemType == 7) {
+            if (!pm.recommendThumbnailId.empty() && pm.rarity >= 400 && featuredItems.size() < 16) {
+                featuredItems.push_back({ pm.productId, 0 });
+            }
+            if (pm.rarity <= 200) {
+                dailyEntries.push_back({ pm.productId, 0 });
             } else {
                 extraOutfitEntries.push_back({ pm.productId, 0 });
             }
@@ -1275,27 +1321,15 @@ std::string BuildProductPartitionsJson() {
         }
     }
 
-    std::vector<ShopCardEntry> featuredEntries;
-    for (size_t i = 0; i < featuredBanners.size() && featuredEntries.size() < 14; ++i) {
-        featuredEntries.push_back(featuredBanners[i]);
-    }
-    for (size_t i = 0; i < featuredItems.size() && featuredEntries.size() < 24; ++i) {
-        featuredEntries.push_back(featuredItems[i]);
-    }
+    std::vector<ShopCardEntry> featuredEntries = std::move(featuredBanners);
+    featuredEntries.insert(featuredEntries.end(), featuredDlcAndSets.begin(), featuredDlcAndSets.end());
+    featuredEntries.insert(featuredEntries.end(), featuredItems.begin(), featuredItems.end());
     if (featuredEntries.empty()) {
-        for (size_t i = 0; i < weeklyEntries.size() && i < 15; ++i) {
-            featuredEntries.push_back(weeklyEntries[i]);
-        }
+        featuredEntries = weeklyEntries;
     }
 
     std::vector<ShopCardEntry> gestureEntries = std::move(gestureBanners);
-    for (size_t i = 0; i < gestureItems.size() && gestureEntries.size() < 120; ++i) {
-        gestureEntries.push_back(gestureItems[i]);
-    }
-
-    if (extraOutfitEntries.size() > 180) {
-        extraOutfitEntries.resize(180);
-    }
+    gestureEntries.insert(gestureEntries.end(), gestureItems.begin(), gestureItems.end());
 
     int sortOrder = 1;
     std::vector<std::string> partJsons;
@@ -1310,6 +1344,9 @@ std::string BuildProductPartitionsJson() {
     }
     if (!extraOutfitEntries.empty()) {
         partJsons.push_back(MakePartitionJson(pfxVariant + "More", "Outfits", "FancyOutfits", sortOrder++, extraOutfitEntries, false, 0));
+    }
+    if (!kartBundleEntries.empty()) {
+        partJsons.push_back(MakePartitionJson(pfxVariant + "KartBundles", "KartBundles", "Weekly", sortOrder++, kartBundleEntries, false, 0));
     }
     if (!gestureEntries.empty()) {
         partJsons.push_back(MakePartitionJson(pfxNemoji + "Gesture_1", "Gesture", "Gesture", sortOrder++, gestureEntries, false, 0));

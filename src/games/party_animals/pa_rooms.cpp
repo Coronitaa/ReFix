@@ -205,6 +205,15 @@ void Initialize() {
     if (Backend()) Backend()->AddServerBrowserPresenceKey(kPresenceKey);
 }
 
+bool GetOwnRoomConfig(std::string& outMode, std::string& outMapList, std::string& outRoomName) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_hosting || g_ownRoom.roomId.empty()) return false;
+    outMode = g_ownRoom.mode;
+    outMapList = g_ownRoom.mapList;
+    outRoomName = g_ownRoom.name;
+    return true;
+}
+
 bool Handle(const std::string& operation, const std::string& query, std::string& dataJson) {
     if (operation == "createRoom") dataJson = CreateRoom(query);
     else if (operation == "describeRoom") dataJson = RoomJson(LookupRoom(ReFixGql::StringArg(query, "roomId")));

@@ -69,6 +69,7 @@ bool SaveAvatar(const std::string& avatarId, const std::string& frameId, const s
 
 std::string GetOwnItemsJson();
 std::string GetEquippedInfoJson();
+bool GetEquippedAppearance(std::string& outHero, std::string& outOcc, std::string& outVar);
 bool SaveEquippedInfoJson(const std::string& equippedJson);
 bool EquipForCharacter(const std::string& heroId, const std::string& occupationId, const std::string& variantId);
 
