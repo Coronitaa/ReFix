@@ -14,12 +14,15 @@ struct ProductMeta {
     int32_t quantity = 1;
     int32_t thumbnailType = 0;
     int32_t rarity = 0;
+    int32_t acquisitionType = -1;
     bool purchasable = false;
     bool presentable = true;
     bool isKart = false;
     bool hideIfNotOwned = false;
     bool hasValidName = true;
     bool bundleValid = false;
+    bool bundleHasOutfit = false;
+    bool bundleHasEmote = false;
     std::string thumbnailId;
     std::string thumbnailSize;
     std::string recommendThumbnailId;

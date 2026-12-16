@@ -99,6 +99,7 @@ void LaunchLocalRoomFromCreateRoom();
 void* GetLocalGameUiSingleton();
 void* GetConfigDataManager();
 void* FindLoopControllerMethod(void* self, const char* name, int argc);
+void TickLocalScheduleJob();
 
 bool ReadIniBool(const char* section, const char* key, bool defaultValue) {
     char dir[MAX_PATH] = {};
@@ -535,6 +536,7 @@ void Hooked_SoundManager_FixedUpdate(void* self, void* method) {
     pa::offline::MainThreadTick();
     DrainPurchaseQueuesOnMainThread();
     TryShowLocalGameUiOnMainThread();
+    TickLocalScheduleJob();
     RunPostTransitionProbes();
 }
 
@@ -1418,6 +1420,98 @@ void PrepareLocalControlledCharacter(void* mainController, bool unlockReadyInMat
           ReadBoolGetter(mainController, "get_isAppearanceDataSynced"),
           ready, ReadBoolGetter(mainController, "get_readyToPlay"),
           readMcStr("GetCurrentHeroItemId").c_str());
+}
+
+static float GetFixedDeltaTime(decltype(Il2cpp()) rt) {
+    static void* mGetDt = nullptr;
+    typedef float (*fn_GetFloat_t)(void* method);
+    static fn_GetFloat_t fnGetDt = nullptr;
+    if (!fnGetDt && rt) {
+        void* kTime = rt->FindClass("UnityEngine", "Time");
+        mGetDt = kTime ? rt->FindMethod(kTime, "get_fixedDeltaTime", 0) : nullptr;
+        if (mGetDt) fnGetDt = reinterpret_cast<fn_GetFloat_t>(rt->GetMethodCodeFromMethod(mGetDt));
+    }
+    return fnGetDt ? fnGetDt(mGetDt) : 0.02f;
+}
+
+// Advance BaseGameController.m_ScheduleJob in local games where Bolt server isn't ticking it.
+void TickLocalScheduleJob() {
+    static void* s_cachedBgc = nullptr;
+    if (!IsPlayingLocalGame()) {
+        s_cachedBgc = nullptr;
+        return;
+    }
+    auto* rt = Il2cpp();
+    if (!rt) return;
+
+    typedef void* (*fn_GetSingleton_t)(void* method);
+    static void* mGetBgcSingleton = nullptr;
+    static fn_GetSingleton_t fnGetBgcSingleton = nullptr;
+    static bool s_singletonChecked = false;
+    if (!s_singletonChecked) {
+        s_singletonChecked = true;
+        void* kBgc = rt->FindClass("", "BaseGameController");
+        for (int d = 0; kBgc && d < 6; ++d, kBgc = rt->GetParentClass(kBgc)) {
+            if (void* m = rt->FindMethod(kBgc, "get_singleton", 0)) {
+                if (void* pCode = rt->GetMethodCodeFromMethod(m)) {
+                    mGetBgcSingleton = m;
+                    fnGetBgcSingleton = reinterpret_cast<fn_GetSingleton_t>(pCode);
+                    break;
+                }
+            }
+        }
+    }
+
+    void* bgc = fnGetBgcSingleton ? fnGetBgcSingleton(mGetBgcSingleton) : nullptr;
+    if (!bgc) {
+        // Unity zeros MonoBehaviour m_CachedPtr (+0x10) on Destroy; avoid dereferencing a destroyed object.
+        if (s_cachedBgc && *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(s_cachedBgc) + 0x10) == nullptr) {
+            s_cachedBgc = nullptr;
+        }
+        bgc = s_cachedBgc;
+        if (!bgc) {
+            static uint32_t s_findCounter = 0;
+            if ((++s_findCounter % 25) == 1) {
+                bgc = AutoSingleton("", "BaseGameController");
+                if (!bgc) bgc = rt->FindFirstObjectOfType("", "BaseGameController");
+                if (bgc) s_cachedBgc = bgc;
+            }
+            if (!bgc) return;
+        }
+    }
+    if (*reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(bgc) + 0x10) == nullptr) {
+        s_cachedBgc = nullptr;
+        return;
+    }
+    void* sched = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(bgc) + 0x108);
+    if (!sched) return;
+
+    static void* s_lastSched = nullptr;
+    static float s_lastSchedTime = -1.0f;
+    float curTime = *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(sched) + 0x10);
+    if (sched == s_lastSched) {
+        float delta = curTime - s_lastSchedTime;
+        if (delta < 0.0f) delta = -delta;
+        if (delta > 1e-5f) {
+            s_lastSchedTime = curTime;
+            return;
+        }
+    }
+
+    static void* mRun = nullptr;
+    typedef void (*fn_RunJobSchedules_t)(void* self, float deltaTime, void* method);
+    static fn_RunJobSchedules_t fnRun = nullptr;
+    if (!fnRun) {
+        void* kSched = rt->FindClass("Recreate.Utilities.ScheduleJob", "ScheduleJob");
+        if (!kSched) kSched = *reinterpret_cast<void**>(sched);
+        mRun = kSched ? rt->FindMethod(kSched, "RunJobSchedules", 1) : nullptr;
+        if (mRun) fnRun = reinterpret_cast<fn_RunJobSchedules_t>(rt->GetMethodCodeFromMethod(mRun));
+    }
+    if (!fnRun) return;
+
+    fnRun(sched, GetFixedDeltaTime(rt), mRun);
+    s_lastSched = sched;
+    s_lastSchedTime = *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(sched) + 0x10);
 }
 
 void StartLocalMatchFlow() {

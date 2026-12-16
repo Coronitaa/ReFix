@@ -769,7 +769,27 @@ void ValidateCatalogLocalizationOnMainThread(void* cfgMgr) {
                 if (!customTerm.empty()) term = customTerm;
             }
         }
-        pm.hasValidName = !TranslateI2Term(term).empty();
+        auto hasItemI2Term = [](const std::string& itemId) -> bool {
+            if (itemId.empty()) return false;
+            if (!TranslateI2Term("Inventory/zItem_" + itemId + "_DisplayName").empty()) return true;
+            size_t atPos = itemId.find('@');
+            if (atPos != std::string::npos) {
+                std::string baseTerm = "Inventory/zItem_" + itemId.substr(0, atPos) + "_DisplayName";
+                if (!TranslateI2Term(baseTerm).empty()) return true;
+            }
+            return false;
+        };
+        pm.hasValidName = !TranslateI2Term(term).empty() || hasItemI2Term(pm.itemId);
+        if (!pm.hasValidName && pm.itemType == 13 &&
+            pm.bundleValid && (pm.bundleHasOutfit || pm.bundleHasEmote)) {
+            // DLC/collab bundles may leave zItem_BD*_DisplayName empty in I2 and display child item names instead.
+            for (const auto& bi : pm.bundleItems) {
+                if (hasItemI2Term(bi.first)) {
+                    pm.hasValidName = true;
+                    break;
+                }
+            }
+        }
         if (pm.hasValidName) ++validCount;
     }
     {
@@ -832,6 +852,7 @@ void SyncRuntimeCatalogOnMainThread() {
     void* kCfgMgr = rt->GetObjectClass(cfgMgr);
     void* mGetItemBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemBy", 1) : nullptr;
     void* mGetBundleBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemBundleBy", 1) : nullptr;
+    void* mGetAcqBy = kCfgMgr ? rt->FindMethod(kCfgMgr, "GetItemAcquisitionSourceBy", 1) : nullptr;
     void* mIsKartType = nullptr;
     if (void* kItemCls = rt->FindClass("ConfigData", "Item")) {
         mIsKartType = rt->FindMethod(kItemCls, "IsKartItemType", 1);
@@ -894,6 +915,14 @@ void SyncRuntimeCatalogOnMainThread() {
                         void* kRet = rt->InvokeMethod(mIsKartType, nullptr, &kArg, &kExc);
                         if (!kExc && kRet) pm.isKart = UnboxBool(kRet);
                     }
+                    if (mGetAcqBy) {
+                        void* aArg = rt->NewString(pm.itemId.c_str());
+                        void* aExc = nullptr;
+                        void* acqObj = aArg ? rt->InvokeMethod(mGetAcqBy, cfgMgr, &aArg, &aExc) : nullptr;
+                        if (!aExc && acqObj) {
+                            pm.acquisitionType = ReadIntPropOrField(acqObj, "get_acquisitionType", "acquisitionType", -1);
+                        }
+                    }
                 } else {
                     // Item missing from ConfigData: ShopUiBase treats null itemConf as invalid.
                     pm.isKart = true;
@@ -916,16 +945,22 @@ void SyncRuntimeCatalogOnMainThread() {
             void* childList = rt->CallObjectGetter(bundleObj, "get_productList");
             if (!childList) continue;
             bool allValid = true;
+            bool hasOutfit = false;
+            bool hasEmote = false;
             IterateEnumerable(childList, [&](void* strObj) {
                 std::string childPid = ReadIl2cppString(strObj);
                 auto it = g_stagedProductById.find(childPid);
                 if (it == g_stagedProductById.end() || it->second.itemId.empty()) {
                     allValid = false;
                 } else {
+                    if (it->second.itemType == 7) hasOutfit = true;
+                    if (it->second.itemType == 8) hasEmote = true;
                     pm.bundleItems.emplace_back(it->second.itemId, it->second.quantity);
                 }
             });
             pm.bundleValid = allValid && !pm.bundleItems.empty();
+            pm.bundleHasOutfit = hasOutfit;
+            pm.bundleHasEmote = hasEmote;
             g_stagedProductById[pm.productId] = pm;
         }
     }
@@ -992,8 +1027,34 @@ void SyncRuntimeCatalogOnMainThread() {
         }
         g_stagedProdObjs.clear();
         g_stagedProdObjs.shrink_to_fit();
-        PaLog("[PA-State] Loaded runtime catalog: %zu products, %zu heroes, %zu defaults, %zu gacha pools",
-              g_productList.size(), g_heroes.size(), g_defaultItemIds.size(), g_gachaPools.size());
+        std::map<int, int> eligibleByAcq;
+        std::map<int, int> excludedByAcq;
+        for (const auto& pm : g_productList) {
+            if (pm.isKart || pm.productId.empty() || pm.itemId.empty()) continue;
+            bool okType = (pm.itemType == 7 || pm.itemType == 8 ||
+                           (pm.itemType == 13 && pm.bundleValid && (pm.bundleHasOutfit || pm.bundleHasEmote)));
+            if (!okType) continue;
+            if (pm.hideIfNotOwned || !pm.purchasable || pm.price <= 0) {
+                excludedByAcq[pm.acquisitionType]++;
+                continue;
+            }
+            if (pm.acquisitionType <= 0 || pm.acquisitionType == 1 || pm.acquisitionType == 11 || pm.acquisitionType == 99) {
+                eligibleByAcq[pm.acquisitionType]++;
+            } else {
+                excludedByAcq[pm.acquisitionType]++;
+            }
+        }
+        auto fmtMap = [](const std::map<int, int>& m) {
+            std::string s;
+            for (const auto& [k, v] : m) {
+                if (!s.empty()) s += ",";
+                s += std::to_string(k) + ":" + std::to_string(v);
+            }
+            return s;
+        };
+        PaLog("[PA-State] Loaded runtime catalog: %zu products, %zu heroes, %zu defaults, %zu gacha pools | acq ok=[%s] skip=[%s]",
+              g_productList.size(), g_heroes.size(), g_defaultItemIds.size(), g_gachaPools.size(),
+              fmtMap(eligibleByAcq).c_str(), fmtMap(excludedByAcq).c_str());
         ValidateCatalogLocalizationOnMainThread(cfgMgr);
     }
 }
@@ -1245,26 +1306,38 @@ std::string BuildProductPartitionsJson() {
 
     // ItemType: 3=Nemoji, 4=Avatar, 5=Currency, 7=Variant, 8=Emote, 10=Frame, 13=Bundle, 19=CardBg.
     // PriceType: 0=Currency, 1=NemoBuck, 2=Cash, 4=KartCoin, 5=MiniGameCoin.
+    // ItemAcquisitionType: -1/0=None, 1=Store, 11=OutdatedStore, 99=FullVersion.
     std::vector<ShopCardEntry> featuredBanners;
     std::vector<ShopCardEntry> featuredDlcAndSets;
     std::vector<ShopCardEntry> featuredItems;
     std::vector<ShopCardEntry> weeklyEntries;
     std::vector<ShopCardEntry> dailyEntries;
     std::vector<ShopCardEntry> extraOutfitEntries;
-    std::vector<ShopCardEntry> kartBundleEntries;
     std::vector<ShopCardEntry> gestureBanners;
     std::vector<ShopCardEntry> gestureItems;
     std::vector<ShopCardEntry> hiddenAll;
 
+    auto isStoreAcq = [](const ProductMeta& pm) {
+        return pm.acquisitionType <= 0 || pm.acquisitionType == 1 ||
+               pm.acquisitionType == 11 || pm.acquisitionType == 99;
+    };
+
     for (const auto& pm : products) {
         if (pm.isKart || pm.productId.empty() || pm.itemId.empty()) continue;
-        if (pm.itemType == 13 && !pm.bundleValid) continue;
-        if (pm.itemType == 5 || pm.itemType == 14) continue;
+        bool validStoreType = (pm.itemType == 7 || pm.itemType == 8 ||
+                               (pm.itemType == 13 && pm.bundleValid && (pm.bundleHasOutfit || pm.bundleHasEmote)));
+        if (!validStoreType) {
+            if (pm.purchasable && pm.itemType != 5 && pm.itemType != 14) {
+                hiddenAll.push_back({ pm.productId, 0 });
+            }
+            continue;
+        }
 
         bool nameOk = !g_locValidated.load() || pm.hasValidName;
         bool isBundleOrDlc = (pm.itemType == 13 || pm.priceType == 2);
         bool hasVisual = !pm.iconAsset.empty() || isBundleOrDlc;
-        bool visibleInStore = pm.purchasable && nameOk && hasVisual && pm.price > 0;
+        bool storeEligible = !pm.hideIfNotOwned && isStoreAcq(pm);
+        bool visibleInStore = pm.purchasable && nameOk && hasVisual && pm.price > 0 && storeEligible;
         if (!visibleInStore) {
             if (pm.purchasable) hiddenAll.push_back({ pm.productId, 0 });
             continue;
@@ -1274,12 +1347,10 @@ std::string BuildProductPartitionsJson() {
         int cardSz = InferCardSizeFromProduct(pm);
 
         if (pm.itemType == 13) {
-            bool isGestureBundle = (pm.productId == "P0966@1.14") || (pm.itemId == "BD0230@1.14");
+            bool isGestureBundle = pm.bundleHasEmote && !pm.bundleHasOutfit;
             if (isGestureBundle) {
                 gestureBanners.push_back({ pm.productId, cardSz > 0 ? cardSz : 5 });
                 featuredBanners.push_back({ pm.productId, cardSz > 0 ? cardSz : 5 });
-            } else if (pm.priceType == 4) {
-                kartBundleEntries.push_back({ pm.productId, cardSz });
             } else if (cardSz > 0) {
                 featuredBanners.push_back({ pm.productId, cardSz });
                 weeklyEntries.push_back({ pm.productId, cardSz });
@@ -1299,7 +1370,7 @@ std::string BuildProductPartitionsJson() {
             weeklyEntries.push_back({ pm.productId, cardSz });
             if (pm.itemType == 7 && pm.rarity <= 200) {
                 dailyEntries.push_back({ pm.productId, 0 });
-            } else if (pm.itemType == 3 || pm.itemType == 8) {
+            } else if (pm.itemType == 8) {
                 gestureItems.push_back({ pm.productId, 0 });
             }
             continue;
@@ -1314,13 +1385,12 @@ std::string BuildProductPartitionsJson() {
             } else {
                 extraOutfitEntries.push_back({ pm.productId, 0 });
             }
-        } else if (pm.itemType == 3 || pm.itemType == 8) {
+        } else if (pm.itemType == 8) {
             gestureItems.push_back({ pm.productId, 0 });
-        } else if (pm.itemType == 4 || pm.itemType == 10 || pm.itemType == 19) {
-            extraOutfitEntries.push_back({ pm.productId, 0 });
         }
     }
 
+    size_t featuredBannerCount = featuredBanners.size();
     std::vector<ShopCardEntry> featuredEntries = std::move(featuredBanners);
     featuredEntries.insert(featuredEntries.end(), featuredDlcAndSets.begin(), featuredDlcAndSets.end());
     featuredEntries.insert(featuredEntries.end(), featuredItems.begin(), featuredItems.end());
@@ -1345,15 +1415,16 @@ std::string BuildProductPartitionsJson() {
     if (!extraOutfitEntries.empty()) {
         partJsons.push_back(MakePartitionJson(pfxVariant + "More", "Outfits", "FancyOutfits", sortOrder++, extraOutfitEntries, false, 0));
     }
-    if (!kartBundleEntries.empty()) {
-        partJsons.push_back(MakePartitionJson(pfxVariant + "KartBundles", "KartBundles", "Weekly", sortOrder++, kartBundleEntries, false, 0));
-    }
     if (!gestureEntries.empty()) {
         partJsons.push_back(MakePartitionJson(pfxNemoji + "Gesture_1", "Gesture", "Gesture", sortOrder++, gestureEntries, false, 0));
     }
     if (!hiddenAll.empty()) {
         partJsons.push_back(MakePartitionJson(pfxVariant + "AllHidden", "AllCatalog", "Daily", 99, hiddenAll, true, 0));
     }
+
+    PaLog("[PA-State] Store partitions: featured=%zu (banners=%zu dlcSets=%zu items=%zu) weekly=%zu daily=%zu more=%zu gesture=%zu hidden=%zu",
+          featuredEntries.size(), featuredBannerCount, featuredDlcAndSets.size(), featuredItems.size(),
+          weeklyEntries.size(), dailyEntries.size(), extraOutfitEntries.size(), gestureEntries.size(), hiddenAll.size());
 
     std::string out = "[";
     for (size_t i = 0; i < partJsons.size(); ++i) {

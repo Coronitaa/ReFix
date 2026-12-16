@@ -36,9 +36,10 @@ inline void* AutoSingleton(const char* ns, const char* className) {
     void* klass = rt->FindClass(ns, className);
     if (!klass) return nullptr;
     void* instance = nullptr;
-    if (rt->GetStaticField(klass, "s_Singleton", &instance) && instance) return instance;
-    void* parent = rt->GetParentClass(klass);
-    if (parent && rt->GetStaticField(parent, "s_Singleton", &instance) && instance) return instance;
+    for (int depth = 0; klass && depth < 6; ++depth, klass = rt->GetParentClass(klass)) {
+        if (rt->GetStaticField(klass, "s_Singleton", &instance) && instance) return instance;
+        if (rt->GetStaticField(klass, "s_SingletonMonoBehaviour", &instance) && instance) return instance;
+    }
     return nullptr;
 }
 
