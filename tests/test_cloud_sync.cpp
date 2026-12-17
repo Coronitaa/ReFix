@@ -22,6 +22,7 @@
 #include "overlay/save_swap.h"
 #include "mods/mod_host.h"
 #include "unreal_steam_emu.h"
+#include "refix_wine.h"
 
 namespace fs = std::filesystem;
 
@@ -222,10 +223,86 @@ static void PopulateRichProfileData(const Profile& p, const std::string& achIni,
     WriteText(pdir / "Saves" / "TestGameSave" / "slot0.sav", saveData);
 }
 
+static void TestSteamProfileTombstones(const std::wstring& appData) {
+    SetAppDataOverride(appData);
+    const SteamSession session{76561198068243130ULL, L"Test Steam account", {}};
+    std::vector<Profile> all;
+    assert(!profiles::IsSteamProfileDeleted(session.steamId));
+    const auto initial = profiles::EnsureSteamProfile(session, all);
+    assert(initial && initial->importedFromSteam && all.size() == 1);
+    assert(profiles::Remove(initial->id));
+    all = profiles::LoadAll();
+    assert(all.empty() && profiles::IsSteamProfileDeleted(session.steamId));
+
+    const std::wstring syncIni = profiles::RootDir() + L"\\sync.ini";
+    const std::wstring key = L"steam_" + std::to_wstring(session.steamId);
+    const std::wstring fileKey = key + L".rfxp";
+    assert(GetPrivateProfileIntW(L"Deleted", key.c_str(), 0, syncIni.c_str()) == 1);
+    assert(GetPrivateProfileIntW(L"Deleted", fileKey.c_str(), 0, syncIni.c_str()) == 1);
+    assert(!profiles::EnsureSteamProfile(session, all));
+    assert(WritePrivateProfileStringW(L"Deleted", key.c_str(), nullptr, syncIni.c_str()));
+    assert(!profiles::EnsureSteamProfile(session, all) && all.empty());
+    assert(WritePrivateProfileStringW(L"Deleted", key.c_str(), L"1", syncIni.c_str()));
+
+    // The editor saves an explicitly imported account before clearing its Steam tombstones.
+    Profile imported = profiles::MakeNew(session.name, all);
+    imported.steamId = session.steamId;
+    imported.importedFromSteam = true;
+    assert(profiles::Save(imported));
+    all = profiles::LoadAll();
+    auto existing = profiles::EnsureSteamProfile(session, all);
+    assert(existing && existing->id == imported.id && all.size() == 1);
+    assert(profiles::IsSteamProfileDeleted(session.steamId));
+    profiles::ClearSteamProfileDeleted(session.steamId);
+    assert(!profiles::IsSteamProfileDeleted(session.steamId));
+    assert(GetPrivateProfileIntW(L"Deleted", initial->id.c_str(), 0, syncIni.c_str()) == 1);
+    assert(GetPrivateProfileIntW(L"Deleted", (L"local_" + initial->id + L".rfxp").c_str(), 0, syncIni.c_str()) == 1);
+    all = profiles::LoadAll();
+    const auto restored = profiles::EnsureSteamProfile(session, all);
+    assert(restored && restored->id == imported.id && all.size() == 1);
+    std::printf("[PASS] Steam tombstones block automatic recreation and clear after explicit import\n");
+}
+
+#if !REFIX_STEAM_LINK
+static void TestWineSteamSessionIgnoresRegistry() {
+    if (!ReFixIsWine()) return;
+
+    const std::wstring testKey = L"Software\\ReFixSteamSessionTest_" + std::to_wstring(GetCurrentProcessId());
+    HKEY fakeUser = nullptr;
+    assert(RegCreateKeyExW(HKEY_CURRENT_USER, testKey.c_str(), 0, nullptr, REG_OPTION_VOLATILE,
+                           KEY_ALL_ACCESS, nullptr, &fakeUser, nullptr) == ERROR_SUCCESS);
+    HKEY activeProcess = nullptr;
+    assert(RegCreateKeyExW(fakeUser, L"Software\\Valve\\Steam\\ActiveProcess", 0, nullptr,
+                           REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &activeProcess, nullptr) == ERROR_SUCCESS);
+    const DWORD account = 1998553357;
+    const DWORD pid = GetCurrentProcessId();
+    assert(RegSetValueExW(activeProcess, L"ActiveUser", 0, REG_DWORD, (const BYTE*)&account, sizeof(account)) == ERROR_SUCCESS);
+    assert(RegSetValueExW(activeProcess, L"pid", 0, REG_DWORD, (const BYTE*)&pid, sizeof(pid)) == ERROR_SUCCESS);
+    RegCloseKey(activeProcess);
+
+    assert(RegOverridePredefKey(HKEY_CURRENT_USER, fakeUser) == ERROR_SUCCESS);
+    DWORD readAccount = 0, size = sizeof(readAccount);
+    assert(RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", L"ActiveUser",
+                        RRF_RT_REG_DWORD, nullptr, &readAccount, &size) == ERROR_SUCCESS && readAccount == account);
+    std::wstring error;
+    const auto session = profiles::ReadSteamSession(error);
+    assert(RegOverridePredefKey(HKEY_CURRENT_USER, nullptr) == ERROR_SUCCESS);
+    RegCloseKey(fakeUser);
+    assert(RegDeleteTreeW(HKEY_CURRENT_USER, testKey.c_str()) == ERROR_SUCCESS);
+    assert(!session && !error.empty());
+    std::printf("[PASS] Wine Steam session ignores a prefix ActiveUser with a live PID\n");
+}
+#endif
+
 int main() {
     fs::path root = fs::temp_directory_path() / ("refix_cloud_sync_test_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     fs::remove_all(root, ec);
+
+#if !REFIX_STEAM_LINK
+    TestWineSteamSessionIgnoresRegistry();
+#endif
+    TestSteamProfileTombstones((root / "Steam_Tombstones_AppData").wstring());
 
     const std::wstring pcAAppData = (root / "PC_A_AppData").wstring();
     const std::wstring pcBAppData = (root / "PC_B_AppData").wstring();
@@ -434,8 +511,8 @@ int main() {
     WaitCompareReady();
     assert(sync::HasCompareModal());
     sync::ApplyCompareKeepBoth();
-    WAIT_SYNC_IDLE();
     assert(!sync::HasCompareModal());
+    assert(!sync::HasConflict());
     assert(ReadText(aliceDirA / "Saves" / "TestGameSave" / "slot0.sav") == "ALICE_LOCAL_BRANCH");
     auto afterKeepBoth = profiles::LoadAll();
     bool hasCloudCopyProfile = false;

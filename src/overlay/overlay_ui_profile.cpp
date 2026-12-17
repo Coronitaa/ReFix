@@ -702,6 +702,7 @@ bool App::SaveEditor() {
             editor_.error = T("Could not save the profile in %APPDATA%\\ReFix.", "No se pudo guardar el perfil en %APPDATA%\\ReFix.");
             return false;
         }
+        if (p.importedFromSteam) profiles::ClearSteamProfileDeleted(p.steamId);
         if (p.nativeSaves) {
             saves::InheritOriginalSaves(p.id);
         }

@@ -1568,8 +1568,101 @@ static fn_MenuManager_GotoDefaultMenu_t g_pfn_MenuManager_GotoDefaultMenu = null
 typedef void (*fn_MenuManager_GotoNextMenu_t)(void* self, void* nextMenu, void* method);
 static fn_MenuManager_GotoNextMenu_t g_orig_MenuManager_GotoNextMenu = nullptr;
 
+enum class SkipFtueEosLogin { Unavailable, Ready, Pending, Finished };
+static std::atomic<SkipFtueEosLogin> g_skipFtueEosLogin{SkipFtueEosLogin::Unavailable};
+
+using EosPlayerLoopUpdate = void (*)(void* self, void* method);
+static EosPlayerLoopUpdate g_orig_EosPlayerLoopUpdate = nullptr;
+static void* g_eosShouldAttemptLogin = nullptr;
+static void* g_eosStartCoroutine = nullptr;
+static void* g_eosInitialized = nullptr;
+static void* g_eosShutdown = nullptr;
+static void* g_eosPlatform = nullptr;
+static void* g_eosAttemptingLogin = nullptr;
+static void* g_eosLoggedIn = nullptr;
+static void* g_eosLoginCoroutine = nullptr;
+
+static void Hooked_EosPlayerLoopUpdate(void* self, void* method) {
+    g_orig_EosPlayerLoopUpdate(self, method);
+    if (!self || g_skipFtueEosLogin.load() != SkipFtueEosLogin::Pending) return;
+
+    // The game owns this instance and calls its player loop on the Unity main thread.
+    // Waiting here works whether InitializeEOS ran before or after the menu bypass.
+    bool initialized = false, shutdown = false;
+    void* platform = nullptr;
+    g_pfn_field_get_value(self, g_eosInitialized, &initialized);
+    g_pfn_field_get_value(self, g_eosShutdown, &shutdown);
+    g_pfn_field_get_value(self, g_eosPlatform, &platform);
+    if (!initialized || shutdown || !platform) return;
+
+    bool attempting = false, loggedIn = false;
+    void* loginCoroutine = nullptr;
+    g_pfn_field_get_value(self, g_eosAttemptingLogin, &attempting);
+    g_pfn_field_get_value(self, g_eosLoggedIn, &loggedIn);
+    g_pfn_field_get_value(self, g_eosLoginCoroutine, &loginCoroutine);
+    g_skipFtueEosLogin.store(SkipFtueEosLogin::Finished);
+    if (attempting || loggedIn || loginCoroutine) {
+        ReFixLog("[IL2CPP] SkipFTUE: EOS Connect login already started");
+        return;
+    }
+
+    // This IEnumerator starts EOSLogin and preserves the game's completion callbacks.
+    void* exception = nullptr;
+    void* enumerator = g_pfn_runtime_invoke(g_eosShouldAttemptLogin, self, nullptr, &exception);
+    if (!enumerator || exception) {
+        ReFixLog("[IL2CPP] SkipFTUE: could not create EOS Connect login coroutine (exception=%p)", exception);
+        return;
+    }
+    void* args[] = {enumerator};
+    void* coroutine = g_pfn_runtime_invoke(g_eosStartCoroutine, self, args, &exception);
+    if (!coroutine || exception) {
+        ReFixLog("[IL2CPP] SkipFTUE: could not schedule EOS Connect login (exception=%p)", exception);
+        return;
+    }
+    ReFixLog("[IL2CPP] SkipFTUE: scheduled EOS Connect login on the Unity main thread");
+}
+
+static void InstallSkipFtueEosLoginHook(HMODULE gameAssembly) {
+    if (!g_pfn_runtime_invoke || !g_pfn_field_get_value || !g_pfn_class_get_field_from_name ||
+        !g_pfn_class_is_assignable_from) return;
+
+    void* manager = FindClassAcrossImages("SG.EosSDK", "EOSManager");
+    void* playerLoop = FindClassAcrossImages("SG.PlayerLoops", "CustomPlayerLoop");
+    if (!manager || !playerLoop || !g_pfn_class_is_assignable_from(playerLoop, manager)) return;
+
+    g_eosShouldAttemptLogin = g_pfn_class_get_method_from_name(manager, "ShouldAttemptEOSLogin", 0);
+    g_eosStartCoroutine = g_pfn_class_get_method_from_name(playerLoop, "StartCoroutine", 1);
+    void* update = g_pfn_class_get_method_from_name(manager, "PlayerLoopUpdate", 0);
+    g_eosInitialized = g_pfn_class_get_field_from_name(manager, "_initialized");
+    g_eosShutdown = g_pfn_class_get_field_from_name(manager, "_isShutdown");
+    g_eosPlatform = g_pfn_class_get_field_from_name(manager, "_eosPlatform");
+    g_eosAttemptingLogin = g_pfn_class_get_field_from_name(manager, "_attemptingLogin");
+    g_eosLoggedIn = g_pfn_class_get_field_from_name(manager, "_isLoggedIn");
+    g_eosLoginCoroutine = g_pfn_class_get_field_from_name(manager, "_attemptEOSCoroutine");
+    using MethodGetClass = void* (*)(void*);
+    auto methodGetClass = (MethodGetClass)GetProcAddress(gameAssembly, "il2cpp_method_get_class");
+    if (!g_eosShouldAttemptLogin || !g_eosStartCoroutine || !update || !g_eosInitialized ||
+        !g_eosShutdown || !g_eosPlatform || !g_eosAttemptingLogin || !g_eosLoggedIn || !g_eosLoginCoroutine ||
+        !methodGetClass || methodGetClass(update) != manager) {
+        ReFixLog("[IL2CPP] SkipFTUE: EOS Connect login hook unavailable for this game version");
+        return;
+    }
+
+    void* code = ResolveRealCodePointer(*(void**)update);
+    if (code && MH_CreateHook(code, (void*)Hooked_EosPlayerLoopUpdate, (void**)&g_orig_EosPlayerLoopUpdate) == MH_OK &&
+        MH_EnableHook(code) == MH_OK) {
+        g_skipFtueEosLogin.store(SkipFtueEosLogin::Ready);
+    } else {
+        ReFixLog("[IL2CPP] SkipFTUE: could not hook EOSManager.PlayerLoopUpdate");
+    }
+}
+
 static void Hooked_MenuManager_GotoNextMenu(void* self, void* nextMenu, void* method) {
     if (self && g_pfn_MenuManager_GotoDefaultMenu && ReadIniBool("Inventory", "SkipFTUE", true)) {
+        auto expected = SkipFtueEosLogin::Ready;
+        if (!nextMenu && g_skipFtueEosLogin.compare_exchange_strong(expected, SkipFtueEosLogin::Pending)) {
+            ReFixLog("[IL2CPP] SkipFTUE: queued EOS Connect login for the initialized EOSManager");
+        }
         ReFixLog("[IL2CPP] MenuManager.GotoNextMenu -> redirecting directly to GotoDefaultMenu() (MainMenu)");
         g_pfn_MenuManager_GotoDefaultMenu(self, nullptr);
         return;
@@ -2495,12 +2588,13 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     {
         void* klassMenuMgr = FindClassAcrossImages("SG.Airlock.UI.TitleScreen", "MenuManager");
         if (klassMenuMgr) {
-            void* mDefault = FindClassMethod(klassMenuMgr, "GotoDefaultMenu");
+            InstallSkipFtueEosLoginHook(hGA);
+            void* mDefault = g_pfn_class_get_method_from_name(klassMenuMgr, "GotoDefaultMenu", 0);
             if (mDefault) {
                 g_pfn_MenuManager_GotoDefaultMenu = (fn_MenuManager_GotoDefaultMenu_t)ResolveRealCodePointer(*(void**)mDefault);
                 ReFixLog("[IL2CPP] Found MenuManager.GotoDefaultMenu at %p", g_pfn_MenuManager_GotoDefaultMenu);
             }
-            void* mNext = FindClassMethod(klassMenuMgr, "GotoNextMenu");
+            void* mNext = g_pfn_class_get_method_from_name(klassMenuMgr, "GotoNextMenu", 1);
             if (mNext) {
                 void* pCode = ResolveRealCodePointer(*(void**)mNext);
                 if (pCode && MH_CreateHook(pCode, (void*)Hooked_MenuManager_GotoNextMenu, (void**)&g_orig_MenuManager_GotoNextMenu) == MH_OK) {
