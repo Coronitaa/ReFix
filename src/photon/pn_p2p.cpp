@@ -443,14 +443,18 @@ std::string NewRoomName() {
 
 std::vector<std::string> JoinableRooms() {
     std::set<std::string> rooms;
-    for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(kPresenceKey)) rooms.insert(entry.value);
-    for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence("connect")) {
-        if (!entry.value.empty()) rooms.insert(entry.value);
-    }
+    auto insertIfGameplay = [&rooms](const std::string& name) {
+        if (name.empty()) return;
+        bool isVoice = false;
+        PnServer::StripVoiceSuffix(name, &isVoice);
+        if (!isVoice) rooms.insert(name);
+    };
+    for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(kPresenceKey)) insertIfGameplay(entry.value);
+    for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence("connect")) insertIfGameplay(entry.value);
     {
         std::lock_guard<std::mutex> lock(g_discoveryMutex);
-        for (const auto& [name, _] : g_remotePublicLobbies) rooms.insert(name);
-        for (const auto& [name, _] : g_resolvedRooms) rooms.insert(name);
+        for (const auto& [name, _] : g_remotePublicLobbies) insertIfGameplay(name);
+        for (const auto& [name, _] : g_resolvedRooms) insertIfGameplay(name);
     }
     return std::vector<std::string>(rooms.begin(), rooms.end());
 }
@@ -689,7 +693,7 @@ void OnSteamMessage(uint64_t from, const uint8_t* data, uint32_t size) {
                     isNew = g_remotePublicLobbies.count(roomName) == 0;
                     g_remotePublicLobbies[roomName] = props;
                     g_remoteLobbySeen[roomName] = GetTickCount();
-                    g_resolvedRooms[roomName] = from;
+                    RegisterResolvedRoomLocked(roomName, from);
                 }
                 if (isNew) Log("[Photon] Stored remote public room '%s' from host %llu", roomName.c_str(), (unsigned long long)from);
                 if (g_emulator && !g_emulator->HostsRoom(roomName)) g_emulator->PublishLobbyRoom(roomName, &props);

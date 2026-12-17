@@ -108,6 +108,9 @@ bool Emulator::HostsRoom(const std::string& name) const {
 Table Emulator::LocalPublicRooms() const {
     Table gameList;
     for (const auto& [key, room] : m_rooms) {
+        bool isVoice = false;
+        StripVoiceSuffix(room->name, &isVoice);
+        if (isVoice) continue;
         bool open = true;
         if (const Raw* v = room->props.Find(Byte(GP_IS_OPEN))) AsBool(*v, open);
         bool visible = true;

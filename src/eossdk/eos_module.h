@@ -36,5 +36,6 @@ void RegisterStorageApi(Registrar&);
 void RegisterAntiCheatApi(Registrar&);
 void RegisterEcomApi(Registrar&);
 void RegisterRtcApi(Registrar&);
+void RegisterKwsApi(Registrar&);
 
 } // namespace refix

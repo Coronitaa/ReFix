@@ -184,11 +184,73 @@ void TestVoiceRoomSuffixNormalization() {
     assert(joinedCanonical);
 }
 
+void TestVoiceMirroringRoomHiddenFromPublicLobbyAndCoexists() {
+    PnServer::Environment env;
+    env.localUserId = "host";
+    env.masterAddress = "127.0.0.1:27001";
+    env.localGameAddress = "127.0.0.1:27002";
+    env.gameAddress = [](const std::string&) { return std::string("127.0.0.1:27002"); };
+    env.newRoomName = []() { return std::string("fallback"); };
+    env.joinableRooms = []() { return std::vector<std::string>{}; };
+    env.roomHosted = [](const std::string&, bool) {};
+    env.log = NoopLog;
+
+    PnServer::Emulator emu(env);
+    std::map<uint64_t, std::vector<std::string>> inbox;
+    auto sendFor = [&](uint64_t key) {
+        return [&inbox, key](const std::string& msg, bool, uint8_t) { inbox[key].push_back(msg); };
+    };
+
+    emu.OnConnect(20, PnServer::Role::Game, "host_gameplay", sendFor(20));
+    emu.OnConnect(21, PnServer::Role::Game, "host_voice", sendFor(21));
+    emu.OnConnect(22, PnServer::Role::Game, "client_gameplay", sendFor(22));
+    emu.OnConnect(23, PnServer::Role::Game, "client_voice", sendFor(23));
+
+    const std::string initFusion = MakeInitFrame("app-fusion");
+    const std::string initVoice = MakeInitFrame("app-voice");
+    emu.OnMessage(20, initFusion, true, 0);
+    emu.OnMessage(22, initFusion, true, 0);
+    emu.OnMessage(21, initVoice, true, 0);
+    emu.OnMessage(23, initVoice, true, 0);
+
+    emu.OnMessage(20, MakeOpFrame(OP_CREATE_GAME, { { P_ROOM_NAME, Str("YK3KD4") } }), true, 0);
+    emu.OnMessage(21, MakeOpFrame(OP_CREATE_GAME, { { P_ROOM_NAME, Str("YK3KD4_voice") } }), true, 0);
+
+    assert(emu.HostsRoom("YK3KD4"));
+    assert(emu.HostsRoom("YK3KD4_voice"));
+
+    Table pub = emu.LocalPublicRooms();
+    assert(pub.Find(Str("YK3KD4")) != nullptr);
+    assert(pub.Find(Str("YK3KD4_voice")) == nullptr);
+
+    inbox[22].clear();
+    inbox[23].clear();
+    emu.OnMessage(22, MakeOpFrame(OP_JOIN_GAME, { { P_ROOM_NAME, Str("YK3KD4") } }), true, 0);
+    emu.OnMessage(23, MakeOpFrame(OP_JOIN_GAME, { { P_ROOM_NAME, Str("YK3KD4_voice") } }), true, 0);
+
+    auto assertJoinedExact = [&](uint64_t key, const char* expectedName) {
+        bool ok = false;
+        for (const std::string& frame : inbox[key]) {
+            DecodedResponse resp;
+            if (TryParseResponse(frame, resp) && resp.op == OP_JOIN_GAME && resp.code == 0) {
+                std::string roomName;
+                assert(AsString(resp.params.at(P_ROOM_NAME), roomName));
+                assert(roomName == expectedName);
+                ok = true;
+            }
+        }
+        assert(ok);
+    };
+    assertJoinedExact(22, "YK3KD4");
+    assertJoinedExact(23, "YK3KD4_voice");
+}
+
 } // namespace
 
 int main() {
     TestNonHostLeaveDoesNotEmitMasterClient();
     TestVoiceRoomSuffixNormalization();
+    TestVoiceMirroringRoomHiddenFromPublicLobbyAndCoexists();
     std::printf("[PASS] test_photon_leave (all assertions passed)\n");
     return 0;
 }

@@ -1324,15 +1324,64 @@ static void* Hooked_NetworkRunner_StartGame(void* self, void* args, void* method
 }
 
 typedef void (*fn_AuthenticationValues_set_AuthType_t)(void* self, uint8_t value, void* method);
-static fn_AuthenticationValues_set_AuthType_t g_orig_AuthenticationValues_set_AuthType = nullptr;
+typedef void (*fn_AuthenticationValues_AddAuthParameter_t)(void* self, void* key, void* value, void* method);
 
-static void Hooked_AuthenticationValues_set_AuthType(void* self, uint8_t value, void* method) {
+static fn_AuthenticationValues_set_AuthType_t g_orig_PrAuth_set_AuthType = nullptr;
+static fn_AuthenticationValues_set_AuthType_t g_orig_FusionAuth_set_AuthType = nullptr;
+static fn_AuthenticationValues_AddAuthParameter_t g_orig_PrAuth_AddAuthParameter = nullptr;
+static fn_AuthenticationValues_AddAuthParameter_t g_orig_FusionAuth_AddAuthParameter = nullptr;
+
+static uint8_t SanitizeAuthType(uint8_t value) {
     if (!refix::overlay::settings::IsOfficialServersActive() && ReadIniBool("Photon", "ForceAnonymous", true)) {
-        value = 255; // CustomAuthenticationType.None
+        return 255; // CustomAuthenticationType.None
     }
-    if (g_orig_AuthenticationValues_set_AuthType) {
-        g_orig_AuthenticationValues_set_AuthType(self, value, method);
+    return value;
+}
+
+static void DispatchSafeAddAuthParameter(fn_AuthenticationValues_AddAuthParameter_t orig, const char* tag,
+                                         void* self, void* key, void* value, void* method) {
+    if (!orig) return;
+    if (!key) {
+        static std::atomic<bool> s_loggedNullKey{ false };
+        if (!s_loggedNullKey.exchange(true)) {
+            ReFixLog("[Photon IL2CPP] %s.AddAuthParameter: skipping null key", tag);
+        }
+        return;
     }
+    if (!value) {
+        static std::atomic<bool> s_loggedNullVal{ false };
+        if (!s_loggedNullVal.exchange(true)) {
+            ReFixLog("[Photon IL2CPP] %s.AddAuthParameter: substituting empty string for null value to prevent Uri.EscapeDataString ArgumentNullException",
+                     tag);
+        }
+        if (g_pfn_string_new) {
+            value = g_pfn_string_new("");
+        }
+        if (!value) return;
+    }
+    orig(self, key, value, method);
+}
+
+static void Hooked_PrAuth_set_AuthType(void* self, uint8_t value, void* method) {
+    value = SanitizeAuthType(value);
+    if (g_orig_PrAuth_set_AuthType) {
+        g_orig_PrAuth_set_AuthType(self, value, method);
+    }
+}
+
+static void Hooked_FusionAuth_set_AuthType(void* self, uint8_t value, void* method) {
+    value = SanitizeAuthType(value);
+    if (g_orig_FusionAuth_set_AuthType) {
+        g_orig_FusionAuth_set_AuthType(self, value, method);
+    }
+}
+
+static void Hooked_PrAuth_AddAuthParameter(void* self, void* key, void* value, void* method) {
+    DispatchSafeAddAuthParameter(g_orig_PrAuth_AddAuthParameter, "Photon.Realtime", self, key, value, method);
+}
+
+static void Hooked_FusionAuth_AddAuthParameter(void* self, void* key, void* value, void* method) {
+    DispatchSafeAddAuthParameter(g_orig_FusionAuth_AddAuthParameter, "Fusion.Photon.Realtime", self, key, value, method);
 }
 
 typedef void (*fn_ApplyAuthenticationTicketParameters_t)(void* self, void* arg1, void* arg2, void* method);
@@ -1633,6 +1682,15 @@ static fn_IL2CPP_ConnectNoArg_t g_orig_Il2cppLbcConnectToMasterServer = nullptr;
 static fn_IL2CPP_ConnectStrArg_t g_orig_Il2cppLbcConnectToRegionMaster = nullptr;
 static fn_IL2CPP_ConnectNoArg_t g_orig_Il2cppLbcCallConnect0 = nullptr;
 
+static fn_IL2CPP_ConnectUsingSettings_t g_orig_FusionLbcConnectUsingSettings = nullptr;
+static fn_IL2CPP_ConnectUsingSettings_t g_orig_FusionRtConnectUsingSettings = nullptr;
+static fn_IL2CPP_CallConnect_t g_orig_FusionLbcCallConnect = nullptr;
+static fn_IL2CPP_CallConnect_t g_orig_FusionRtCallConnect = nullptr;
+static fn_IL2CPP_ConnectNoArg_t g_orig_FusionLbcConnectToNameServer = nullptr;
+static fn_IL2CPP_ConnectNoArg_t g_orig_FusionLbcConnectToMasterServer = nullptr;
+static fn_IL2CPP_ConnectStrArg_t g_orig_FusionLbcConnectToRegionMaster = nullptr;
+static fn_IL2CPP_ConnectNoArg_t g_orig_FusionLbcCallConnect0 = nullptr;
+
 static void ForceIl2cppPhotonAppSettingsUdp(void* appSettings, const char* sourceTag) {
     if (!appSettings || !ReFixPhotonP2P::IsActive()) return;
     if (!g_pfn_object_get_class || !g_pfn_class_get_field_from_name || !g_pfn_field_get_value || !g_pfn_field_set_value) return;
@@ -1771,38 +1829,81 @@ static bool Hooked_Il2cppLbcCallConnect0(void* self, void* method) {
     return g_orig_Il2cppLbcCallConnect0 ? g_orig_Il2cppLbcCallConnect0(self, method) : false;
 }
 
-static void PatchPhotonClientClass(const char* className,
+static bool Hooked_FusionLbcConnectUsingSettings(void* self, void* appSettings, void* method) {
+    ForceIl2cppPhotonAppSettingsUdp(appSettings, "Fusion.LoadBalancingClient.ConnectUsingSettings");
+    return g_orig_FusionLbcConnectUsingSettings ? g_orig_FusionLbcConnectUsingSettings(self, appSettings, method) : false;
+}
+
+static bool Hooked_FusionRtConnectUsingSettings(void* self, void* appSettings, void* method) {
+    ForceIl2cppPhotonAppSettingsUdp(appSettings, "Fusion.RealtimeClient.ConnectUsingSettings");
+    return g_orig_FusionRtConnectUsingSettings ? g_orig_FusionRtConnectUsingSettings(self, appSettings, method) : false;
+}
+
+static bool Hooked_FusionLbcCallConnect(void* self, int serverType, void* method) {
+    ForceIl2cppClientUdp(self, "Fusion.LoadBalancingClient.CallConnect");
+    return g_orig_FusionLbcCallConnect ? g_orig_FusionLbcCallConnect(self, serverType, method) : false;
+}
+
+static bool Hooked_FusionRtCallConnect(void* self, int serverType, void* method) {
+    ForceIl2cppClientUdp(self, "Fusion.RealtimeClient.CallConnect");
+    return g_orig_FusionRtCallConnect ? g_orig_FusionRtCallConnect(self, serverType, method) : false;
+}
+
+static bool Hooked_FusionLbcConnectToNameServer(void* self, void* method) {
+    ForceIl2cppClientUdp(self, "Fusion.LoadBalancingClient.ConnectToNameServer");
+    return g_orig_FusionLbcConnectToNameServer ? g_orig_FusionLbcConnectToNameServer(self, method) : false;
+}
+
+static bool Hooked_FusionLbcConnectToMasterServer(void* self, void* method) {
+    ForceIl2cppClientUdp(self, "Fusion.LoadBalancingClient.ConnectToMasterServer");
+    return g_orig_FusionLbcConnectToMasterServer ? g_orig_FusionLbcConnectToMasterServer(self, method) : false;
+}
+
+static bool Hooked_FusionLbcConnectToRegionMaster(void* self, void* region, void* method) {
+    ForceIl2cppClientUdp(self, "Fusion.LoadBalancingClient.ConnectToRegionMaster");
+    return g_orig_FusionLbcConnectToRegionMaster ? g_orig_FusionLbcConnectToRegionMaster(self, region, method) : false;
+}
+
+static bool Hooked_FusionLbcCallConnect0(void* self, void* method) {
+    ForceIl2cppClientUdp(self, "Fusion.LoadBalancingClient.CallConnect()");
+    return g_orig_FusionLbcCallConnect0 ? g_orig_FusionLbcCallConnect0(self, method) : false;
+}
+
+static void PatchPhotonClientClass(const char* nsName, const char* className,
                                    fn_IL2CPP_ConnectUsingSettings_t* outConnOrig, void* hookConn,
                                    fn_IL2CPP_CallConnect_t* outCallOrig, void* hookCall,
-                                   fn_IL2CPP_ConnectNoArg_t* outNsOrig, void* hookNs) {
-    void* klass = FindClassAcrossImages("Photon.Realtime", className);
+                                   fn_IL2CPP_ConnectNoArg_t* outNsOrig, void* hookNs,
+                                   fn_IL2CPP_ConnectNoArg_t* outCall0Orig, void* hookCall0,
+                                   fn_IL2CPP_ConnectNoArg_t* outMasterOrig, void* hookMaster,
+                                   fn_IL2CPP_ConnectStrArg_t* outRegionOrig, void* hookRegion) {
+    void* klass = FindClassAcrossImages(nsName, className);
     if (!klass) return;
     const bool patchAll = ReadIniBool("Photon", "PatchIl2CppConnectAll", true);
     if (outConnOrig && hookConn &&
         TryQueueIl2CppHook(klass, "ConnectUsingSettings", 1, hookConn, (void**)outConnOrig, "Photon.ConnectUsingSettings")) {
-        ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectUsingSettings", className);
+        ReFixLog("[IL2CPP-Photon] Hooked %s.%s.ConnectUsingSettings", nsName, className);
     }
     if (patchAll && outCallOrig && hookCall &&
         TryQueueIl2CppHook(klass, "CallConnect", 1, hookCall, (void**)outCallOrig, "Photon.CallConnect(1)")) {
-        ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect", className);
+        ReFixLog("[IL2CPP-Photon] Hooked %s.%s.CallConnect", nsName, className);
     }
     if (patchAll && strcmp(className, "LoadBalancingClient") == 0) {
-        if (TryQueueIl2CppHook(klass, "CallConnect", 0, (void*)Hooked_Il2cppLbcCallConnect0,
-                               (void**)&g_orig_Il2cppLbcCallConnect0, "Photon.CallConnect(0)")) {
-            ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.CallConnect()", className);
+        if (outCall0Orig && hookCall0 &&
+            TryQueueIl2CppHook(klass, "CallConnect", 0, hookCall0, (void**)outCall0Orig, "Photon.CallConnect(0)")) {
+            ReFixLog("[IL2CPP-Photon] Hooked %s.%s.CallConnect()", nsName, className);
         }
-        if (TryQueueIl2CppHook(klass, "ConnectToMasterServer", 0, (void*)Hooked_Il2cppLbcConnectToMasterServer,
-                               (void**)&g_orig_Il2cppLbcConnectToMasterServer, "Photon.ConnectToMasterServer")) {
-            ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToMasterServer", className);
+        if (outMasterOrig && hookMaster &&
+            TryQueueIl2CppHook(klass, "ConnectToMasterServer", 0, hookMaster, (void**)outMasterOrig, "Photon.ConnectToMasterServer")) {
+            ReFixLog("[IL2CPP-Photon] Hooked %s.%s.ConnectToMasterServer", nsName, className);
         }
-        if (TryQueueIl2CppHook(klass, "ConnectToRegionMaster", 1, (void*)Hooked_Il2cppLbcConnectToRegionMaster,
-                               (void**)&g_orig_Il2cppLbcConnectToRegionMaster, "Photon.ConnectToRegionMaster")) {
-            ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToRegionMaster", className);
+        if (outRegionOrig && hookRegion &&
+            TryQueueIl2CppHook(klass, "ConnectToRegionMaster", 1, hookRegion, (void**)outRegionOrig, "Photon.ConnectToRegionMaster")) {
+            ReFixLog("[IL2CPP-Photon] Hooked %s.%s.ConnectToRegionMaster", nsName, className);
         }
     }
     if (patchAll && outNsOrig && hookNs &&
         TryQueueIl2CppHook(klass, "ConnectToNameServer", 0, hookNs, (void**)outNsOrig, "Photon.ConnectToNameServer")) {
-        ReFixLog("[IL2CPP-Photon] Hooked Photon.Realtime.%s.ConnectToNameServer", className);
+        ReFixLog("[IL2CPP-Photon] Hooked %s.%s.ConnectToNameServer", nsName, className);
     }
 }
 
@@ -2146,17 +2247,44 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         }
     }
 
-    // Hook Photon / Fusion AuthenticationValues.set_AuthType for anonymous auth
-    void* klassAuth = FindClassAcrossImages("Photon.Realtime", "AuthenticationValues");
-    if (!klassAuth) klassAuth = FindClassAcrossImages("Fusion.Photon.Realtime", "AuthenticationValues");
-    if (klassAuth) {
-        void* mSetAuth = g_pfn_class_get_method_from_name(klassAuth, "set_AuthType", 1);
-        if (mSetAuth) {
-            void* pCode = ResolveRealCodePointer(*(void**)mSetAuth);
-            if (pCode && MH_CreateHook(pCode, (void*)Hooked_AuthenticationValues_set_AuthType, (void**)&g_orig_AuthenticationValues_set_AuthType) == MH_OK) {
-                MH_EnableHook(pCode);
-                ReFixLog("[IL2CPP] Hooked AuthenticationValues.set_AuthType at %p", pCode);
+    // Hook Photon.Realtime and Fusion.Photon.Realtime AuthenticationValues.set_AuthType & AddAuthParameter
+    {
+        auto hookMethodUnique = [](void* klass, const char* ns, const char* methodName, int argCount,
+                                   void* detour, void** orig) {
+            void* m = g_pfn_class_get_method_from_name(klass, methodName, argCount);
+            if (!m) return;
+            void* pCode = ResolveRealCodePointer(*(void**)m);
+            if (!pCode) return;
+            std::lock_guard<std::mutex> lock(g_hookedIl2CppMutex);
+            if (g_hookedIl2CppAddrs.count(pCode) != 0) {
+                ReFixLog("[IL2CPP] Skipped folded duplicate %s.AuthenticationValues.%s at %p", ns, methodName, pCode);
+                return;
             }
+            if (MH_CreateHook(pCode, detour, orig) == MH_OK) {
+                MH_EnableHook(pCode);
+                g_hookedIl2CppAddrs.insert(pCode);
+                ReFixLog("[IL2CPP] Hooked %s.AuthenticationValues.%s at %p", ns, methodName, pCode);
+            }
+        };
+
+        struct AuthNsTarget {
+            const char* ns;
+            fn_AuthenticationValues_set_AuthType_t* origSetAuth;
+            void* hookSetAuth;
+            fn_AuthenticationValues_AddAuthParameter_t* origAddParam;
+            void* hookAddParam;
+        } authTargets[] = {
+            { "Photon.Realtime", &g_orig_PrAuth_set_AuthType, (void*)Hooked_PrAuth_set_AuthType,
+              &g_orig_PrAuth_AddAuthParameter, (void*)Hooked_PrAuth_AddAuthParameter },
+            { "Fusion.Photon.Realtime", &g_orig_FusionAuth_set_AuthType, (void*)Hooked_FusionAuth_set_AuthType,
+              &g_orig_FusionAuth_AddAuthParameter, (void*)Hooked_FusionAuth_AddAuthParameter },
+        };
+
+        for (const auto& t : authTargets) {
+            void* klassAuth = FindClassAcrossImages(t.ns, "AuthenticationValues");
+            if (!klassAuth) continue;
+            hookMethodUnique(klassAuth, t.ns, "set_AuthType", 1, t.hookSetAuth, (void**)t.origSetAuth);
+            hookMethodUnique(klassAuth, t.ns, "AddAuthParameter", 2, t.hookAddParam, (void**)t.origAddParam);
         }
     }
 
@@ -2494,16 +2622,30 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     // 10. ServerlessP2P relay stand-in bridging custom-game rooms over Steam Datagram Relay
     ReFixPARelay::Initialize();
 
-    // Generic Photon Realtime / PUN2 WSS->UDP patch for IL2CPP titles when emulator is active
+    // Generic Photon Realtime / Fusion / PUN2 WSS->UDP patch for IL2CPP titles when emulator is active
     if (ReFixPhotonP2P::IsActive() && !il2cppCrashFallback) {
-        PatchPhotonClientClass("LoadBalancingClient",
+        PatchPhotonClientClass("Photon.Realtime", "LoadBalancingClient",
                                &g_orig_Il2cppLbcConnectUsingSettings, (void*)Hooked_Il2cppLbcConnectUsingSettings,
                                &g_orig_Il2cppLbcCallConnect, (void*)Hooked_Il2cppLbcCallConnect,
-                               &g_orig_Il2cppLbcConnectToNameServer, (void*)Hooked_Il2cppLbcConnectToNameServer);
-        PatchPhotonClientClass("RealtimeClient",
+                               &g_orig_Il2cppLbcConnectToNameServer, (void*)Hooked_Il2cppLbcConnectToNameServer,
+                               &g_orig_Il2cppLbcCallConnect0, (void*)Hooked_Il2cppLbcCallConnect0,
+                               &g_orig_Il2cppLbcConnectToMasterServer, (void*)Hooked_Il2cppLbcConnectToMasterServer,
+                               &g_orig_Il2cppLbcConnectToRegionMaster, (void*)Hooked_Il2cppLbcConnectToRegionMaster);
+        PatchPhotonClientClass("Photon.Realtime", "RealtimeClient",
                                &g_orig_Il2cppRtConnectUsingSettings, (void*)Hooked_Il2cppRtConnectUsingSettings,
                                &g_orig_Il2cppRtCallConnect, (void*)Hooked_Il2cppRtCallConnect,
-                               nullptr, nullptr);
+                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        PatchPhotonClientClass("Fusion.Photon.Realtime", "LoadBalancingClient",
+                               &g_orig_FusionLbcConnectUsingSettings, (void*)Hooked_FusionLbcConnectUsingSettings,
+                               &g_orig_FusionLbcCallConnect, (void*)Hooked_FusionLbcCallConnect,
+                               &g_orig_FusionLbcConnectToNameServer, (void*)Hooked_FusionLbcConnectToNameServer,
+                               &g_orig_FusionLbcCallConnect0, (void*)Hooked_FusionLbcCallConnect0,
+                               &g_orig_FusionLbcConnectToMasterServer, (void*)Hooked_FusionLbcConnectToMasterServer,
+                               &g_orig_FusionLbcConnectToRegionMaster, (void*)Hooked_FusionLbcConnectToRegionMaster);
+        PatchPhotonClientClass("Fusion.Photon.Realtime", "RealtimeClient",
+                               &g_orig_FusionRtConnectUsingSettings, (void*)Hooked_FusionRtConnectUsingSettings,
+                               &g_orig_FusionRtCallConnect, (void*)Hooked_FusionRtCallConnect,
+                               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
 
     MH_ApplyQueued();

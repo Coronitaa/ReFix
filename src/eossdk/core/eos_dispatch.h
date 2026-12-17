@@ -33,6 +33,7 @@ enum class NotifyKind {
     IntegratedPlatformUserLoginStatusChanged,
     UiDisplaySettingsUpdated,
     AchievementsUnlocked,
+    KwsPermissionsUpdateReceived,
     Count
 };
 

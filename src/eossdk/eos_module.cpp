@@ -249,6 +249,7 @@ void InitialiseModule() {
     RegisterAntiCheatApi(reg);
     RegisterEcomApi(reg);
     RegisterRtcApi(reg);
+    RegisterKwsApi(reg);
 
     RFLOG(Core, "ReFix EOS v3 online: %d exports, %d implemented, %d unresolved names "
                 "(SDK headers %d.%d.%d, ini=%s)",
