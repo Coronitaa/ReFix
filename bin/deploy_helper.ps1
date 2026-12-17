@@ -23,7 +23,16 @@ param(
     [string]$DefaultRegion = "sa",
     [string]$OverlayMode = "",
     [string]$PortableRuntime = "",
-    [string]$NetworkAdapter = ""
+    [string]$NetworkAdapter = "",
+    [string]$IsolateSaves = "",
+    [string]$InternetAccess = "",
+    [string]$LocalIP = "",
+    [string]$FirstRunDialog = "",
+    [string]$OverlaySounds = "",
+    [string]$OverlayShortcut = "",
+    [string]$OverlayOpenBehavior = "",
+    [string]$EnableIL2CPPBridge = "",
+    [string]$OnlineServices = ""
 )
 
 # Fallback to environment variables if parameters were omitted or empty
@@ -38,7 +47,10 @@ if (-not $SteamId   -and $env:REFIX_STEAM_ID)   { $SteamId   = $env:REFIX_STEAM_
 if (-not $SteamId   -and $env:REFIX_STEAMID)    { $SteamId   = $env:REFIX_STEAMID }
 if ((-not $RealAppId -or $RealAppId -eq "480") -and $env:REFIX_REAL_APPID) { $RealAppId = $env:REFIX_REAL_APPID }
 if ((-not $MaskAppId -or $MaskAppId -eq "480") -and $env:REFIX_MASK_APPID) { $MaskAppId = $env:REFIX_MASK_APPID }
+if ((-not $Language -or $Language -eq "english") -and $env:REFIX_LANGUAGE) { $Language = $env:REFIX_LANGUAGE }
 if ((-not $ListenPort -or $ListenPort -eq "47584") -and $env:REFIX_LAN_PORT) { $ListenPort = $env:REFIX_LAN_PORT }
+if ((-not $ArbitrationMode -or $ArbitrationMode -eq "auto") -and $env:REFIX_ARBITRATION_MODE) { $ArbitrationMode = $env:REFIX_ARBITRATION_MODE }
+if ((-not $DefaultRegion -or $DefaultRegion -eq "sa") -and $env:REFIX_DEFAULT_REGION) { $DefaultRegion = $env:REFIX_DEFAULT_REGION }
 if (-not $DLCMode   -and $env:REFIX_DLC_MODE)   { $DLCMode   = $env:REFIX_DLC_MODE }
 if (-not $DLCs      -and $env:REFIX_DLCS)       { $DLCs      = $env:REFIX_DLCS }
 if (-not $CustomBroadcasts -and $env:REFIX_CUSTOM_BROADCASTS) { $CustomBroadcasts = $env:REFIX_CUSTOM_BROADCASTS }
@@ -47,6 +59,15 @@ if (-not $PhotonRegion -and $env:REFIX_PHOTON_REGION) { $PhotonRegion = $env:REF
 if (-not $OverlayMode -and $env:REFIX_OVERLAY_MODE) { $OverlayMode = $env:REFIX_OVERLAY_MODE }
 if (-not $PortableRuntime -and $env:REFIX_PORTABLE_RUNTIME) { $PortableRuntime = $env:REFIX_PORTABLE_RUNTIME }
 if (-not $NetworkAdapter -and $env:REFIX_DEPLOY_NETWORK_ADAPTER) { $NetworkAdapter = $env:REFIX_DEPLOY_NETWORK_ADAPTER }
+if (-not $IsolateSaves -and $env:REFIX_ISOLATE_SAVES) { $IsolateSaves = $env:REFIX_ISOLATE_SAVES }
+if (-not $InternetAccess -and $env:REFIX_INTERNET_ACCESS) { $InternetAccess = $env:REFIX_INTERNET_ACCESS }
+if (-not $LocalIP -and $env:REFIX_LOCAL_IP) { $LocalIP = $env:REFIX_LOCAL_IP }
+if (-not $FirstRunDialog -and $env:REFIX_FIRST_RUN_DIALOG) { $FirstRunDialog = $env:REFIX_FIRST_RUN_DIALOG }
+if (-not $OverlaySounds -and $env:REFIX_OVERLAY_SOUNDS) { $OverlaySounds = $env:REFIX_OVERLAY_SOUNDS }
+if (-not $OverlayShortcut -and $env:REFIX_OVERLAY_SHORTCUT) { $OverlayShortcut = $env:REFIX_OVERLAY_SHORTCUT }
+if (-not $OverlayOpenBehavior -and $env:REFIX_OVERLAY_OPEN_BEHAVIOR) { $OverlayOpenBehavior = $env:REFIX_OVERLAY_OPEN_BEHAVIOR }
+if (-not $EnableIL2CPPBridge -and $env:REFIX_ENABLE_IL2CPP_BRIDGE) { $EnableIL2CPPBridge = $env:REFIX_ENABLE_IL2CPP_BRIDGE }
+if (-not $OnlineServices -and $env:REFIX_ONLINE_SERVICES) { $OnlineServices = $env:REFIX_ONLINE_SERVICES }
 
 # Normalize all directory parameters to robust absolute paths
 if ($BinDir -and (Test-Path -LiteralPath $BinDir)) { $BinDir = (Resolve-Path -LiteralPath $BinDir).Path }
@@ -422,8 +443,26 @@ function Generate-UNAE-ReFixIni {
         $P.P2PPort
     }
 
-    $customBroadcasts = & $Pick "Network" "CustomBroadcasts" $P.CustomBroadcasts
-    $localIp = & $Pick "Network" "LocalIP" ""
+    $PickOverride = {
+        param($override, $sec, $key, $fallback)
+        if ($null -ne $override -and "$override".Trim() -ne "") {
+            return "$override".Trim()
+        }
+        return (& $Pick $sec $key $fallback)
+    }
+
+    $onlineServicesDefault = if ($script:lanProduct -eq "lan_offline") { "off" } else { "auto" }
+
+    $customBroadcasts    = & $Pick "Network" "CustomBroadcasts" $P.CustomBroadcasts
+    $localIp             = & $PickOverride $script:LocalIP "Network" "LocalIP" ""
+    $internetAccess      = & $PickOverride $script:InternetAccess "Network" "InternetAccess" "allow"
+    $enableIL2CPPBridge  = & $PickOverride $script:EnableIL2CPPBridge "P2P" "EnableIL2CPPBridge" "true"
+    $onlineServices      = & $PickOverride $script:OnlineServices "Steam" "OnlineServices" $onlineServicesDefault
+    $overlaySounds       = & $PickOverride $script:OverlaySounds "Overlay" "Sounds" "true"
+    $isolateSaves        = & $PickOverride $script:IsolateSaves "Overlay" "IsolateSaves" "true"
+    $firstRunDialog      = & $PickOverride $script:FirstRunDialog "Overlay" "FirstRunDialog" "true"
+    $overlayOpenBehavior = & $PickOverride $script:OverlayOpenBehavior "Overlay" "OpenBehavior" "0"
+    $overlayShortcut     = & $PickOverride $script:OverlayShortcut "Overlay" "Shortcut" "0"
     $resolvedNetworkAdapter = & $Pick "Network" "NetworkAdapter" ""
     $cliAdapter = if ($null -ne $script:NetworkAdapter) { "$($script:NetworkAdapter)".Trim() } else { "" }
     if ($cliAdapter -eq "__AUTO__") {
@@ -478,7 +517,7 @@ Mode = $arbMode
 
 ; ReFix LAN: allow (default) lets the game reach its own Internet services (analytics, web APIs, mods).
 ; Steam and Photon stay emulated. block keeps every game socket on the local network.
-InternetAccess = allow
+InternetAccess = $internetAccess
 
 ; UDP port for LAN discovery (default 47584)
 DiscoveryPort = $existingDiscoveryPort
@@ -526,6 +565,9 @@ PeerHandshakeTimeoutMs = 5000
 
 ; Packet loss (%) tolerated before switching transport (default 40)
 MaxPacketLossTolerance = 40
+
+; Enables the Unity IL2CPP bridge (disable if an IL2CPP game crashes on startup)
+EnableIL2CPPBridge = $enableIL2CPPBridge
 
 
 ; =============================================================================
@@ -600,6 +642,7 @@ Mode = $($P.OnlineMode)
 MaskAppId = $($P.MaskAppId)
 RealAppId = $($P.RealAppId)
 Language = $($P.Language)
+OnlineServices = $onlineServices
 BypassLicenseCheck = $bypassVal
 DLCs = $(if ($P.DLCs -eq "none") { "" } else { $P.DLCs })
 
@@ -623,15 +666,15 @@ Enabled = $(if ($OverlayMode -eq "refix") { "true" } else { "false" })
 ; BlockSteamOverlay: keeps Steam's own overlay out of the game.
 BlockSteamOverlay = $(if ($OverlayMode -eq "steam") { "false" } else { "true" })
 ; Short, quiet sounds when the ReFix overlay opens and closes, for invites and for controller navigation.
-Sounds = true
+Sounds = $overlaySounds
 ; Each profile keeps its own Steam Cloud files and the game's known save folder (Unreal SaveGames, Unity LocalLow).
-IsolateSaves = true
+IsolateSaves = $isolateSaves
 ; FirstRunDialog: true = show the first-run profile creation dialog on first game launch
-FirstRunDialog = true
+FirstRunDialog = $firstRunDialog
 ; OpenBehavior: 0 = Keep active, 1 = Mute audio while overlay is open, 2 = Pause game while overlay is open
-OpenBehavior = $(& $Pick "Overlay" "OpenBehavior" "0")
+OpenBehavior = $overlayOpenBehavior
 ; Shortcut: 0 = Shift+Tab, 1 = Ctrl+Tab, 2 = Shift+F1, 3 = Shift+F2, 4 = F11, 5 = F12, 6 = Home, 7 = Insert
-Shortcut = $(& $Pick "Overlay" "Shortcut" "0")
+Shortcut = $overlayShortcut
 ; DisplayMode: 0 = Fullscreen, 1 = Windowed, 2 = Fullscreen Windowed (default)
 DisplayMode = $(& $Pick "Overlay" "DisplayMode" "2")
 WindowWidth = $(& $Pick "Overlay" "WindowWidth" "1920")

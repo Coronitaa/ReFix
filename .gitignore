@@ -44,6 +44,9 @@ Desktop.ini
 *.crt
 sign_dlls.ps1
 
+# Local AutoDeploy user presets
+AutoDeploy.preset.bat
+
 graphify-out/
 
 # Photon Fusion / Unity reference assemblies used to build the Fusion Shared-mode server (not redistributed)
