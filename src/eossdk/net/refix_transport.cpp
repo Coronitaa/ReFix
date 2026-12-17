@@ -45,8 +45,11 @@ Transport& Transport::Get() { static Transport t; return t; }
 namespace {
 
 struct LocalIpv4Info {
-    uint32_t ipNetOrder = 0;
-    uint8_t  prefixLen  = 24;
+    uint32_t    ipNetOrder = 0;
+    uint8_t     prefixLen  = 24;
+    bool        isPinned   = false;
+    bool        isWindowsBestRoute = false;
+    std::string pinnedFilter;
 };
 
 void DisableUdpConnReset(SOCKET s) {
@@ -131,10 +134,25 @@ LocalIpv4Info DiscoverLocalIpv4() {
 
     if (!candidates.empty()) {
         std::string reason;
-        int bestIdx = refix_vpn::SelectBestAdapterIndex(candidates, explicitStr, &reason);
+        bool matchedExplicit = false;
+        int bestIdx = refix_vpn::SelectBestAdapterIndex(candidates, explicitStr, &reason, &matchedExplicit);
         if (bestIdx >= 0) {
             const auto& best = candidates[bestIdx];
-            if (explicitSource && !explicitStr.empty()) {
+            LocalIpv4Info info;
+            info.ipNetOrder = htonl(best.ipHostOrder);
+            info.prefixLen = best.prefixLen;
+            info.isPinned = matchedExplicit && !explicitStr.empty();
+            info.isWindowsBestRoute = best.isWindowsBestRoute;
+            if (info.isPinned) {
+                info.pinnedFilter = explicitStr;
+                if (best.prefixLen >= 1 && best.prefixLen < 32) {
+                    uint32_t mask = (~0u) << (32u - best.prefixLen);
+                    refix::lan::LanFirewall::Get().AddAllowedSubnet(best.ipHostOrder & mask, mask);
+                } else {
+                    refix::lan::LanFirewall::Get().AddAllowedIp(best.ipHostOrder);
+                }
+            }
+            if (info.isPinned && explicitSource) {
                 RFLOG(Net, "Transport: using configured %s '%s' -> %u.%u.%u.%u/%u [%s]",
                       explicitSource, explicitStr.c_str(),
                       (best.ipHostOrder >> 24) & 0xFF, (best.ipHostOrder >> 16) & 0xFF,
@@ -147,13 +165,20 @@ LocalIpv4Info DiscoverLocalIpv4() {
                       (unsigned)best.prefixLen, best.friendlyName.c_str(), reason.c_str(),
                       best.ipv4Metric, static_cast<unsigned long long>(best.linkSpeedBps / 1000000ULL));
             }
-            return { htonl(best.ipHostOrder), best.prefixLen };
+            return info;
         }
     }
 
     if (explicitNetIp != 0) {
         RFLOG(Net, "Transport: using configured %s %s/24", explicitSource, explicitStr.c_str());
-        return { explicitNetIp, 24 };
+        uint32_t hostIp = ntohl(explicitNetIp);
+        refix::lan::LanFirewall::Get().AddAllowedSubnet(hostIp & 0xFFFFFF00u, 0xFFFFFF00u);
+        LocalIpv4Info info;
+        info.ipNetOrder = explicitNetIp;
+        info.prefixLen = 24;
+        info.isPinned = true;
+        info.pinnedFilter = explicitStr;
+        return info;
     }
 
     char host[256] = {0};
@@ -219,6 +244,9 @@ bool Transport::Start() {
     // instances' group sockets on this PC instead of leaving through whatever the route picks.
     const LocalIpv4Info localInfo = DiscoverLocalIpv4();
     const uint32_t localIp = localInfo.ipNetOrder;
+    m_isAdapterPinned = localInfo.isPinned;
+    m_pinnedIsWindowsBestRoute = localInfo.isWindowsBestRoute;
+    m_pinnedAdapterFilter = localInfo.pinnedFilter;
     if (localIp != 0 && localIp != htonl(INADDR_LOOPBACK)) {
         in_addr ifAddr{}; ifAddr.s_addr = localIp;
         setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&ifAddr, sizeof(ifAddr));
@@ -262,21 +290,31 @@ bool Transport::Start() {
         } else {
             ip_mreq mreq{};
             mreq.imr_multiaddr.s_addr = m_groupAddr;
-            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-            if (setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq)) != 0)
-                RFLOG(Net, "Transport: joining %s failed (%d) - LAN discovery may be limited",
-                      group.c_str(), WSAGetLastError());
-            // Also join on the advertised adapter and all eligible LAN/VPN adapters; ANY may resolve to only one.
-            if (localIp != 0 && localIp != htonl(INADDR_LOOPBACK)) {
-                mreq.imr_interface.s_addr = localIp;
-                setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq));
-            }
-            std::lock_guard<std::mutex> lk(m_discoveryMutex);
-            for (const auto& iface : m_eligibleInterfaces) {
-                uint32_t netIf = htonl(iface.ipHostOrder);
-                if (netIf != 0 && netIf != localIp && netIf != htonl(INADDR_LOOPBACK)) {
-                    mreq.imr_interface.s_addr = netIf;
+            if (m_isAdapterPinned) {
+                if (localIp != 0 && localIp != htonl(INADDR_LOOPBACK)) {
+                    mreq.imr_interface.s_addr = localIp;
+                    if (setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq)) != 0) {
+                        RFLOG(Net, "Transport: joining %s on pinned adapter failed (%d) - using unicast/subnet discovery",
+                              group.c_str(), WSAGetLastError());
+                    }
+                }
+            } else {
+                mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+                if (setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq)) != 0)
+                    RFLOG(Net, "Transport: joining %s failed (%d) - LAN discovery may be limited",
+                          group.c_str(), WSAGetLastError());
+                // Also join on the advertised adapter and all eligible LAN/VPN adapters; ANY may resolve to only one.
+                if (localIp != 0 && localIp != htonl(INADDR_LOOPBACK)) {
+                    mreq.imr_interface.s_addr = localIp;
                     setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq));
+                }
+                std::lock_guard<std::mutex> lk(m_discoveryMutex);
+                for (const auto& iface : m_eligibleInterfaces) {
+                    uint32_t netIf = htonl(iface.ipHostOrder);
+                    if (netIf != 0 && netIf != localIp && netIf != htonl(INADDR_LOOPBACK)) {
+                        mreq.imr_interface.s_addr = netIf;
+                        setsockopt(g, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq));
+                    }
                 }
             }
         }
@@ -349,10 +387,23 @@ void Transport::Stop() {
 }
 
 void Transport::RefreshDiscoveryStateLocked() {
-    uint32_t dummyPrimary = 0;
+    std::vector<refix_vpn::EligibleInterface> ifaces;
     std::vector<refix_vpn::SubnetProbeTarget> newProbes;
-    auto ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes, &dummyPrimary);
+    if (m_isAdapterPinned && !m_pinnedAdapterFilter.empty()) {
+        std::vector<refix_vpn::AdapterSelectCandidate> cands =
+            refix_vpn::CollectAdapterSelectCandidates({});
+        bool matched = false;
+        int pinnedIdx = refix_vpn::SelectBestAdapterIndex(cands, m_pinnedAdapterFilter, nullptr, &matched);
+        if (matched && pinnedIdx >= 0) {
+            ifaces = refix_vpn::BuildDiscoveryInterfacesForSelection(cands, pinnedIdx, &newProbes);
+        }
+    } else {
+        uint32_t dummyPrimary = 0;
+        ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes, &dummyPrimary);
+    }
     for (auto& np : newProbes) {
+        uint32_t mask = (np.prefixLen >= 1 && np.prefixLen < 32) ? (~0u << (32u - np.prefixLen)) : 0xFFFFFFFFu;
+        refix::lan::LanFirewall::Get().AddAllowedSubnet(np.networkHostOrder & mask, mask);
         for (const auto& old : m_vpnSubnetProbes) {
             if (old.networkHostOrder == np.networkHostOrder && old.prefixLen == np.prefixLen) {
                 np.cursor = old.cursor;
@@ -362,7 +413,7 @@ void Transport::RefreshDiscoveryStateLocked() {
     }
     std::set<uint32_t> vpnIfIndices;
     for (const auto& iface : ifaces) {
-        if (iface.isGamingVpn) {
+        if (iface.isGamingVpn || iface.isLayer3TunVpn) {
             vpnIfIndices.insert(iface.ifIndex);
         }
     }
@@ -470,7 +521,9 @@ bool Transport::SendToGroup(const void* data, size_t len) {
         setsockopt((SOCKET)m_socket, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&restoreIf, sizeof(restoreIf));
     }
 
-    any = blast(htonl(INADDR_BROADCAST)) || any;
+    if (!m_isAdapterPinned || m_pinnedIsWindowsBestRoute) {
+        any = blast(htonl(INADDR_BROADCAST)) || any;
+    }
     any = blast(htonl(INADDR_LOOPBACK)) || any;
     uint32_t primaryBcastNet = 0;
     if (m_local.Ipv4 != 0 && m_local.Ipv4 != htonl(INADDR_LOOPBACK)) {

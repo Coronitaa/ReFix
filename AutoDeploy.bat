@@ -191,6 +191,8 @@ set "EXISTING_REAL_APPID=%DETECTED_APPID%"
 set "EXISTING_USERNAME="
 set "EXISTING_STEAMID="
 set "EXISTING_LAN_PORT=47584"
+set "EXISTING_NETWORK_ADAPTER="
+set "NETWORK_ADAPTER="
 if exist "%EXE_DIR%\ReFix.ini" (
     for /f "usebackq tokens=1,* delims== " %%A in ("%EXE_DIR%\ReFix.ini") do (
         if /i "%%A"=="RealAppId" (
@@ -199,6 +201,7 @@ if exist "%EXE_DIR%\ReFix.ini" (
         if /i "%%A"=="Name" set "EXISTING_USERNAME=%%B"
         if /i "%%A"=="SteamId" set "EXISTING_STEAMID=%%B"
         if /i "%%A"=="ListenPort" set "EXISTING_LAN_PORT=%%B"
+        if /i "%%A"=="NetworkAdapter" set "EXISTING_NETWORK_ADAPTER=%%B"
     )
 )
 if "%EXISTING_REAL_APPID%"=="" set "EXISTING_REAL_APPID=480"
@@ -313,6 +316,17 @@ set "CUSTOM_BROADCASTS="
 if not "%REFIX_NON_INTERACTIVE%"=="1" (
     set /p "CUSTOM_BROADCASTS=Enter Custom Broadcast IPs [Comma-separated, Optional]: "
 )
+
+set "NETWORK_ADAPTER="
+if "%REFIX_NON_INTERACTIVE%"=="1" goto SKIP_ADAPTER_SELECT
+if not exist "%BIN_DIR%\select_adapter.ps1" goto SKIP_ADAPTER_SELECT
+set "REFIX_ADAPTER_OUT=%TEMP%\refix_adapter_%RANDOM%.txt"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\select_adapter.ps1" -Current "%EXISTING_NETWORK_ADAPTER%" -OutFile "%REFIX_ADAPTER_OUT%"
+if exist "%REFIX_ADAPTER_OUT%" (
+    set /p "NETWORK_ADAPTER=" < "%REFIX_ADAPTER_OUT%"
+    del /f /q "%REFIX_ADAPTER_OUT%" >nul 2>&1
+)
+:SKIP_ADAPTER_SELECT
 
 :: In-game overlay (ReFix LAN). Labels, not a parenthesized block: see the firewall prompt below.
 echo:
@@ -468,7 +482,7 @@ if not exist "%BIN_DIR%\deploy_helper.ps1" (
 )
 
 echo [1/3] Running ReFix deployment and topology engine...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\deploy_helper.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -ExeDir "%EXE_DIR%" -EngineType "%ENGINE_TYPE%" -OnlineMode "%HELPER_MODE%" -GameName "%GAME_NAME%" -UserName "%CUSTOM_USERNAME%" -RealAppId "%REAL_APPID%" -MaskAppId "%MASK_APPID%" -Language "english" -DLCs "%DLCS%" -DLCMode "%DLC_MODE%" -ListenPort "%LAN_PORT%" -CustomBroadcasts "%CUSTOM_BROADCASTS%" -PhotonAppId "%PHOTON_APPID%" -PhotonRegion "%PHOTON_REGION%" -OverlayMode "%OVERLAY_MODE%" -PortableRuntime "%PORTABLE_RUNTIME%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\deploy_helper.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -ExeDir "%EXE_DIR%" -EngineType "%ENGINE_TYPE%" -OnlineMode "%HELPER_MODE%" -GameName "%GAME_NAME%" -UserName "%CUSTOM_USERNAME%" -RealAppId "%REAL_APPID%" -MaskAppId "%MASK_APPID%" -Language "english" -DLCs "%DLCS%" -DLCMode "%DLC_MODE%" -ListenPort "%LAN_PORT%" -CustomBroadcasts "%CUSTOM_BROADCASTS%" -PhotonAppId "%PHOTON_APPID%" -PhotonRegion "%PHOTON_REGION%" -OverlayMode "%OVERLAY_MODE%" -PortableRuntime "%PORTABLE_RUNTIME%" -NetworkAdapter "%NETWORK_ADAPTER%"
 if errorlevel 1 (
     echo:
     echo [ERROR] Deployment engine reported failure! Aborting.

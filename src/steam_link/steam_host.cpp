@@ -183,6 +183,7 @@ SOCKET g_sock = INVALID_SOCKET;
 sockaddr_in g_game{};
 HANDLE g_gameProcess = nullptr;
 bool g_quit = false;
+const char* g_quitReason = "none";
 bool g_startedSteam = false;                       // Steam was closed and this helper opened it
 constexpr ULONGLONG kKeepSteamInTrayMs = 20000;    // Steam opens its window a few seconds after the login
 uint32_t g_bridgeAppId = 480;
@@ -652,13 +653,16 @@ void HandleGame() {
             if (r.ok) QueueOrApplyStatOp(std::move(op));
             break;
         }
-        case kQuit: g_quit = true; break;
+        case kQuit:
+            g_quit = true;
+            g_quitReason = "game_quit";
+            break;
         default: break;
         }
     }
 }
 
-bool GameGone() { return WaitForSingleObject(g_gameProcess, 0) != WAIT_TIMEOUT; }
+bool GameGone() { return g_gameProcess && WaitForSingleObject(g_gameProcess, 0) == WAIT_OBJECT_0; }
 
 // Waits on the game socket (so a Quit is seen at once); false when it is time to stop.
 bool Wait(DWORD ms) {
@@ -667,7 +671,10 @@ bool Wait(DWORD ms) {
     FD_SET(g_sock, &fds);
     timeval tv{ (long)(ms / 1000), (long)(ms % 1000) * 1000 };
     if (select(0, &fds, nullptr, nullptr, &tv) > 0) HandleGame();
-    if (GameGone()) g_quit = true;
+    if (!g_quit && GameGone()) {
+        g_quit = true;
+        g_quitReason = "game_process_gone";
+    }
     return !g_quit;
 }
 
@@ -1626,6 +1633,7 @@ int Run(int argc, wchar_t** argv) {
                 Log("Active Steam account changed (%u -> %u)", g_initialAccountId, curAcc);
                 Post(Writer(kAccountChanged).Put<uint64_t>(76561197960265728ULL + (uint64_t)curAcc));
                 g_quit = true;
+                g_quitReason = "account_changed";
             } else if (curAcc == 0) {
                 if (!zeroAccountSince) zeroAccountSince = now;
                 // Current Steam clients can keep ActiveUser at 0 while signed in (see StartSteamAndWait), so 0
@@ -1634,6 +1642,7 @@ int Run(int argc, wchar_t** argv) {
                     Log("Active Steam account signed out");
                     Post(Writer(kAccountChanged).Put<uint64_t>(0));
                     g_quit = true;
+                    g_quitReason = "account_signed_out";
                 }
             } else {
                 sawRegistryAccount = true;
@@ -1647,6 +1656,7 @@ int Run(int argc, wchar_t** argv) {
             SendFriends();
         }
     }
+    Log("Exiting main loop (reason=%s)", g_quitReason ? g_quitReason : "unknown");
     bool clearPresence = true;
     if (rpSlotMutex) {
         CloseHandle(rpSlotMutex);
@@ -1684,12 +1694,22 @@ int Run(int argc, wchar_t** argv) {
     return 0;   // process exit: Steam stops showing Spacewar
 }
 
+LONG WINAPI HostUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
+    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    const void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    if (g_sock != INVALID_SOCKET && g_game.sin_port != 0) {
+        Log("Unhandled exception 0x%08lX at %p", (unsigned long)code, addr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetEnvironmentVariableW(L"REFIX_HELPER_PROCESS", L"1");
     SetEnvironmentVariableW(L"REFIX_NO_BOOTSTRAP", L"1");
     SetEnvironmentVariableW(L"REFIX_NO_OVERLAY", L"1");
+    SetUnhandledExceptionFilter(HostUnhandledExceptionFilter);
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const int rc = argv ? Run(argc, argv) : 2;

@@ -37,6 +37,16 @@ std::wstring PickProfileFile(bool save, const wchar_t* title, const std::wstring
 
 enum class DialogKind { None, FirstRun, Picker };
 
+enum SettingsTab {
+    kSettingsGeneral = 0,
+    kSettingsNotifications,
+    kSettingsAppearance,
+    kSettingsSound,
+    kSettingsBlu,
+    kSettingsEmulation,
+    kSettingsSync,
+};
+
 struct EditorState {
     bool open = false;
     bool creating = true;
@@ -188,7 +198,7 @@ public:
     DisplayConfirm displayConfirm_;
     HWND appliedDisplayHwnd_ = nullptr;
     ULONGLONG appliedDisplayStartMs_ = 0;
-    ULONGLONG appliedDisplayLastCheckMs_ = 0;
+    bool appliedDisplayInitial_ = false;
     bool appliedDisplayDone_ = false;
     void ApplyDisplaySettingsWithConfirm(const settings::Values& newVals);
     void ConfirmDisplaySettings();
@@ -287,6 +297,8 @@ private:
     bool started_ = false;
     bool allowWelcome_ = true;
     bool overlayOpen_ = false;
+    float overlayAnim_ = 0.0f;
+    ULONGLONG overlayAnimMs_ = 0;
     DialogKind dialog_ = DialogKind::None;
     bool dialogEditing_ = false;
     HANDLE dialogDone_ = nullptr;

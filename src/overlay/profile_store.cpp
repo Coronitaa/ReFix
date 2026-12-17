@@ -337,9 +337,22 @@ std::optional<Profile> Load(const std::wstring& id) {
     for (const wchar_t* e = sec.data(); e < sec.data() + n && *e; e += wcslen(e) + 1) {
         const wchar_t* eq = wcschr(e, L'=');
         if (!eq || eq == e) continue;
-        GameUse g{ std::wstring(e, eq), eq + 1 };
+        GameUse g{ std::wstring(e, eq), eq + 1, 0 };
         if (g.key == p.originGame) p.games.insert(p.games.begin(), g);
         else p.games.push_back(g);
+    }
+    // [GamePlaytime] key=seconds, per-game active playtime (optional, backward-compatible).
+    std::fill(sec.begin(), sec.end(), L'\0');
+    const DWORD npt = GetPrivateProfileSectionW(L"GamePlaytime", sec.data(), (DWORD)sec.size(), ini.c_str());
+    for (const wchar_t* e = sec.data(); e < sec.data() + npt && *e; e += wcslen(e) + 1) {
+        const wchar_t* eq = wcschr(e, L'=');
+        if (!eq || eq == e) continue;
+        const std::wstring key(e, eq);
+        const uint64_t secs = _wcstoui64(eq + 1, nullptr, 10);
+        auto it = std::find_if(p.games.begin(), p.games.end(), [&](const GameUse& g) { return _wcsicmp(g.key.c_str(), key.c_str()) == 0; });
+        if (it != p.games.end()) {
+            it->playtimeSeconds = secs;
+        }
     }
     if (p.originGame.empty() && !p.games.empty()) {
         p.originGame = p.games.front().key;
@@ -380,6 +393,12 @@ bool Save(const Profile& p) {
     for (const GameUse& g : p.games) games += g.key + L"=" + g.name + L'\0';
     games += L'\0';
     WritePrivateProfileSectionW(L"Games", games.c_str(), ini.c_str());
+    std::wstring gamePt;
+    for (const GameUse& g : p.games) {
+        if (g.playtimeSeconds > 0) gamePt += g.key + L"=" + std::to_wstring(g.playtimeSeconds) + L'\0';
+    }
+    gamePt += L'\0';
+    WritePrivateProfileSectionW(L"GamePlaytime", gamePt.c_str(), ini.c_str());
     return GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
@@ -466,12 +485,30 @@ Profile MakeNew(const std::wstring& name, const std::vector<Profile>& existing) 
 
 void Touch(Profile& p) { p.lastUsed = Now(); }
 
-void AddPlaytime(const std::wstring& id, uint64_t deltaSeconds) {
+void AddPlaytime(const std::wstring& id, uint64_t deltaSeconds, const std::wstring& gameKey) {
     if (deltaSeconds == 0 || !IsValidId(id)) return;
     if (auto p = Load(id)) {
         p->playtimeSeconds += deltaSeconds;
+        const std::wstring effectiveKey = gameKey.empty() ? GameKey() : gameKey;
+        if (!effectiveKey.empty()) {
+            AddGame(*p, effectiveKey, DefaultGameName(), false);
+            for (GameUse& g : p->games) {
+                if (_wcsicmp(g.key.c_str(), effectiveKey.c_str()) == 0) {
+                    g.playtimeSeconds += deltaSeconds;
+                    break;
+                }
+            }
+        }
         Save(*p);
     }
+}
+
+uint64_t PlaytimeForGame(const Profile& p, const std::wstring& gameKey) {
+    if (gameKey.empty()) return 0;
+    for (const GameUse& g : p.games) {
+        if (_wcsicmp(g.key.c_str(), gameKey.c_str()) == 0) return g.playtimeSeconds;
+    }
+    return 0;
 }
 
 std::wstring GameKey() { return ExeKey(); }

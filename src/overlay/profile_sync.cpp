@@ -46,6 +46,8 @@ constexpr size_t kMaxDiffPaths = 24;
 std::mutex g_mu;                 // everything below
 std::optional<Profile> g_profile;
 Status g_status;
+std::atomic<int> g_activity{ (int)Activity::Idle };
+std::atomic<bool> g_checkingCloud{ false };
 std::atomic<bool> g_busy{ false };
 std::atomic<bool> g_manualPushPending{ false };
 std::atomic<bool> g_started{ false };
@@ -181,9 +183,9 @@ void Walk(const std::wstring& dir, const std::string& prefix, std::vector<Entry>
     FindClose(h);
 }
 
-std::vector<Entry> Collect(const Profile& p) {
+std::vector<Entry> Collect(const Profile& p, bool flushActive = true) {
     // Ensure in-memory stats/achievements and Unity PlayerPrefs for the running profile hit disk first.
-    if (IsActiveProfileId(p.id)) {
+    if (flushActive && IsActiveProfileId(p.id)) {
         ach::Flush();
         saves::UnityPrefSave();
     }
@@ -308,10 +310,26 @@ void EnsureParents(const std::wstring& file) {
     }
 }
 
-void ClearDir(const std::wstring& dir) {
-    std::vector<Entry> files;
-    Walk(dir, "", files);
-    for (const Entry& e : files) DeleteFileW(e.path.c_str());
+void ClearNonVolatileDir(const std::wstring& dir, bool isRoot) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        if (isRoot && _wcsicmp(n.c_str(), L"profile.ini") == 0) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (IsVolatileSyncEntry(n, isDir)) continue;
+        const std::wstring full = dir + L"\\" + n;
+        if (isDir) {
+            ClearNonVolatileDir(full, false);
+            RemoveDirectoryW(full.c_str());
+        } else {
+            DeleteFileW(full.c_str());
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
 }
 
 std::string LastHash(const Profile& p, uint64_t* when = nullptr) {
@@ -362,15 +380,18 @@ void SetSyncHashes(const Profile& p, const uint8_t localHash[32], const uint8_t 
 
 void MarkSyncedAfterApply(const Profile& p, const uint8_t remoteHash[32], const std::string& remoteTag = {}) {
     uint8_t localNow[32];
-    StateHash(Collect(p), localNow);
+    StateHash(Collect(p, /*flushActive=*/false), localNow);
     SetSyncHashes(p, localNow, remoteHash);
     if (!remoteTag.empty()) SetRemoteTag(p, remoteTag);
 }
 
-std::unique_ptr<ISyncTarget> Target() {
-    const std::wstring where = EffectiveFolder();
+std::unique_ptr<ISyncTarget> TargetFor(const std::wstring& where) {
     cloud::Provider p;
     return cloud::FromChoice(where, p) ? cloud::MakeTarget(p) : MakeFolderTarget(where);
+}
+
+std::unique_ptr<ISyncTarget> Target() {
+    return TargetFor(EffectiveFolder());
 }
 
 std::wstring Destination() {   // what the player reads
@@ -380,10 +401,38 @@ std::wstring Destination() {   // what the player reads
 }
 
 void SetState(State s, const std::string& error = {}) {
-    std::lock_guard<std::mutex> lock(g_mu);
-    g_status.state = s;
-    g_status.error = error;
-    g_status.destination = Destination();
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        g_status.state = s;
+        g_status.error = error;
+        g_status.destination = Destination();
+    }
+    App::Get().Post([] {});
+}
+
+void SetActivity(Activity a) {
+    if (g_activity.exchange((int)a) != (int)a) {
+        App::Get().Post([] {});
+    }
+}
+
+struct ScopedActivity {
+    Activity mine;
+    explicit ScopedActivity(Activity a) : mine(a) { SetActivity(a); }
+    ~ScopedActivity() {
+        int expected = (int)mine;
+        if (g_activity.compare_exchange_strong(expected, (int)Activity::Idle)) {
+            App::Get().Post([] {});
+        }
+    }
+};
+
+uint64_t PlaytimeForKeyInGames(const std::vector<GameUse>& games, const std::wstring& key) {
+    if (key.empty()) return 0;
+    for (const auto& g : games) {
+        if (_wcsicmp(g.key.c_str(), key.c_str()) == 0) return g.playtimeSeconds;
+    }
+    return 0;
 }
 
 bool BuildPackage(const Profile& p, const std::vector<Entry>& files, uint8_t outActualHash[32], std::vector<uint8_t>& pkg) {
@@ -400,10 +449,17 @@ bool BuildPackage(const Profile& p, const std::vector<Entry>& files, uint8_t out
     const std::string orig = ToUtf8(p.originGame);
     list.emplace_back("Meta/origin_game.txt", std::vector<uint8_t>(orig.begin(), orig.end()));
     std::string gamesStr;
+    std::string gamePtStr;
     for (const auto& g : p.games) {
         gamesStr += ToUtf8(g.key) + "=" + ToUtf8(g.name) + "\n";
+        if (g.playtimeSeconds > 0) {
+            gamePtStr += ToUtf8(g.key) + "=" + std::to_string(g.playtimeSeconds) + "\n";
+        }
     }
     list.emplace_back("Meta/games.txt", std::vector<uint8_t>(gamesStr.begin(), gamesStr.end()));
+    if (!gamePtStr.empty()) {
+        list.emplace_back("Meta/game_playtime.txt", std::vector<uint8_t>(gamePtStr.begin(), gamePtStr.end()));
+    }
     const std::string stockAv = std::to_string(p.stockAvatar);
     list.emplace_back("Meta/stock_avatar.txt", std::vector<uint8_t>(stockAv.begin(), stockAv.end()));
     const std::string ptStr = std::to_string(p.playtimeSeconds);
@@ -449,7 +505,7 @@ bool Apply(const Profile& p, const FileList& files) {
     saves::ScopedBypass fsBypass;
     for (const auto& f : files) if (!SafeName(f.first)) return false;
     const std::wstring dir = profiles::ProfileDir(p.id);
-    for (const wchar_t* sub : { L"\\Cloud", L"\\Stats", L"\\Inventory", L"\\Saves", L"\\Data" }) ClearDir(dir + sub);
+    ClearNonVolatileDir(dir, true);
     bool hasAvatar = false;
     for (const auto& [name, data] : files) {
         if (name == "Profile/avatar.png") hasAvatar = true;
@@ -561,11 +617,13 @@ void AccumulateSnapshotEntry(const std::string& rawName, const std::vector<uint8
     }
 }
 
-DataSnapshotSummary AnalyzeFileListSummary(const FileList& files, uint64_t savedAt, uint64_t playtimeSec) {
+DataSnapshotSummary AnalyzeFileListSummary(const FileList& files, uint64_t savedAt, uint64_t playtimeSec,
+                                           uint64_t currentGamePlaytimeSec = 0) {
     const CurrentGameScope scope = GetCurrentGameScope();
     DataSnapshotSummary sum;
     sum.savedAt = savedAt;
     sum.playtimeSeconds = playtimeSec;
+    sum.currentGamePlaytimeSeconds = currentGamePlaytimeSec;
     for (const auto& [n, data] : files) {
         AccumulateSnapshotEntry(n, data, scope, sum);
     }
@@ -591,6 +649,7 @@ FileList CollectLocalFileList(const std::vector<Entry>& localEntries, DataSnapsh
         if (prof) {
             outSum->savedAt = MaxLocalTimestamp(*prof, localEntries);
             outSum->playtimeSeconds = prof->playtimeSeconds;
+            outSum->currentGamePlaytimeSeconds = profiles::PlaytimeForGame(*prof, scope.curGameKey);
         }
     }
     for (const Entry& e : localEntries) {
@@ -701,9 +760,31 @@ ParsedMeta ParsePackageMeta(const FileList& pkgFiles) {
                 if (next == std::string::npos) next = str.size();
                 std::string line = str.substr(pos, next - pos);
                 pos = next + 1;
+                while (!line.empty() && line.back() == '\r') line.pop_back();
                 size_t eq = line.find('=');
                 if (eq != std::string::npos) {
-                    m.games.push_back({ FromUtf8(line.substr(0, eq)), FromUtf8(line.substr(eq + 1)) });
+                    m.games.push_back({ FromUtf8(line.substr(0, eq)), FromUtf8(line.substr(eq + 1)), 0 });
+                }
+            }
+        } else if (n == "Meta/game_playtime.txt" && !data.empty()) {
+            std::string str(data.begin(), data.end());
+            size_t pos = 0;
+            while (pos < str.size()) {
+                size_t next = str.find('\n', pos);
+                if (next == std::string::npos) next = str.size();
+                std::string line = str.substr(pos, next - pos);
+                pos = next + 1;
+                while (!line.empty() && line.back() == '\r') line.pop_back();
+                size_t eq = line.find('=');
+                if (eq != std::string::npos) {
+                    const std::wstring key = FromUtf8(line.substr(0, eq));
+                    const uint64_t secs = _strtoui64(line.substr(eq + 1).c_str(), nullptr, 10);
+                    auto it = std::find_if(m.games.begin(), m.games.end(), [&](const GameUse& g) { return _wcsicmp(g.key.c_str(), key.c_str()) == 0; });
+                    if (it != m.games.end()) {
+                        it->playtimeSeconds = secs;
+                    } else if (!key.empty()) {
+                        m.games.push_back({ key, key, secs });
+                    }
                 }
             }
         } else if (n == "Meta/stock_avatar.txt" && !data.empty()) {
@@ -743,6 +824,15 @@ void ApplyProfileMetaFromFiles(const Profile& p, const FileList& files, bool has
     }
     for (const auto& g : meta.games) {
         if (profiles::AddGame(updated, g.key, g.name, false)) changed = true;
+        if (g.playtimeSeconds > 0) {
+            for (auto& ug : updated.games) {
+                if (_wcsicmp(ug.key.c_str(), g.key.c_str()) == 0 && g.playtimeSeconds > ug.playtimeSeconds) {
+                    ug.playtimeSeconds = g.playtimeSeconds;
+                    changed = true;
+                    break;
+                }
+            }
+        }
     }
     if (changed) {
         profiles::Save(updated);
@@ -761,7 +851,8 @@ void PopulateConflict(const Profile& p, const std::vector<Entry>& localEntries, 
 
     DataSnapshotSummary localSummary;
     const FileList localList = CollectLocalFileList(localEntries, &localSummary, &p);
-    const DataSnapshotSummary cloudSummary = AnalyzeFileListSummary(cloudFiles, cloudSavedAt, meta.playtimeSeconds);
+    const uint64_t cloudGamePt = PlaytimeForKeyInGames(meta.games, profiles::GameKey());
+    const DataSnapshotSummary cloudSummary = AnalyzeFileListSummary(cloudFiles, cloudSavedAt, meta.playtimeSeconds, cloudGamePt);
     const SyncDiffDetails diff = ComputeSyncDiff(localList, cloudFiles);
 
     std::lock_guard<std::mutex> lock(g_conflictMu);
@@ -787,6 +878,7 @@ void PopulateConflict(const Profile& p, const std::vector<Entry>& localEntries, 
 
 // Game start: take the destination's package when it is the one to keep.
 void Pull(const Profile& p) {
+    ScopedActivity act(Activity::Downloading);
     auto target = Target();
     if (!target->Ready()) { SetState(State::Unavailable, "Destination not available"); return; }
     std::vector<uint8_t> pkg;
@@ -881,17 +973,18 @@ bool RemoteUnchanged(const Profile& p, ISyncTarget& target) {
 // Upload when the profile changed since the last sync. `force`: now, without waiting for it to hold still.
 // `overwriteRemote`: explicit user conflict resolution ("Local data") that must overwrite the remote package
 // even if local hashes match LastHash or RemoteUnchanged would reject it.
-void Push(const Profile& p, bool force, bool overwriteRemote = false) {
+void Push(const Profile& p, bool force, bool overwriteRemote = false, const std::wstring& targetChoice = {}) {
     const std::vector<Entry> files = Collect(p);
     uint8_t hash[32];
     StateHash(files, hash);
     if (!overwriteRemote && ToUtf8(Hex(hash, 32)) == LastHash(p)) { SetState(State::Synced); return; }
     const bool steady = memcmp(hash, g_lastPending, 32) == 0;
     memcpy(g_lastPending, hash, 32);
-    auto target = Target();
-    if (!target->Ready()) { SetState(State::Unavailable, "Destination not available"); return; }
+    auto target = targetChoice.empty() ? Target() : TargetFor(targetChoice);
+    if (!target || !target->Ready()) { SetState(State::Unavailable, "Destination not available"); return; }
     if (!force && !steady) { SetState(State::Pending); return; }
     if (!overwriteRemote && !RemoteUnchanged(p, *target)) return;
+    ScopedActivity act(Activity::Uploading);
     SetState(State::Syncing);
     std::vector<uint8_t> pkg;
     uint8_t actualHash[32] = {};
@@ -919,6 +1012,10 @@ void Run(bool force) {
     }
     if (p && Syncs(*p)) Push(*p, force);
     g_busy = false;
+    int expected = (int)Activity::Switching;
+    if (g_activity.compare_exchange_strong(expected, (int)Activity::Idle)) {
+        App::Get().Post([] {});
+    }
 }
 
 // Folders the game writes its saves to (the profile's emulated Steam Cloud and the live save folders).
@@ -988,11 +1085,12 @@ void ApplyCloudToProfile(Profile p, FileList&& files, const uint8_t remoteHash[3
         profiles::Save(p);
     }
     if (Apply(p, files)) {
+        const bool isActive = IsActiveProfileId(p.id);
+        if (isActive) ach::ReloadFromDisk();
         MarkSyncedAfterApply(p, remoteHash, remoteTag);
         SetState(State::Synced);
         ReFixLog("[Sync] %s using cloud data for profile %s", logTag, ToUtf8(p.id).c_str());
-        if (IsActiveProfileId(p.id)) {
-            ach::ReloadFromDisk();
+        if (isActive) {
             App::Get().RestartWithProfile(p.id, false);
         } else {
             App::Get().Post([] { App::Get().ReloadProfiles(); });
@@ -1003,15 +1101,16 @@ void ApplyCloudToProfile(Profile p, FileList&& files, const uint8_t remoteHash[3
 }
 
 void PushLocalOverwriteAsync(const Profile& p, const char* logTag) {
+    const std::wstring destChoice = EffectiveFolder();
     g_seenRemote = true;
     g_manualPushPending = true;
     SetState(State::Syncing);
-    std::thread([p, tag = std::string(logTag)] {
+    std::thread([p, destChoice, tag = std::string(logTag)] {
         struct Guard {
             ~Guard() { g_manualPushPending = false; }
         } guard;
         while (g_busy.exchange(true)) Sleep(20);
-        Push(p, true, true);
+        Push(p, true, true, destChoice);
         g_busy = false;
         ReFixLog("[Sync] %s using local data for profile %s", tag.c_str(), ToUtf8(p.id).c_str());
     }).detach();
@@ -1054,12 +1153,26 @@ std::wstring EffectiveFolder() {
 }
 
 void SetFolder(const std::wstring& folder, bool checkCloud) {
+    const std::wstring prevEff = EffectiveFolder();
     const std::wstring ini = Ini();
     EnsureParents(ini);
     WritePrivateProfileStringW(L"Sync", L"Folder", folder.empty() ? nullptr : folder.c_str(), ini.c_str());
-    SyncNow();
-    if (checkCloud && !folder.empty() && folder != kLocalOnly) {
+    const std::wstring eff = EffectiveFolder();
+    if (_wcsicmp(prevEff.c_str(), eff.c_str()) != 0) {
+        g_seenRemote = false;
+    }
+    const bool hasDest = !eff.empty() && folder != kLocalOnly;
+    if (hasDest && (g_wake != nullptr || checkCloud)) {
+        SetState(State::Syncing);
+        SetActivity(Activity::Switching);
+    } else {
+        SetActivity(Activity::Idle);
+        if (!hasDest) SetState(State::Off);
+    }
+    if (checkCloud && hasDest) {
         CheckCloudForProfiles();
+    } else {
+        SyncNow();
     }
 }
 
@@ -1144,8 +1257,18 @@ void Begin(const Profile& active) {
 Status Get() {
     std::lock_guard<std::mutex> lock(g_mu);
     Status s = g_status;
-    if (!g_profile || !Syncs(*g_profile)) s.state = State::Off;
-    if (g_busy && s.state != State::Off) s.state = State::Syncing;
+    s.checkingCloud = g_checkingCloud.load();
+    s.activity = static_cast<Activity>(g_activity.load());
+    if (s.checkingCloud && s.activity == Activity::Idle) {
+        s.activity = Activity::CheckingCloud;
+    }
+    const bool activeTransfer = s.checkingCloud || s.activity != Activity::Idle || g_busy.load() || g_manualPushPending.load();
+    if (!g_profile || !Syncs(*g_profile)) {
+        if (s.checkingCloud || s.activity == Activity::Switching) s.state = State::Syncing;
+        else s.state = State::Off;
+    } else if (activeTransfer && s.state != State::Off) {
+        s.state = State::Syncing;
+    }
     return s;
 }
 
@@ -1173,6 +1296,7 @@ void Shutdown() {
         CloseHandle(g_wake);
         g_wake = nullptr;
     }
+    SetActivity(Activity::Idle);
 }
 
 bool HasConflict() {
@@ -1242,12 +1366,23 @@ bool CompareProfileNow(const Profile& p, CompareReport& out) {
     out.steamId = p.steamId;
     out.destination = Destination();
 
+    const std::wstring scanDest = EffectiveFolder();
+    for (int waited = 0; waited < 750 && (g_manualPushPending.load() || g_busy.load()); ++waited) {
+        if (g_stopLoop.load(std::memory_order_acquire)) break;
+        if (_wcsicmp(EffectiveFolder().c_str(), scanDest.c_str()) != 0) break;
+        Sleep(20);
+    }
+    if (_wcsicmp(EffectiveFolder().c_str(), scanDest.c_str()) != 0) {
+        out.error = "Destination not available";
+        return false;
+    }
+
     const std::vector<Entry> localEntries = Collect(p);
     uint8_t localHash[32] = {};
     StateHash(localEntries, localHash);
     const FileList localList = CollectLocalFileList(localEntries, &out.local, &p);
 
-    auto target = Target();
+    auto target = TargetFor(scanDest);
     if (!target || !target->Ready()) {
         out.error = "Destination not available";
         return false;
@@ -1278,7 +1413,8 @@ bool CompareProfileNow(const Profile& p, CompareReport& out) {
     const ParsedMeta meta = ParsePackageMeta(cloudFiles);
     const uint64_t cloudSavedAt = meta.savedAt != 0 ? meta.savedAt : target->ModifiedTime(pkgFile);
     out.cloudExists = true;
-    out.cloud = AnalyzeFileListSummary(cloudFiles, cloudSavedAt, meta.playtimeSeconds);
+    const uint64_t cloudGamePt = PlaytimeForKeyInGames(meta.games, profiles::GameKey());
+    out.cloud = AnalyzeFileListSummary(cloudFiles, cloudSavedAt, meta.playtimeSeconds, cloudGamePt);
     out.diff = ComputeSyncDiff(localList, cloudFiles);
     if (HashesEquivalent(localHash, remoteHash, cloudFiles)) {
         out.diff.identical = true;
@@ -1481,12 +1617,14 @@ void SyncAllProfilesFromCloud() {
             } else {
                 Backup(*match, localEntries, localHash);
                 if (Apply(*match, pkgFiles)) {
-                    MarkSyncedAfterApply(*match, remoteHash, rTag);
-                    ReFixLog("[Sync] Installed newer cloud saves for %s (%zu files)", ToUtf8(match->name).c_str(), pkgFiles.size());
-                    if (IsActiveProfileId(match->id)) {
+                    const bool isActive = IsActiveProfileId(match->id);
+                    if (isActive) {
+                        ach::ReloadFromDisk();
                         activeUpdated = true;
                         activeIdToRestart = match->id;
                     }
+                    MarkSyncedAfterApply(*match, remoteHash, rTag);
+                    ReFixLog("[Sync] Installed newer cloud saves for %s (%zu files)", ToUtf8(match->name).c_str(), pkgFiles.size());
                 }
             }
         } else {
@@ -1500,7 +1638,6 @@ void SyncAllProfilesFromCloud() {
     }
 
     if (activeUpdated && !activeIdToRestart.empty()) {
-        ach::ReloadFromDisk();
         App::Get().RestartWithProfile(activeIdToRestart, false);
     }
 }
@@ -1508,7 +1645,10 @@ void SyncAllProfilesFromCloud() {
 static std::mutex g_cloudImportMu;
 static bool g_cloudImportActive = false;
 static std::vector<CloudProfileItem> g_cloudImportItems;
-static std::atomic<bool> g_checkingCloud{ false };
+
+bool IsCheckingCloud() {
+    return g_checkingCloud.load();
+}
 
 bool HasCloudImportModal() {
     std::lock_guard<std::mutex> lock(g_cloudImportMu);
@@ -1519,15 +1659,43 @@ std::vector<CloudProfileItem>& GetCloudImportItems() {
     return g_cloudImportItems;
 }
 
-void DismissCloudImport() {
+void ClearCloudImportModal() {
     std::lock_guard<std::mutex> lock(g_cloudImportMu);
     g_cloudImportActive = false;
     g_cloudImportItems.clear();
 }
 
+void DismissCloudImport() {
+    ClearCloudImportModal();
+    int expected = (int)Activity::Switching;
+    g_activity.compare_exchange_strong(expected, (int)Activity::Idle);
+    if (!g_busy.load() && !g_manualPushPending.load()) {
+        std::optional<Profile> active;
+        {
+            std::lock_guard<std::mutex> lock(g_mu);
+            active = g_profile;
+        }
+        if (active && Syncs(*active) && !EffectiveFolder().empty()) {
+            uint8_t h[32] = {};
+            StateHash(Collect(*active, /*flushActive=*/false), h);
+            SetState(ToUtf8(Hex(h, 32)) == LastHash(*active) ? State::Synced : State::Pending);
+        } else {
+            SetState(State::Off);
+        }
+    }
+}
+
 void CheckCloudForProfilesSync() {
     if (HasCloudImportModal()) return;
-    auto target = Target();
+    const std::wstring scanDest = EffectiveFolder();
+    if (scanDest.empty()) return;
+    for (int waited = 0; waited < 750 && (g_manualPushPending.load() || g_busy.load()); ++waited) {
+        if (g_stopLoop.load(std::memory_order_acquire)) return;
+        if (_wcsicmp(EffectiveFolder().c_str(), scanDest.c_str()) != 0) return;
+        Sleep(20);
+    }
+    if (_wcsicmp(EffectiveFolder().c_str(), scanDest.c_str()) != 0) return;
+    auto target = TargetFor(scanDest);
     if (!target || !target->Ready()) return;
 
     const std::vector<std::wstring> files = target->ListFiles();
@@ -1588,20 +1756,31 @@ void CheckCloudForProfilesSync() {
         }
         item.selected = true;
 
-        // Check if this profile already exists locally (by local ID, SteamID, or profile name)
+        // Check if this profile already exists locally:
+        // 1. Exact profile ID match
+        // 2. Exact SteamID match
+        // 3. Case-insensitive name fallback
         const Profile* match = nullptr;
         for (const auto& p : allProfiles) {
             if (!item.originalProfileId.empty() && _wcsicmp(p.id.c_str(), item.originalProfileId.c_str()) == 0) {
                 match = &p;
                 break;
             }
-            if (item.steamId != 0 && p.steamId == item.steamId) {
-                match = &p;
-                break;
+        }
+        if (!match && item.steamId != 0) {
+            for (const auto& p : allProfiles) {
+                if (p.steamId == item.steamId) {
+                    match = &p;
+                    break;
+                }
             }
-            if (!p.guest && !item.name.empty() && _wcsicmp(p.name.c_str(), item.name.c_str()) == 0) {
-                match = &p;
-                break;
+        }
+        if (!match && !item.name.empty()) {
+            for (const auto& p : allProfiles) {
+                if (!p.guest && _wcsicmp(p.name.c_str(), item.name.c_str()) == 0) {
+                    match = &p;
+                    break;
+                }
             }
         }
 
@@ -1622,12 +1801,14 @@ void CheckCloudForProfilesSync() {
             }
             // Never nag with an overwrite modal when cloud has NOT changed since our last sync and local simply
             // has normal unsynced gameplay changes waiting for AutoSync / SyncNow.
-            if (!lastRemote.empty() && remoteHex == lastRemote && !lastLocal.empty() && localHex != lastLocal) {
+            if (!lastRemote.empty() && remoteHex == lastRemote && !lastLocal.empty()) {
                 continue;
             }
 
             item.hasLocalMatch = true;
             item.localProfileId = match->id;
+            item.localPlaytimeSeconds = match->playtimeSeconds;
+            item.localCurrentGamePlaytimeSeconds = profiles::PlaytimeForGame(*match, curGame);
             const FileList localList = CollectLocalFileList(localFiles, &item.localSummary, match);
             item.localSavedAt = item.localSummary.savedAt;
             item.diff = ComputeSyncDiff(localList, pkgFiles);
@@ -1704,10 +1885,8 @@ void CheckCloudForProfilesSync() {
             item.originGameName = i18n::Spanish() ? L"Juego desconocido" : L"Unknown Game";
         }
 
-        if (item.playtimeSeconds == 0 && match && match->playtimeSeconds > 0) {
-            item.playtimeSeconds = match->playtimeSeconds;
-        }
-        item.cloudSummary = AnalyzeFileListSummary(pkgFiles, item.cloudSavedAt, item.playtimeSeconds);
+        item.currentGamePlaytimeSeconds = PlaytimeForKeyInGames(item.games, curGame);
+        item.cloudSummary = AnalyzeFileListSummary(pkgFiles, item.cloudSavedAt, item.playtimeSeconds, item.currentGamePlaytimeSeconds);
         item.totalBytes = pkg.size() + item.cloudSummary.totalBytes;
         item.cloudSummary.totalBytes = item.totalBytes;
         item.totalSaves = item.cloudSummary.totalSaves;
@@ -1767,6 +1946,7 @@ void CheckCloudForProfilesSync() {
     }
 
     if (candidates.empty()) return;
+    if (_wcsicmp(EffectiveFolder().c_str(), scanDest.c_str()) != 0) return;
 
     // Sort: current game profiles first, then largest weight (bytes) descending, then name
     std::stable_sort(candidates.begin(), candidates.end(), [](const CloudProfileItem& a, const CloudProfileItem& b) {
@@ -1786,9 +1966,27 @@ void CheckCloudForProfilesSync() {
 
 void CheckCloudForProfiles() {
     if (HasCloudImportModal() || g_checkingCloud.exchange(true)) return;
+    SetActivity(Activity::CheckingCloud);
     std::thread([] {
         struct Guard {
-            ~Guard() { g_checkingCloud = false; }
+            ~Guard() {
+                g_checkingCloud = false;
+                int expected = (int)Activity::CheckingCloud;
+                g_activity.compare_exchange_strong(expected, (int)Activity::Idle);
+                if (!HasCloudImportModal() && !g_manualPushPending.load()) {
+                    std::optional<Profile> active;
+                    {
+                        std::lock_guard<std::mutex> lock(g_mu);
+                        active = g_profile;
+                    }
+                    if (active && Syncs(*active) && !EffectiveFolder().empty()) {
+                        SyncNow();
+                    } else {
+                        SetState(State::Off);
+                    }
+                }
+                App::Get().Post([] {});
+            }
         } guard;
         CheckCloudForProfilesSync();
     }).detach();
@@ -1796,6 +1994,7 @@ void CheckCloudForProfiles() {
 
 void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
     const std::vector<CloudProfileItem> selected = items;
+    const std::wstring destChoice = EffectiveFolder();
     std::vector<Profile> allProfiles = profiles::LoadAll();
     const std::wstring curGame = profiles::GameKey();
     const std::wstring curGameName = profiles::DefaultGameName();
@@ -1805,6 +2004,8 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
         Profile profile;
     };
     std::vector<UploadJob> uploadJobs;
+    bool restartedActive = false;
+    std::wstring restartActiveId;
 
     for (const auto& item : selected) {
         if (!item.selected || item.action == CloudImportAction::Skip) continue;
@@ -1842,14 +2043,20 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
                 StateHash(oldLocal, oldHash);
                 Backup(updated, oldLocal, oldHash);
                 if (profiles::Save(updated)) {
-                    Apply(updated, item.pkgFiles);
-                    MarkSyncedAfterApply(updated, item.remoteHash, item.remoteTag);
-                    *it = updated;
-                    ReFixLog("[Sync] Cloud overwrote local profile %s (%s)",
-                             ToUtf8(updated.id).c_str(), ToUtf8(updated.name).c_str());
-                    if (IsActiveProfileId(updated.id)) {
-                        ach::ReloadFromDisk();
-                        App::Get().Post([id = updated.id] { App::Get().RestartWithProfile(id, false); });
+                    if (Apply(updated, item.pkgFiles)) {
+                        const bool isActive = IsActiveProfileId(updated.id);
+                        if (isActive) {
+                            ach::ReloadFromDisk();
+                            restartedActive = true;
+                            restartActiveId = updated.id;
+                        }
+                        MarkSyncedAfterApply(updated, item.remoteHash, item.remoteTag);
+                        *it = updated;
+                        ReFixLog("[Sync] Cloud overwrote local profile %s (%s)",
+                                 ToUtf8(updated.id).c_str(), ToUtf8(updated.name).c_str());
+                    } else {
+                        ReFixLog("[Sync] Failed to overwrite local profile %s (%s)",
+                                 ToUtf8(updated.id).c_str(), ToUtf8(updated.name).c_str());
                     }
                 }
                 continue;
@@ -1891,17 +2098,22 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
         }
 
         if (profiles::Save(newP)) {
-            Apply(newP, item.pkgFiles);
-            MarkSyncedAfterApply(newP, item.remoteHash, item.remoteTag);
-            allProfiles.push_back(newP);
-            ReFixLog("[Sync] Cloud imported profile %s (%s, origin: %s, hasCurrent: %d)",
-                     ToUtf8(newP.id).c_str(), ToUtf8(newP.name).c_str(), ToUtf8(newP.originGame).c_str(), (int)item.hasCurrentGame);
+            if (Apply(newP, item.pkgFiles)) {
+                MarkSyncedAfterApply(newP, item.remoteHash, item.remoteTag);
+                allProfiles.push_back(newP);
+                ReFixLog("[Sync] Cloud imported profile %s (%s, origin: %s, hasCurrent: %d)",
+                         ToUtf8(newP.id).c_str(), ToUtf8(newP.name).c_str(), ToUtf8(newP.originGame).c_str(), (int)item.hasCurrentGame);
+            } else {
+                ReFixLog("[Sync] Failed to apply imported cloud profile %s (%s)",
+                         ToUtf8(newP.id).c_str(), ToUtf8(newP.name).c_str());
+            }
         }
     }
 
     if (!uploadJobs.empty()) {
         g_manualPushPending = true;
-        std::thread([jobs = std::move(uploadJobs)] {
+        SetState(State::Syncing);
+        std::thread([destChoice, jobs = std::move(uploadJobs)] {
             struct Guard {
                 ~Guard() { g_manualPushPending = false; }
             } guard;
@@ -1909,8 +2121,17 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
             struct BusyGuard {
                 ~BusyGuard() { g_busy = false; }
             } busyGuard;
-            auto target = Target();
-            if (!target || !target->Ready()) return;
+            ScopedActivity act(Activity::Uploading);
+            auto target = TargetFor(destChoice);
+            if (!target || !target->Ready()) {
+                ReFixLog("[Sync] Local overwrite aborted: destination unavailable (%s)", ToUtf8(destChoice).c_str());
+                if (_wcsicmp(EffectiveFolder().c_str(), destChoice.c_str()) == 0) {
+                    SetState(State::Unavailable, "Destination not available");
+                }
+                return;
+            }
+            bool anyFailed = false;
+            bool activeUpdated = false;
             for (const auto& job : jobs) {
                 const std::vector<Entry> local = Collect(job.profile);
                 uint8_t localHash[32] = {};
@@ -1925,16 +2146,50 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items) {
                     }
                     if (IsActiveProfileId(job.profile.id)) {
                         g_seenRemote = true;
-                        SetState(State::Synced);
+                        activeUpdated = true;
                     }
                     ReFixLog("[Sync] Local overwrote cloud profile %s (%s)",
                              ToUtf8(job.profile.id).c_str(), ToUtf8(job.file).c_str());
+                } else {
+                    anyFailed = true;
+                    ReFixLog("[Sync] Failed to overwrite cloud profile %s (%s) on %s",
+                             ToUtf8(job.profile.id).c_str(), ToUtf8(job.file).c_str(), ToUtf8(target->Name()).c_str());
                 }
+            }
+            if (_wcsicmp(EffectiveFolder().c_str(), destChoice.c_str()) == 0) {
+                if (anyFailed) SetState(State::Failed, "Could not overwrite all selected cloud profiles");
+                else if (activeUpdated || g_status.state == State::Syncing) SetState(State::Synced);
             }
         }).detach();
     }
 
-    DismissCloudImport();
+    ClearCloudImportModal();
+    if (uploadJobs.empty()) {
+        int expected = (int)Activity::Switching;
+        g_activity.compare_exchange_strong(expected, (int)Activity::Idle);
+        if (!g_busy.load() && !g_manualPushPending.load()) {
+            if (restartedActive) {
+                g_seenRemote = true;
+                SetState(State::Synced);
+            } else {
+                std::optional<Profile> active;
+                {
+                    std::lock_guard<std::mutex> lock(g_mu);
+                    active = g_profile;
+                }
+                if (active && Syncs(*active) && !EffectiveFolder().empty()) {
+                    uint8_t h[32] = {};
+                    StateHash(Collect(*active, /*flushActive=*/false), h);
+                    SetState(ToUtf8(Hex(h, 32)) == LastHash(*active) ? State::Synced : State::Pending);
+                } else {
+                    SetState(State::Off);
+                }
+            }
+        }
+    }
+    if (restartedActive && !restartActiveId.empty()) {
+        App::Get().Post([id = restartActiveId] { App::Get().RestartWithProfile(id, false); });
+    }
     App::Get().Post([] { App::Get().ReloadProfiles(); });
 }
 

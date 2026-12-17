@@ -121,14 +121,17 @@ bool CanJoin(const PlayerRow& r, uint64_t localLobby) {
 }
 
 void App::DrawOverlay(ImVec2 viewport) {
+    const float rawT = std::clamp(overlayAnim_, 0.0f, 1.0f);
+    const float eased = 1.0f - (1.0f - rawT) * (1.0f - rawT) * (1.0f - rawT);
+    const bool closingFade = !overlayOpen_;
     // A fullscreen game that minimised when we took the focus leaves the desktop behind: hide it.
     const bool gameHidden = host::CurrentGame().minimized;
     ui::DrawBackdrop(ImGui::GetBackgroundDrawList(), ImVec2(0, 0), viewport, gameHidden);
     // Soft top band so the bar reads over bright games.
     ImGui::GetBackgroundDrawList()->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(viewport.x, ui::S(160)),
-                                                            IM_COL32(0, 0, 0, 90), IM_COL32(0, 0, 0, 90),
+                                                            ui::Fade(IM_COL32(0, 0, 0, 90), eased), ui::Fade(IM_COL32(0, 0, 0, 90), eased),
                                                             IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0));
-    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowPos(ImVec2(0, (1.0f - eased) * ui::S(10.0f)));
     ImGui::SetNextWindowSize(viewport);
     // Keyboard/controller navigation needs a focused window from the first frame (opened with the Guide
     // button there was none, so the D-pad did nothing).
@@ -136,14 +139,19 @@ void App::DrawOverlay(ImVec2 viewport) {
         ImGui::SetNextWindowFocus();
         focusOverlay_ = false;
     }
-    ImGui::Begin("##overlay", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::max(0.01f, eased));
+    const ImGuiWindowFlags overlayFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+                                          ImGuiWindowFlags_NoBringToFrontOnFocus |
+                                          (closingFade ? ImGuiWindowFlags_NoInputs : 0);
+    ImGui::Begin("##overlay", nullptr, overlayFlags);
+    ImGui::PopStyleVar();
 
     // ImGui closes a popup on Escape before this runs: only close the overlay if none was open last frame.
     // B / Circle on a controller goes back the same way.
     // Not while a field is being edited: there Escape / B only leaves the field.
-    if ((ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) && !popupOpenLastFrame_ &&
+    if (!closingFade &&
+        (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) && !popupOpenLastFrame_ &&
         !ImGui::IsAnyItemActive())
         CloseOverlay();
 

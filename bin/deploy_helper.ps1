@@ -22,7 +22,8 @@ param(
     [string]$ArbitrationMode = "auto",
     [string]$DefaultRegion = "sa",
     [string]$OverlayMode = "",
-    [string]$PortableRuntime = ""
+    [string]$PortableRuntime = "",
+    [string]$NetworkAdapter = ""
 )
 
 # Fallback to environment variables if parameters were omitted or empty
@@ -45,6 +46,7 @@ if (-not $PhotonAppId -and $env:REFIX_PHOTON_APPID) { $PhotonAppId = $env:REFIX_
 if (-not $PhotonRegion -and $env:REFIX_PHOTON_REGION) { $PhotonRegion = $env:REFIX_PHOTON_REGION }
 if (-not $OverlayMode -and $env:REFIX_OVERLAY_MODE) { $OverlayMode = $env:REFIX_OVERLAY_MODE }
 if (-not $PortableRuntime -and $env:REFIX_PORTABLE_RUNTIME) { $PortableRuntime = $env:REFIX_PORTABLE_RUNTIME }
+if (-not $NetworkAdapter -and $env:REFIX_DEPLOY_NETWORK_ADAPTER) { $NetworkAdapter = $env:REFIX_DEPLOY_NETWORK_ADAPTER }
 
 # Normalize all directory parameters to robust absolute paths
 if ($BinDir -and (Test-Path -LiteralPath $BinDir)) { $BinDir = (Resolve-Path -LiteralPath $BinDir).Path }
@@ -422,7 +424,32 @@ function Generate-UNAE-ReFixIni {
 
     $customBroadcasts = & $Pick "Network" "CustomBroadcasts" $P.CustomBroadcasts
     $localIp = & $Pick "Network" "LocalIP" ""
-    $networkAdapter = & $Pick "Network" "NetworkAdapter" ""
+    $resolvedNetworkAdapter = & $Pick "Network" "NetworkAdapter" ""
+    $cliAdapter = if ($null -ne $script:NetworkAdapter) { "$($script:NetworkAdapter)".Trim() } else { "" }
+    if ($cliAdapter -eq "__AUTO__") {
+        $resolvedNetworkAdapter = ""
+    } elseif ($cliAdapter -ne "") {
+        $resolvedNetworkAdapter = $cliAdapter
+    }
+    $detectedAdapterComment = ""
+    try {
+        $adHints = @()
+        foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($ni.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+            if ($ni.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback) { continue }
+            $ipP = $ni.GetIPProperties()
+            if (-not $ipP) { continue }
+            foreach ($u in $ipP.UnicastAddresses) {
+                if ($u.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+                $s = $u.Address.ToString()
+                if ($s.StartsWith("127.") -or $s.StartsWith("169.254.") -or $s -eq "0.0.0.0") { continue }
+                $adHints += "$($ni.Name) ($s)"
+            }
+        }
+        if ($adHints.Count -gt 0) {
+            $detectedAdapterComment = "`r`n; Detected adapters on this PC: " + ($adHints -join ", ")
+        }
+    } catch {}
 
     $modsEnabled = & $Pick "Mods" "Enabled" "true"
     $modsDevMode = & $Pick "Mods" "DevMode" "false"
@@ -465,9 +492,10 @@ LanProbeTimeoutMs = 2500
 ; Extra broadcast addresses for VPNs (Radmin, Hamachi, ZeroTier), comma separated
 CustomBroadcasts = $customBroadcasts
 
-; Optional local IPv4 or Windows adapter name override (leave empty to follow Windows preferred adapter)
+; Optional local IPv4 or Windows adapter name override (leave empty to follow Windows preferred adapter).
+; You can also pick it in-game via Shift+Tab -> Settings -> General -> Network Adapter.$detectedAdapterComment
 LocalIP = $localIp
-NetworkAdapter = $networkAdapter
+NetworkAdapter = $resolvedNetworkAdapter
 
 ; Detailed network decisions in ReFix.log (diagnostics only)
 VerboseArbitrationLog = false

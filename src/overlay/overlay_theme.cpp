@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace refix::overlay::ui {
 
@@ -559,18 +560,77 @@ std::string Ellipsize(const std::string& text, float maxWidth) {
     return s + dots;
 }
 
+void ModalAnim::Open() {
+    const uint64_t now = GetTickCount64();
+    if (!open || closing) {
+        open = true;
+        closing = false;
+        lastMs = now;
+    }
+}
+
+void ModalAnim::BeginExit() {
+    if (open && !closing) {
+        closing = true;
+        lastMs = GetTickCount64();
+    }
+}
+
+bool ModalAnim::Step(uint64_t now) {
+    if (!open) return false;
+    const float dt = lastMs ? (float)(std::min<uint64_t>(50, now > lastMs ? now - lastMs : 0)) : 16.0f;
+    lastMs = now;
+    if (closing) {
+        progress = std::max(0.0f, progress - dt / kExitMs);
+        if (progress <= 0.0f) {
+            open = false;
+            closing = false;
+            return true;
+        }
+    } else {
+        progress = std::min(1.0f, progress + dt / kEnterMs);
+    }
+    return false;
+}
+
+float ModalAnim::Ease() const {
+    const float t = std::clamp(progress, 0.0f, 1.0f);
+    return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+}
+
+static std::unordered_map<std::string, ModalAnim>& AnimMap() {
+    static std::unordered_map<std::string, ModalAnim> map;
+    return map;
+}
+
+ModalAnim& AnimFor(const char* id) {
+    return AnimMap()[id ? id : ""];
+}
+
+bool AnyModalAnimating() {
+    for (const auto& [k, a] : AnimMap()) {
+        if (a.Animating()) return true;
+    }
+    return false;
+}
+
 bool BeginCenteredModal(const char* id, float width) {
+    ModalAnim& anim = AnimFor(id);
     if (!ImGui::IsPopupOpen(id)) {
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return false;
+        anim.Reset();
+        anim.Open();
         ImGui::OpenPopup(id);
     }
+    anim.Step(GetTickCount64());
     const ImVec2 vp = ImGui::GetIO().DisplaySize;
-    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f + anim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(std::min(S(width), vp.x - S(24)), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim.Alpha());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(24), S(22)));
     const bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                                               ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
     if (open) WindowDecor();
     return open;
 }

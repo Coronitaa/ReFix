@@ -5,10 +5,12 @@
 #define NOMINMAX
 #endif
 #include "../lan_core/refix_vpn_discovery.h"
+#include "../lan_core/refix_lan_core.h"
 #include "overlay_app.h"
 #include "nvidia_reflex_block.h"
 #include "overlay_i18n.h"
 #include "overlay_settings.h"
+#include "overlay_sound.h"
 #include "overlay_sound_wav.h"
 #include "overlay_ui_appearance.h"
 #include "overlay_ui_blu.h"
@@ -171,7 +173,22 @@ bool NavItem(const NavEntry& e, bool active, float width) {
     return clicked;
 }
 
-enum SettingsSection { kGeneral, kNotifications, kSound, kLanguage, kPerformance, kEmulation, kSync, kAppearance, kBlu };   // App::settingsSection_
+enum class OverlayAction { None, Steam, DisableAll };
+static OverlayAction g_pendingOverlayAction = OverlayAction::None;
+static bool g_overlayWarn1Open = false;
+static bool g_overlayWarn2Open = false;
+static bool g_officialWarnOpen = false;
+static bool g_restoreConfirmOpen = false;
+static bool g_adapterRestartHint = false;
+static float g_overlayHoldTime = 0.0f;
+
+void DrawSpinner(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
+    const float a0 = (float)ImGui::GetTime() * 5.2f;
+    const float span = 4.4f;
+    dl->PathClear();
+    dl->PathArcTo(c, r, a0, a0 + span, 20);
+    dl->PathStroke(col, ImDrawFlags_None, ui::S(2.0f));
+}
 
 void SyncSection(const char* glyph, const char* text) {
     const ui::Fonts& f = ui::F();
@@ -187,13 +204,6 @@ void SyncSection(const char* glyph, const char* text) {
     dl->AddLine(ImVec2(tx, cy), ImVec2(p0.x + w, cy), ui::color::Border);
     ImGui::Dummy(ImVec2(w, h + ui::S(8)));
 }
-
-enum class OverlayAction { None, Steam, DisableAll };
-static OverlayAction g_pendingOverlayAction = OverlayAction::None;
-static bool g_overlayWarn1Open = false;
-static bool g_overlayWarn2Open = false;
-static bool g_officialWarnOpen = false;
-static float g_overlayHoldTime = 0.0f;
 
 bool ComboRow(const char* id, const char* title, const char* desc, const char* currentLabel,
               const std::vector<std::string>& items, int* selectedIndex) {
@@ -394,30 +404,58 @@ static int g_draftWindowW = 1920;
 static int g_draftWindowH = 1080;
 static bool g_draftPerGameDisplay = false;
 
+void DrawModalHeading(const char* glyph, ImU32 glyphCol, const char* title);
+
 void App::DrawSettingsModal(ImVec2 viewport) {
+    ui::ModalAnim& anim = ui::AnimFor("##settings");
     if (settingsRequested_) {
         settingsRequested_ = false;
         settingsOpen_ = true;
-        settingsOpenedAt_ = GetTickCount64();
+        anim.Reset();
+        anim.Open();
         const settings::Values& cur = settings::Get();
         g_draftDisplayMode = cur.displayMode;
         g_draftWindowW = cur.windowWidth;
         g_draftWindowH = cur.windowHeight;
         g_draftPerGameDisplay = cur.perGameDisplay;
     }
-    if (!settingsOpen_) return;
+    if (!settingsOpen_) {
+        anim.Reset();
+        return;
+    }
     // Yield while a higher-priority sync modal is active so two modals never fight over OpenPopupStack[0].
     if (sync::HasConflict() || sync::HasCompareModal() || sync::HasCloudImportModal()) return;
     if (!ImGui::IsPopupOpen("##settings")) {
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
         ImGui::OpenPopup("##settings");
     }
+    if (anim.Step(GetTickCount64())) {
+        if (ImGui::IsPopupOpen("##settings")) {
+            const ImVec2 size(std::min(ui::S(kWidth), viewport.x - 2 * ui::S(kMarginX)),
+                              std::min(ui::S(kMaxHeight), viewport.y - 2 * ui::S(kMarginY)));
+            ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(size);
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+            const bool open = ImGui::BeginPopupModal("##settings", nullptr,
+                                                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PopStyleVar();
+            if (open) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+        }
+        anim.Reset();
+        settingsOpen_ = false;
+        g_restoreConfirmOpen = false;
+        return;
+    }
+    if (anim.Animating()) host::Wake();
+
     const ImVec2 size(std::min(ui::S(kWidth), viewport.x - 2 * ui::S(kMarginX)),
                       std::min(ui::S(kMaxHeight), viewport.y - 2 * ui::S(kMarginY)));
-    const float intro = EaseOut((float)(GetTickCount64() - settingsOpenedAt_) / kIntroMs);
-    ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f + (1 - intro) * ui::S(18)), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f + anim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(size);
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.2f + 0.8f * intro);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim.Alpha());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(16));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelModal);
@@ -427,7 +465,13 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     ImGui::PopStyleVar(3);
     if (!open) {
         settingsOpen_ = false;
+        g_restoreConfirmOpen = false;
+        anim.Reset();
         return;
+    }
+    const bool disabledForExit = anim.closing;
+    if (disabledForExit) {
+        ImGui::BeginDisabled();
     }
     ui::WindowDecor();
 
@@ -437,6 +481,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     const ImVec2 full = ImGui::GetContentRegionAvail();
     const float headerH = ui::S(kHeaderH), sideW = ui::S(kSidebarW);
     bool close = false;
+    bool closeImmediate = false;
 
     // Header: "<game> > Settings", close button on the right.
     {
@@ -448,7 +493,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         float x = o.x + ui::S(24);
         dl->AddText(f.heading, f.heading->FontSize, ImVec2(x, cy - f.heading->FontSize * 0.55f), ui::color::Muted, shown.c_str());
         x += f.heading->CalcTextSizeA(f.heading->FontSize, FLT_MAX, 0, shown.c_str()).x + ui::S(12);
-        dl->AddText(f.caption, f.caption->FontSize, ImVec2(x, cy - f.caption->FontSize * 0.5f), ui::color::Faint, ui::icon::ChevronRight);
+        dl->AddText(f.caption, f.caption->FontSize, ImVec2(x, cy - f.caption->FontSize * 0.5f), ui::color::Muted, ui::icon::ChevronRight);
         x += ui::S(24);
         dl->AddText(f.heading, f.heading->FontSize, ImVec2(x, cy - f.heading->FontSize * 0.55f), ui::color::Text,
                     i18n::T("Settings", "Ajustes"));
@@ -461,20 +506,23 @@ void App::DrawSettingsModal(ImVec2 viewport) {
 
     // Sidebar.
     static const NavGroup kGroups[] = {
-        { "OVERLAY", "OVERLAY", { { kGeneral, ui::icon::Settings, "General", "General" },
-                                  { kNotifications, ui::icon::Bell, "Notifications", "Notificaciones" },
-                                  { kLanguage, ui::icon::Globe, "Language", "Idioma" } }, 3 },
-        { "PERSONALIZATION", "PERSONALIZACIÓN", { { kAppearance, ui::icon::Edit, "Appearance", "Aspecto" },
-                                                  { kSound, ui::icon::Volume, "Sound", "Sonido" },
-                                                  { kBlu, ui::icon::StarFill, "BLU membership", "Membresía BLU" } }, 3 },
-        { "GAME", "JUEGO", { { kPerformance, ui::icon::Speed, "Performance", "Rendimiento" }
+        { "OVERLAY", "OVERLAY", { { kSettingsGeneral, ui::icon::Settings, "General", "General" },
+                                  { kSettingsNotifications, ui::icon::Bell, "Notifications", "Notificaciones" } }, 2 },
+        { "PERSONALIZATION", "PERSONALIZACIÓN", { { kSettingsAppearance, ui::icon::Edit, "Appearance", "Aspecto" },
+                                                  { kSettingsSound, ui::icon::Volume, "Sound", "Sonido" },
+                                                  { kSettingsBlu, ui::icon::StarFill, "BLU membership", "Membresía BLU" } }, 3 },
 #if REFIX_STEAM_LINK
-                           , { kEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 2 },
-#else
-                           }, 1 },
+        { "GAME", "JUEGO", { { kSettingsEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 1 },
 #endif
-        { "PROFILES", "PERFILES", { { kSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
+        { "PROFILES", "PERFILES", { { kSettingsSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
     };
+    if (settingsSection_ < kSettingsGeneral || settingsSection_ > kSettingsSync
+#if !REFIX_STEAM_LINK
+        || settingsSection_ == kSettingsEmulation
+#endif
+    ) {
+        settingsSection_ = kSettingsGeneral;
+    }
     ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + headerH));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(16), ui::S(18)));
     ImGui::BeginChild("##settingsnav", ImVec2(sideW, full.y - headerH), ImGuiChildFlags_NavFlattened | ImGuiChildFlags_AlwaysUseWindowPadding,
@@ -483,19 +531,20 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     const float navW = ImGui::GetContentRegionAvail().x;
     for (const NavGroup& g : kGroups) {
         ImGui::PushFont(f.caption);
-        ui::TextColored(ui::color::Faint, i18n::T(g.en, g.es));
+        ui::TextColored(ui::color::Muted, i18n::T(g.en, g.es));
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, ui::S(2)));
         for (int i = 0; i < g.count; ++i)
             if (NavItem(g.items[i], settingsSection_ == g.items[i].id, navW)) settingsSection_ = g.items[i].id;
         ImGui::Dummy(ImVec2(0, ui::S(10)));
     }
-    // Restore defaults sits at the bottom of the sidebar (changes save at once, so there is no "Save").
+    // Restore defaults sits at the bottom of the sidebar and asks for confirmation before resetting.
     const float linkH = f.body->FontSize + ui::S(8);
     if (ImGui::GetCursorPosY() < ImGui::GetWindowHeight() - linkH - ui::S(18))
         ImGui::SetCursorPosY(ImGui::GetWindowHeight() - linkH - ui::S(18));
-    bool restore = false;
-    if (ui::LinkButton(i18n::T("Restore defaults", "Restablecer valores"))) restore = true;
+    if (ui::LinkButton(i18n::T("Restore defaults", "Restablecer valores"))) {
+        g_restoreConfirmOpen = true;
+    }
     ImGui::EndChild();
 
     // Content of the chosen section.
@@ -507,7 +556,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     settings::Values v = settings::Get();
     bool changed = false;
     switch (settingsSection_) {
-    case kGeneral: {
+    case kSettingsGeneral: {
         SectionHeader(i18n::T("General", "General"),
                       i18n::T("Overlay shortcut, display mode, game behavior and options.",
                               "Atajo del overlay, modo de pantalla, comportamiento del juego y opciones."));
@@ -627,7 +676,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                 target.windowHeight = g_draftWindowH;
                 target.perGameDisplay = g_draftPerGameDisplay;
                 ApplyDisplaySettingsWithConfirm(target);
-                close = true;
+                closeImmediate = true;
             }
             const float cbH = ImGui::GetFrameHeight();
             ImGui::SameLine(0, ui::S(14));
@@ -646,7 +695,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
             static ULONGLONG s_lastIfaceRefresh = 0;
             const ULONGLONG nowMs = GetTickCount64();
             if (s_lastIfaceRefresh == 0 || (nowMs - s_lastIfaceRefresh) > 3000) {
-                s_ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces();
+                s_ifaces = refix_vpn::EnumerateSelectableIpv4Adapters();
                 s_lastIfaceRefresh = nowMs;
             }
             const std::string curPref = settings::PreferredNetworkAdapter();
@@ -662,7 +711,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                 snprintf(ipBuf, sizeof(ipBuf), "%u.%u.%u.%u",
                          (iface.ipHostOrder >> 24) & 0xFF, (iface.ipHostOrder >> 16) & 0xFF,
                          (iface.ipHostOrder >> 8) & 0xFF, iface.ipHostOrder & 0xFF);
-                std::string lbl = iface.friendlyName + " — " + ipBuf;
+                std::string lbl = iface.friendlyName + " \xC2\xB7 " + ipBuf + "/" + std::to_string(iface.prefixLen);
                 if (iface.linkSpeedBps >= 1000000000ULL) {
                     const uint64_t gbps = iface.linkSpeedBps / 1000000000ULL;
                     lbl += " (" + std::to_string(gbps) + " Gbps)";
@@ -673,7 +722,19 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                 if (iface.isWindowsBestRoute) {
                     lbl += i18n::T(" [Default]", " [Predet.]");
                 }
-                if (!curPref.empty() && _stricmp(curPref.c_str(), iface.friendlyName.c_str()) == 0) {
+                if (iface.isGamingVpn || iface.isLayer3TunVpn) {
+                    lbl += " [VPN]";
+                } else if (iface.isVirtual) {
+                    lbl += " [Virtual]";
+                }
+                if (!iface.hasGateway) {
+                    lbl += i18n::T(" [No Gateway]", " [Sin puerta]");
+                }
+                const bool matchPref = !curPref.empty() && (
+                    _stricmp(curPref.c_str(), iface.friendlyName.c_str()) == 0 ||
+                    (!iface.adapterGuid.empty() && _stricmp(curPref.c_str(), iface.adapterGuid.c_str()) == 0) ||
+                    _stricmp(curPref.c_str(), ipBuf) == 0);
+                if (matchPref && curAdIdx == 0) {
                     curAdIdx = static_cast<int>(adLabels.size());
                 }
                 adLabels.push_back(std::move(lbl));
@@ -686,11 +747,82 @@ void App::DrawSettingsModal(ImVec2 viewport) {
             }
             if (ComboRow("net_adapter_combo",
                          i18n::T("Preferred network adapter", "Adaptador de red preferido"),
-                         i18n::T("By default ReFix uses Windows' preferred interface (default route, metric, link speed). Override it here; applies on next launch.",
-                                 "Por defecto ReFix usa la interfaz preferida de Windows (ruta por defecto, métrica y velocidad). Puedes fijar otra aquí; aplica al reiniciar el juego."),
+                         i18n::T("Includes Ethernet, Wi-Fi, WireGuard/VPN and virtual switches. Leave Automatic for Windows' preferred route, or pin an adapter here.",
+                                 "Incluye Ethernet, Wi-Fi, WireGuard/VPN y switches virtuales. En Automático sigue la ruta preferida de Windows, o puedes fijar uno aquí."),
                          adLabels[curAdIdx].c_str(), adLabels, &curAdIdx)) {
                 settings::SetPreferredNetworkAdapter(adValues[curAdIdx]);
+                g_adapterRestartHint = true;
             }
+
+            std::string activeInfo;
+            auto& lanTr = refix::lan::ILanCore::Get().Transport();
+            if (lanTr.IsRunning()) {
+                const uint32_t activeIp = lanTr.GetLocalDataEndpoint().ipv4;
+                if (activeIp != 0) {
+                    char activeIpBuf[32] = {};
+                    snprintf(activeIpBuf, sizeof(activeIpBuf), "%u.%u.%u.%u",
+                             (activeIp >> 24) & 0xFF, (activeIp >> 16) & 0xFF,
+                             (activeIp >> 8) & 0xFF, activeIp & 0xFF);
+                    std::string activeName;
+                    for (const auto& iface : s_ifaces) {
+                        if (iface.ipHostOrder == activeIp && !iface.friendlyName.empty()) {
+                            activeName = iface.friendlyName;
+                            break;
+                        }
+                    }
+                    activeInfo = activeName.empty()
+                        ? std::string(activeIpBuf)
+                        : (activeName + " (" + activeIpBuf + ")");
+                }
+            }
+            if (!activeInfo.empty()) {
+                ImGui::PushFont(f.caption);
+                ui::TextColored(ui::color::Muted,
+                                (std::string(i18n::T("Active bound adapter: ", "Adaptador activo en uso: ")) + activeInfo).c_str());
+                ImGui::PopFont();
+            }
+            if (g_adapterRestartHint) {
+                ImGui::PushFont(f.caption);
+                ui::TextColored(ui::color::Accent,
+                                i18n::T("Saved. Restart the game to apply the selected adapter.",
+                                        "Guardado. Reinicia el juego para aplicar el adaptador seleccionado."));
+                ImGui::PopFont();
+            }
+            char envBuf[256] = {};
+            const bool hasPerGameEnv =
+                (GetEnvironmentVariableA("REFIX_LOCAL_IP", envBuf, sizeof(envBuf)) > 0 && envBuf[0]) ||
+                (GetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", envBuf, sizeof(envBuf)) > 0 && envBuf[0]);
+            if (hasPerGameEnv) {
+                ImGui::PushFont(f.caption);
+                ui::TextColored(ui::color::Muted,
+                                i18n::T("Note: LocalIP or NetworkAdapter in this game's ReFix.ini overrides this global setting.",
+                                        "Nota: LocalIP o NetworkAdapter en el ReFix.ini de este juego tiene prioridad sobre este ajuste."));
+                ImGui::PopFont();
+            }
+        }
+
+        SyncSection(ui::icon::Globe, i18n::T("Language", "Idioma"));
+        if (ChoiceRow("en", "English", i18n::T("Overlay in English.", "Overlay en inglés."), i18n::Current() == i18n::Lang::En))
+            i18n::Set(i18n::Lang::En);
+        if (ChoiceRow("es", "Español", i18n::T("Overlay in Spanish.", "Overlay en español."), i18n::Current() == i18n::Lang::Es))
+            i18n::Set(i18n::Lang::Es);
+
+        SyncSection(ui::icon::Speed, i18n::T("Performance", "Rendimiento"));
+        {
+            const bool armed = NvidiaReflexBlockArmed();
+            const char* reflexNote = nullptr;
+            if (v.blockReflex && !armed)
+                reflexNote = i18n::T("Takes effect the next time you open the game.", "Se activa la próxima vez que abras el juego.");
+            else if (!v.blockReflex && armed)
+                reflexNote = i18n::T("Reflex comes back the next time you open the game.",
+                                     "Reflex vuelve la próxima vez que abras el juego.");
+            changed |= SettingRow(
+                "reflex", i18n::T("Turn off NVIDIA Reflex", "Desactivar NVIDIA Reflex"),
+                i18n::T("Reflex does not run in the game at all, so the overlay never flickers or turns see-through over it. "
+                        "Games with a Reflex option see it as unavailable. Turn this off to let the game use Reflex.",
+                        "Reflex no se ejecuta en el juego, así que el overlay nunca parpadea ni se ve transparente encima. "
+                        "Los juegos con opción de Reflex la verán como no disponible. Desactiva esto para que el juego use Reflex."),
+                &v.blockReflex, true, reflexNote);
         }
 
         SyncSection(ui::icon::Switch, i18n::T("Overlay Mode", "Modo del Overlay"));
@@ -710,17 +842,17 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         if (ui::PrimaryButton(i18n::T("Replace with Steam Overlay", "Reemplazar por Overlay de Steam"), ImVec2(btnW, btnH))) {
             g_pendingOverlayAction = OverlayAction::Steam;
             g_overlayWarn1Open = true;
-            settingsOpen_ = false;
+            closeImmediate = true;
         }
         ImGui::SameLine(0, gap);
         if (ui::DangerButton(i18n::T("Disable overlay completely", "Desactivar overlay completamente"), ImVec2(btnW, btnH))) {
             g_pendingOverlayAction = OverlayAction::DisableAll;
             g_overlayWarn1Open = true;
-            settingsOpen_ = false;
+            closeImmediate = true;
         }
         break;
     }
-    case kNotifications:
+    case kSettingsNotifications:
         SectionHeader(i18n::T("Notifications", "Notificaciones"),
                       i18n::T("What ReFix tells you while you play.", "Lo que ReFix te avisa mientras juegas."));
         changed |= SettingRow("ach", i18n::T("Unlocked achievements", "Logros desbloqueados"),
@@ -739,7 +871,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                               i18n::T("ReFix messages while you play (with the overlay closed).",
                                       "Mensajes de ReFix mientras juegas (con el overlay cerrado)."), &v.otherToasts);
         break;
-    case kSound:
+    case kSettingsSound:
         SectionHeader(i18n::T("Sound", "Sonido"), i18n::T("Sounds of the overlay and its notices.", "Sonidos del overlay y de sus avisos."));
         changed |= SettingRow("uisound", i18n::T("Interface sounds", "Sonidos de la interfaz"),
                               i18n::T("Clicks and the sound of opening and closing the overlay.",
@@ -760,7 +892,7 @@ void App::DrawSettingsModal(ImVec2 viewport) {
             changed |= DrawSoundPackEditor(v);
         }
         break;
-    case kAppearance: {
+    case kSettingsAppearance: {
         SectionHeader(i18n::T("Appearance", "Aspecto"),
                       i18n::T("Style, colours and opacity of the overlay. Changes apply at once.",
                               "Estilo, colores y opacidad del overlay. Los cambios se aplican al momento."));
@@ -779,51 +911,90 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         changed |= DrawOpacitySlider(v);
         break;
     }
-    case kBlu:
+    case kSettingsBlu:
         SectionHeader("ReFix BLU", i18n::T("The membership that unlocks the look and the sounds.",
                                            "La membresía que desbloquea el aspecto y los sonidos."));
         if (DrawBluSection()) OpenUrl(blu::kStoreUrl);
         break;
-    case kLanguage: {
-        SectionHeader(i18n::T("Language", "Idioma"),
-                      i18n::T("Language of the ReFix overlay.",
-                              "Idioma del overlay de ReFix."));
-        SyncSection(ui::icon::Globe, i18n::T("Overlay Interface", "Interfaz del overlay"));
-        if (ChoiceRow("en", "English", "Overlay in English.", i18n::Current() == i18n::Lang::En)) i18n::Set(i18n::Lang::En);
-        if (ChoiceRow("es", "Español", "Overlay en español.", i18n::Current() == i18n::Lang::Es)) i18n::Set(i18n::Lang::Es);
-        break;
-    }
-    case kPerformance: {
-        SectionHeader(i18n::T("Performance", "Rendimiento"),
-                      i18n::T("How the overlay gets along with the game.", "Cómo convive el overlay con el juego."));
-        const bool armed = NvidiaReflexBlockArmed();
-        const char* reflexNote = nullptr;
-        if (v.blockReflex && !armed)
-            reflexNote = i18n::T("Takes effect the next time you open the game.", "Se activa la próxima vez que abras el juego.");
-        else if (!v.blockReflex && armed)
-            reflexNote = i18n::T("Reflex comes back the next time you open the game.",
-                                 "Reflex vuelve la próxima vez que abras el juego.");
-        changed |= SettingRow(
-            "reflex", i18n::T("Turn off NVIDIA Reflex", "Desactivar NVIDIA Reflex"),
-            i18n::T("Reflex does not run in the game at all, so the overlay never flickers or turns see-through over it. "
-                    "Games with a Reflex option see it as unavailable. Turn this off to let the game use Reflex.",
-                    "Reflex no se ejecuta en el juego, así que el overlay nunca parpadea ni se ve transparente encima. "
-                    "Los juegos con opción de Reflex la verán como no disponible. Desactiva esto para que el juego use Reflex."),
-            &v.blockReflex, true, reflexNote);
-        break;
-    }
-    case kEmulation:
+    case kSettingsEmulation:
         DrawEmulationSettings();
-        if (langRestartPending_ || g_officialWarnOpen) close = true;
+        if (langRestartPending_ || g_officialWarnOpen) closeImmediate = true;
         break;
     default:
         DrawSyncSettings();
         break;
     }
     ImGui::EndChild();
-    if (TakeBluRequest()) settingsSection_ = kBlu;
+    if (TakeBluRequest()) settingsSection_ = kSettingsBlu;
 
-    if (restore) {
+    bool doRestore = false;
+    if (g_restoreConfirmOpen) {
+        if (!ImGui::IsPopupOpen("##confirm_restore_defaults")) {
+            ui::AnimFor("##confirm_restore_defaults").Reset();
+            ui::AnimFor("##confirm_restore_defaults").Open();
+            ImGui::OpenPopup("##confirm_restore_defaults");
+        }
+    }
+    {
+        ui::ModalAnim& confirmAnim = ui::AnimFor("##confirm_restore_defaults");
+        if (ImGui::IsPopupOpen("##confirm_restore_defaults")) {
+            if (confirmAnim.Step(GetTickCount64())) {
+                g_restoreConfirmOpen = false;
+            }
+            if (confirmAnim.Animating()) host::Wake();
+            ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f + confirmAnim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(ImVec2(std::min(ui::S(480.0f), viewport.x - ui::S(24.0f)), 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_restoreConfirmOpen ? confirmAnim.Alpha() : 0.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(22)));
+            if (ImGui::BeginPopupModal("##confirm_restore_defaults", nullptr,
+                                       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+                ui::WindowDecor();
+                if (!g_restoreConfirmOpen) {
+                    confirmAnim.Reset();
+                    ImGui::CloseCurrentPopup();
+                    ImGui::EndPopup();
+                } else {
+                    const bool disabledForExit = confirmAnim.closing;
+                    if (disabledForExit) ImGui::BeginDisabled();
+                    const float availW = ImGui::GetContentRegionAvail().x;
+                    DrawModalHeading(ui::icon::Warning, ui::color::SyncPending,
+                                     i18n::T("Restore default settings?", "¿Restaurar ajustes por defecto?"));
+                    ImGui::Dummy(ImVec2(0, ui::S(8)));
+                    ImGui::PushFont(f.body);
+                    ImGui::PushTextWrapPos(0.0f);
+                    ui::TextColored(ui::color::Muted,
+                                    i18n::T("This resets shortcut, game behavior, screen mode, appearance, notifications, sound, "
+                                            "language (English), NVIDIA Reflex, preferred network adapter and emulation bridge to defaults.\n\n"
+                                            "Your profiles, saves and cloud sync stay untouched.",
+                                            "Esto restablece atajo, comportamiento, modo de pantalla, aspecto, notificaciones, sonido, "
+                                            "idioma (English), NVIDIA Reflex, adaptador de red y puente de emulación.\n\n"
+                                            "Tus perfiles, partidas y sincronización en la nube no se modifican."));
+                    ImGui::PopTextWrapPos();
+                    ImGui::PopFont();
+                    ImGui::Dummy(ImVec2(0, ui::S(16)));
+                    const float gap = ui::S(10);
+                    const float btnW = (availW - gap) * 0.5f;
+                    const ImVec2 bs(btnW, ui::S(40));
+                    if (ui::DangerButton(i18n::T("Restore defaults", "Restaurar valores"), bs)) {
+                        doRestore = true;
+                        confirmAnim.BeginExit();
+                    }
+                    ImGui::SameLine(0, gap);
+                    if (ui::SecondaryButton(i18n::T("Cancel", "Cancelar"), bs) ||
+                        ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+                        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+                        confirmAnim.BeginExit();
+                    }
+                    if (disabledForExit) ImGui::EndDisabled();
+                    ImGui::EndPopup();
+                }
+            }
+            ImGui::PopStyleVar(2);
+        }
+    }
+
+    if (doRestore) {
+        sound::StopDemo();
         settings::MarkDisplayCustomized(false);
         v = settings::Values();
         g_draftDisplayMode = v.displayMode;
@@ -831,8 +1002,10 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         g_draftWindowH = v.windowHeight;
         g_draftPerGameDisplay = v.perGameDisplay;
         settings::Set(v);
+        i18n::Set(i18n::Lang::En);
         ui::ApplyStyle(ui::F().scale);
         settings::SetPreferredNetworkAdapter("");
+        g_adapterRestartHint = false;
         settings::SetBridgeSettings(settings::BridgeSettings{ settings::BridgeMode::Spacewar, 0 });
 #if REFIX_STEAM_LINK
         steamlink::SetMaskAppId(0);
@@ -848,16 +1021,28 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         settings::MarkDisplayCustomized(false);
         settings::ApplyDisplayToWindow(host::CurrentGame().hwnd, v);
         changed = false;
+        ShowInfo(i18n::T("Defaults restored", "Valores restaurados"),
+                 i18n::T("Overlay settings were reset to their defaults.",
+                         "Los ajustes del overlay se restauraron a sus valores por defecto."));
     }
     if (changed) {
         settings::Set(v);
-        if (settingsSection_ == kAppearance) ui::ApplyStyle(ui::F().scale);
+        if (settingsSection_ == kSettingsAppearance) ui::ApplyStyle(ui::F().scale);
     }
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close = true;
-    if (close) {
+    if (!g_restoreConfirmOpen && !ImGui::IsPopupOpen("##confirm_restore_defaults") &&
+        (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {
+        close = true;
+    }
+    if (disabledForExit) {
+        ImGui::EndDisabled();
+    }
+    if (closeImmediate) {
         settingsOpen_ = false;
+        anim.Reset();
         ImGui::CloseCurrentPopup();
+    } else if (!disabledForExit && close) {
+        anim.BeginExit();
     }
     ImGui::EndPopup();
 }
@@ -933,12 +1118,18 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
     const ImVec2 vp = viewport;
 
     // Confirmation Warning 1 Modal
+    ui::ModalAnim& w1Anim = ui::AnimFor("##overlay_warn1");
     if (g_overlayWarn1Open) {
+        w1Anim.Reset();
+        w1Anim.Open();
         ImGui::OpenPopup("##overlay_warn1");
         g_overlayWarn1Open = false;
     }
-    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    w1Anim.Step(GetTickCount64());
+    if (w1Anim.Animating()) host::Wake();
+    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f + w1Anim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ui::S(540), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, w1Anim.Alpha());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
@@ -1024,16 +1215,22 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
         ImGui::EndPopup();
     }
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
 
     // Confirmation Warning 2 Modal (Click and Hold to confirm with decremental charge)
+    ui::ModalAnim& w2Anim = ui::AnimFor("##overlay_warn2");
     if (g_overlayWarn2Open) {
+        w2Anim.Reset();
+        w2Anim.Open();
         ImGui::OpenPopup("##overlay_warn2");
         g_overlayWarn2Open = false;
         g_overlayHoldTime = 0.0f;
     }
-    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    w2Anim.Step(GetTickCount64());
+    if (w2Anim.Animating()) host::Wake();
+    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f + w2Anim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ui::S(540), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, w2Anim.Alpha());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
@@ -1214,7 +1411,7 @@ void App::DrawOverlayCautionModals(ImVec2 viewport) {
         ImGui::EndPopup();
     }
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
 }
 
 void App::DrawDisplayConfirmModal(ImVec2 viewport) {
@@ -1388,6 +1585,18 @@ std::string Clock(uint64_t filetime) {
 // Live state of the sync, for the destination in use.
 std::pair<std::string, ImU32> SyncLine() {
     const sync::Status s = sync::Get();
+    if (s.checkingCloud || s.activity == sync::Activity::CheckingCloud) {
+        return { i18n::T("Checking cloud profiles...", "Comprobando perfiles en la nube..."), ui::color::Accent };
+    }
+    if (s.activity == sync::Activity::Switching) {
+        return { i18n::T("Connecting to provider...", "Conectando con el proveedor..."), ui::color::Accent };
+    }
+    if (s.activity == sync::Activity::Uploading) {
+        return { i18n::T("Uploading to cloud...", "Subiendo a la nube..."), ui::color::Accent };
+    }
+    if (s.activity == sync::Activity::Downloading) {
+        return { i18n::T("Downloading from cloud...", "Descargando de la nube..."), ui::color::Accent };
+    }
     const std::string when = s.lastSync ? Clock(s.lastSync) : std::string();
     switch (s.state) {
     case sync::State::Synced:
@@ -1398,6 +1607,10 @@ std::pair<std::string, ImU32> SyncLine() {
     case sync::State::Unavailable: return { i18n::T("Not reachable right now", "No disponible ahora"), ui::color::SyncPending };
     default: return { i18n::T("This profile does not sync", "Este perfil no se sincroniza"), ui::color::Muted };
     }
+}
+
+bool IsSyncBusy(const sync::Status& s) {
+    return s.checkingCloud || s.activity != sync::Activity::Idle || s.state == sync::State::Syncing;
 }
 
 // Service logos drawn with the draw list (no image files): Google Drive's three-colour triangle, OneDrive's cloud.
@@ -1454,6 +1667,9 @@ void EndCard(const Card& c) {
 void App::DrawCloudAccounts(const std::wstring& chosen) {
     const ui::Fonts& f = ui::F();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    const sync::Status syncStatus = sync::Get();
+    const bool busy = IsSyncBusy(syncStatus);
+    if (busy) host::Wake();
     const float h = ui::S(78), pad = ui::S(16), r = ui::S(20);
     for (cloud::Provider p : { cloud::Provider::Google, cloud::Provider::OneDrive }) {
         if (!cloud::Available(p)) continue;
@@ -1506,7 +1722,7 @@ void App::DrawCloudAccounts(const std::wstring& chosen) {
         ImGui::PopFont();
         ImGui::PushFont(f.caption);
         sub = ui::Ellipsize(sub, tw);
-        status = ui::Ellipsize(status, tw - ui::S(14));
+        status = ui::Ellipsize(status, tw - ui::S(18));
         ImGui::PopFont();
         const float lines = status.empty() ? 2.0f : 3.0f;
         float ty = c.cy - (f.strong->FontSize + (lines - 1) * (f.caption->FontSize + ui::S(2))) * 0.5f;
@@ -1515,11 +1731,13 @@ void App::DrawCloudAccounts(const std::wstring& chosen) {
         dl->AddText(f.caption, f.caption->FontSize, ImVec2(tx, ty), ui::color::Muted, sub.c_str());
         if (!status.empty()) {
             ty += f.caption->FontSize + ui::S(2);
-            const float dot = ui::S(4);
-            const bool live = (inUse && sync::Get().state == sync::State::Syncing) || cloud::SigningIn(p);
-            const float pulse = live ? 0.55f + 0.45f * (0.5f + 0.5f * sinf((float)ImGui::GetTime() * 6.0f)) : 1.0f;
-            dl->AddCircleFilled(ImVec2(tx + dot, ty + f.caption->FontSize * 0.55f), dot * pulse, statusCol, 16);
-            dl->AddText(f.caption, f.caption->FontSize, ImVec2(tx + ui::S(14), ty), statusCol, status.c_str());
+            const bool live = (inUse && busy) || cloud::SigningIn(p);
+            if (live) {
+                DrawSpinner(dl, ImVec2(tx + ui::S(5), ty + f.caption->FontSize * 0.52f), ui::S(4.5f), statusCol);
+            } else {
+                dl->AddCircleFilled(ImVec2(tx + ui::S(4), ty + f.caption->FontSize * 0.55f), ui::S(4), statusCol, 16);
+            }
+            dl->AddText(f.caption, f.caption->FontSize, ImVec2(tx + ui::S(16), ty), statusCol, status.c_str());
         }
         EndCard(c);
         ImGui::PopID();
@@ -1552,12 +1770,16 @@ void App::DrawSyncSettings() {
 
     const std::wstring chosen = sync::ChosenFolder(), effective = sync::EffectiveFolder();
     const bool localOnly = chosen == sync::kLocalOnly;
+    const sync::Status liveSync = sync::Get();
+    const bool syncBusy = IsSyncBusy(liveSync);
+    if (syncBusy && !localOnly) host::Wake();
+
     cloud::Provider account;
     const bool isAccount = cloud::FromChoice(chosen, account);
     const float pad = ui::S(16);
     const ImVec2 bs(ui::S(120), ui::S(34));
 
-    // A row: glyph, title, detail, one button on the right (selected rows show a check instead).
+    // A row: glyph, title, detail, one button on the right (selected rows show live status + check or spinner).
     auto choiceRow = [&](const char* id, const char* glyph, const std::string& title, const std::string& detail,
                          bool selected, const char* button) -> bool {
         ImGui::PushID(id);
@@ -1567,12 +1789,21 @@ void App::DrawSyncSettings() {
         bool clicked = false;
         float x = c.p1.x - pad;
         if (selected) {
-            const char* inUse = i18n::T("In use", "En uso");
-            const float w = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, inUse).x;
-            dl->AddText(f.caption, f.caption->FontSize, ImVec2(x - w, c.cy - f.caption->FontSize * 0.5f), ui::color::Accent, inUse);
-            x -= w + ui::S(8);
-            ui::GlyphCentered(dl, f.body, f.body->FontSize, ImVec2(x - ui::S(7), c.cy), ui::color::Accent, ui::icon::Check);
-            x -= ui::S(22);
+            if (syncBusy && !localOnly) {
+                const auto [msg, col] = SyncLine();
+                const float w = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, msg.c_str()).x;
+                dl->AddText(f.caption, f.caption->FontSize, ImVec2(x - w, c.cy - f.caption->FontSize * 0.5f), col, msg.c_str());
+                x -= w + ui::S(10);
+                DrawSpinner(dl, ImVec2(x - ui::S(6), c.cy), ui::S(6), col);
+                x -= ui::S(20);
+            } else {
+                const char* inUse = i18n::T("In use", "En uso");
+                const float w = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, inUse).x;
+                dl->AddText(f.caption, f.caption->FontSize, ImVec2(x - w, c.cy - f.caption->FontSize * 0.5f), ui::color::Accent, inUse);
+                x -= w + ui::S(8);
+                ui::GlyphCentered(dl, f.body, f.body->FontSize, ImVec2(x - ui::S(7), c.cy), ui::color::Accent, ui::icon::Check);
+                x -= ui::S(22);
+            }
         } else if (button) {
             x -= bs.x;
             ImGui::SetCursorScreenPos(ImVec2(x, c.cy - bs.y * 0.5f));

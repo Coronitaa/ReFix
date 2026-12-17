@@ -1802,7 +1802,7 @@ static void HookExport(const char* name, void* hookFn, void** trueFn) {
     if (target) {
         MH_STATUS st = MH_CreateHook(target, hookFn, trueFn);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
-            MH_EnableHook(target);
+            MH_QueueEnableHook(target);
             g_hookedTargets.push_back(target);
         }
     }
@@ -1817,7 +1817,7 @@ static bool HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
     if (pKb && hookKb && trueKb) {
         MH_STATUS st = MH_CreateHook(pKb, hookKb, trueKb);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
-            MH_EnableHook(pKb);
+            MH_QueueEnableHook(pKb);
             g_hookedTargets.push_back(pKb);
             hookedAny = true;
         } else {
@@ -1827,7 +1827,7 @@ static bool HookRegDualExport(const char* name, void* hookKb, void** trueKb, voi
     if (pAdv && pAdv != pKb && hookAdv && trueAdv) {
         MH_STATUS st = MH_CreateHook(pAdv, hookAdv, trueAdv);
         if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
-            MH_EnableHook(pAdv);
+            MH_QueueEnableHook(pAdv);
             g_hookedTargets.push_back(pAdv);
             hookedAny = true;
         } else {
@@ -2441,6 +2441,7 @@ static LSTATUS WINAPI HookRegCloseKey(HKEY hKey) {
 
 void InstallFileSystemHooks() {
     if (g_hooksInstalled) return;
+    const ULONGLONG t0 = GetTickCount64();
     MH_Initialize();
     InitUnityRegistryTarget();
 
@@ -2500,9 +2501,17 @@ void InstallFileSystemHooks() {
     HOOK_REG(RegCloseKey);
 #undef HOOK_REG
 
+    const MH_STATUS applySt = MH_ApplyQueued();
+    if (applySt != MH_OK) {
+        ReFixLog("[Saves] MH_ApplyQueued failed (st=%d), enabling %zu hooks individually", (int)applySt, g_hookedTargets.size());
+        for (void* target : g_hookedTargets) {
+            if (target) MH_EnableHook(target);
+        }
+    }
     g_regHooksActive = regOpenOk && regSetOk;
     g_hooksInstalled = true;
-    ReFixLog("[Saves] Multi-instance filesystem redirection hooks installed successfully");
+    ReFixLog("[Saves] Multi-instance filesystem redirection hooks installed (%zu hooks in %llu ms)",
+             g_hookedTargets.size(), (unsigned long long)(GetTickCount64() - t0));
 }
 
 void UninstallFileSystemHooks() {
@@ -2510,10 +2519,11 @@ void UninstallFileSystemHooks() {
     g_hooksInstalled = false;
     g_regHooksActive = false;
     for (void* target : g_hookedTargets) {
-        if (target) {
-            MH_DisableHook(target);
-            MH_RemoveHook(target);
-        }
+        if (target) MH_QueueDisableHook(target);
+    }
+    MH_ApplyQueued();
+    for (void* target : g_hookedTargets) {
+        if (target) MH_RemoveHook(target);
     }
     g_hookedTargets.clear();
 }

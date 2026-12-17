@@ -116,10 +116,35 @@ std::vector<uint32_t> ReadCustomBroadcastTargets() {
     return out;
 }
 
-uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
-                                  std::vector<uint32_t>* outInterfaceBcasts) {
-    if (outPrefixLen) *outPrefixLen = 24;
-    if (outInterfaceBcasts) outInterfaceBcasts->clear();
+struct ResolvedAdapterInfo {
+    uint32_t ipv4 = 0x7F000001u;
+    uint8_t prefixLen = 24;
+    bool isPinned = false;
+    bool isWindowsBestRoute = false;
+    bool isL3TunVpn = false;
+    std::string pinnedFilter;
+    std::vector<uint32_t> interfaceBroadcasts;
+    std::string reason;
+};
+
+void FormatIpv4Str(uint32_t ipHost, char* outBuf, size_t outCap) {
+    snprintf(outBuf, outCap, "%u.%u.%u.%u",
+             (ipHost >> 24) & 0xFFu, (ipHost >> 16) & 0xFFu,
+             (ipHost >> 8) & 0xFFu, ipHost & 0xFFu);
+}
+
+void AllowAdapterSubnetInFirewall(uint32_t ipHost, uint8_t prefixLen) {
+    if (ipHost == 0 || (ipHost >> 24) == 127) return;
+    if (prefixLen >= 1 && prefixLen < 32) {
+        uint32_t mask = (~0u) << (32u - prefixLen);
+        LanFirewall::Get().AddAllowedSubnet(ipHost & mask, mask);
+    } else {
+        LanFirewall::Get().AddAllowedIp(ipHost);
+    }
+}
+
+ResolvedAdapterInfo ResolveLocalIpv4Detailed() {
+    ResolvedAdapterInfo result;
 
     // 1. Explicit configuration via environment variable, ReFix.ini, or global overlay preference
     std::string explicitStr;
@@ -169,23 +194,70 @@ uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
 
     // 2. Shared Windows-preferred adapter selection (respects default route, metric, link speed, and name/IP override)
     const std::vector<uint32_t> customTargets = ReadCustomBroadcastTargets();
+    std::vector<uint32_t> autoBcasts;
     std::vector<refix_vpn::AdapterSelectCandidate> candidates =
-        refix_vpn::CollectAdapterSelectCandidates(customTargets, outInterfaceBcasts);
+        refix_vpn::CollectAdapterSelectCandidates(customTargets, &autoBcasts);
 
     if (!candidates.empty()) {
         std::string selectReason;
-        int bestIdx = refix_vpn::SelectBestAdapterIndex(candidates, explicitStr, &selectReason);
+        bool matchedExplicit = false;
+        int bestIdx = refix_vpn::SelectBestAdapterIndex(candidates, explicitStr, &selectReason, &matchedExplicit);
+
+        std::vector<size_t> diagOrder(candidates.size());
+        for (size_t i = 0; i < candidates.size(); ++i) diagOrder[i] = i;
+        std::sort(diagOrder.begin(), diagOrder.end(), [&](size_t ia, size_t ib) {
+            const auto& a = candidates[ia];
+            const auto& b = candidates[ib];
+            if (a.score != b.score) return a.score > b.score;
+            if (a.isWindowsBestRoute != b.isWindowsBestRoute) return a.isWindowsBestRoute > b.isWindowsBestRoute;
+            if (a.defaultRouteMetric != b.defaultRouteMetric) return a.defaultRouteMetric < b.defaultRouteMetric;
+            if (a.ipv4Metric != b.ipv4Metric) return a.ipv4Metric < b.ipv4Metric;
+            return a.linkSpeedBps > b.linkSpeedBps;
+        });
+        std::string diagLine;
+        for (size_t j = 0; j < diagOrder.size(); ++j) {
+            const auto& c = candidates[diagOrder[j]];
+            char cIp[32] = {};
+            FormatIpv4Str(c.ipHostOrder, cIp, sizeof(cIp));
+            if (j > 0) diagLine += "; ";
+            diagLine += (c.friendlyName.empty() ? std::string("?") : c.friendlyName)
+                     + "=" + cIp + "/" + std::to_string(c.prefixLen)
+                     + "(score=" + std::to_string(c.score)
+                     + ",gw=" + std::to_string(c.hasGateway ? 1 : 0)
+                     + ",best=" + std::to_string(c.isWindowsBestRoute ? 1 : 0)
+                     + ",virt=" + std::to_string(c.isVirtual ? 1 : 0)
+                     + ",vpn=" + std::to_string(c.isGamingVpn ? 1 : 0)
+                     + ",m=" + std::to_string(c.ipv4Metric)
+                     + "," + std::to_string(c.linkSpeedBps / 1000000ULL) + "Mbps)";
+        }
+        printf("[LanTransport] Adapter candidates: %s\n", diagLine.c_str());
+
         if (bestIdx >= 0) {
             const auto& best = candidates[bestIdx];
-            if (outPrefixLen) *outPrefixLen = best.prefixLen;
-            char ipStr[32];
-            snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u",
-                     (best.ipHostOrder >> 24) & 0xFF, (best.ipHostOrder >> 16) & 0xFF,
-                     (best.ipHostOrder >> 8) & 0xFF, best.ipHostOrder & 0xFF);
+            result.ipv4 = best.ipHostOrder;
+            result.prefixLen = best.prefixLen;
+            result.isPinned = matchedExplicit && !explicitStr.empty();
+            result.pinnedFilter = result.isPinned ? explicitStr : std::string();
+            result.isWindowsBestRoute = best.isWindowsBestRoute;
+            result.isL3TunVpn = best.isLayer3TunVpn ||
+                                best.ifType == IF_TYPE_PROP_VIRTUAL ||
+                                best.ifType == IF_TYPE_TUNNEL;
 
+            if (result.isPinned) {
+                AllowAdapterSubnetInFirewall(best.ipHostOrder, best.prefixLen);
+                if (best.prefixLen >= 1 && best.prefixLen < 31) {
+                    uint32_t mask = (~0u) << (32u - best.prefixLen);
+                    result.interfaceBroadcasts.push_back(best.ipHostOrder | ~mask);
+                }
+            } else {
+                result.interfaceBroadcasts = std::move(autoBcasts);
+            }
+
+            char ipStr[32];
+            FormatIpv4Str(best.ipHostOrder, ipStr, sizeof(ipStr));
             const std::string& reasonText = selectReason.empty() ? best.reason : selectReason;
             std::string finalReason = reasonText;
-            if (explicitSource && !explicitStr.empty()) {
+            if (result.isPinned && explicitSource) {
                 finalReason += " via ";
                 finalReason += explicitSource;
             }
@@ -193,20 +265,24 @@ uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
                          + " (score=" + std::to_string(best.score)
                          + ", metric=" + std::to_string(best.ipv4Metric)
                          + ", speed=" + std::to_string(best.linkSpeedBps / 1000000ULL) + "Mbps)";
-            if (outReason) *outReason = finalReason;
+            result.reason = finalReason;
             printf("[LanTransport] Interface selected: %s/%u (Reason: %s)\n",
                    ipStr, (unsigned)best.prefixLen, finalReason.c_str());
-            return best.ipHostOrder;
+            return result;
         }
     }
 
     if (explicitIpHost != 0) {
-        if (outPrefixLen) *outPrefixLen = 24;
-        std::string reason = std::string("Explicitly configured via ") + explicitSource + ": " + explicitStr +
-                             "/24 (not matched on adapter, default /24)";
-        if (outReason) *outReason = reason;
-        printf("[LanTransport] Interface selected: %s (Reason: %s)\n", explicitStr.c_str(), reason.c_str());
-        return explicitIpHost;
+        result.ipv4 = explicitIpHost;
+        result.prefixLen = 24;
+        result.isPinned = true;
+        result.pinnedFilter = explicitStr;
+        AllowAdapterSubnetInFirewall(explicitIpHost, 24);
+        result.interfaceBroadcasts.push_back(explicitIpHost | 0xFFu);
+        result.reason = std::string("Explicitly configured via ") + (explicitSource ? explicitSource : "config") + ": " + explicitStr +
+                        "/24 (not matched on adapter, default /24)";
+        printf("[LanTransport] Interface selected: %s (Reason: %s)\n", explicitStr.c_str(), result.reason.c_str());
+        return result;
     }
 
     // 3. Fallback to gethostname / gethostbyname
@@ -224,24 +300,29 @@ uint32_t ResolveLocalIpv4Detailed(std::string* outReason, uint8_t* outPrefixLen,
                     if ((ip & 0xFFFFFF00) == 0xC0A83800) {
                         if (fallbackIp == 0) fallbackIp = ip;
                     } else {
-                        if (outReason) *outReason = "RFC1918 private IP from hostname lookup";
+                        result.ipv4 = ip;
+                        result.prefixLen = 24;
+                        result.reason = "RFC1918 private IP from hostname lookup";
                         printf("[LanTransport] Interface selected: %u.%u.%u.%u (Reason: RFC1918 Hostname Fallback)\n",
                                (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
-                        return ip;
+                        return result;
                     }
                 }
             }
             if (fallbackIp != 0) {
-                if (outReason) *outReason = "Fallback private IP from hostname lookup";
-                return fallbackIp;
+                result.ipv4 = fallbackIp;
+                result.prefixLen = 24;
+                result.reason = "Fallback private IP from hostname lookup";
+                return result;
             }
         }
     }
 
-    if (outPrefixLen) *outPrefixLen = 8;
-    if (outReason) *outReason = "Fallback to localhost loopback (127.0.0.1)";
+    result.ipv4 = 0x7F000001u;
+    result.prefixLen = 8;
+    result.reason = "Fallback to localhost loopback (127.0.0.1)";
     printf("[LanTransport] Interface selected: 127.0.0.1 (Reason: Fallback loopback)\n");
-    return 0x7F000001; // 127.0.0.1 fallback
+    return result;
 }
 
 } // namespace
@@ -263,12 +344,26 @@ std::vector<LanEndpoint> LanTransport::GetKnownPeerEndpoints() const {
 }
 
 void LanTransport::RefreshDiscoveryInterfacesLocked() {
-    uint32_t dummyPrimary = 0;
+    std::vector<refix_vpn::EligibleInterface> ifaces;
     std::vector<refix_vpn::SubnetProbeTarget> newProbes;
-    auto ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes, &dummyPrimary);
+
+    if (m_isAdapterPinned && !m_pinnedAdapterFilter.empty()) {
+        std::vector<refix_vpn::AdapterSelectCandidate> cands =
+            refix_vpn::CollectAdapterSelectCandidates({});
+        bool matched = false;
+        int pinnedIdx = refix_vpn::SelectBestAdapterIndex(cands, m_pinnedAdapterFilter, nullptr, &matched);
+        if (matched && pinnedIdx >= 0) {
+            ifaces = refix_vpn::BuildDiscoveryInterfacesForSelection(cands, pinnedIdx, &newProbes);
+        }
+    } else {
+        uint32_t dummyPrimary = 0;
+        ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes, &dummyPrimary);
+    }
 
     // Preserve cursors on existing subnet targets so scans continue smoothly across refreshes.
     for (auto& np : newProbes) {
+        uint32_t mask = (np.prefixLen >= 1 && np.prefixLen < 32) ? (~0u << (32u - np.prefixLen)) : 0xFFFFFFFFu;
+        LanFirewall::Get().AddAllowedSubnet(np.networkHostOrder & mask, mask);
         for (const auto& old : m_vpnSubnetProbes) {
             if (old.networkHostOrder == np.networkHostOrder && old.prefixLen == np.prefixLen) {
                 np.cursor = old.cursor;
@@ -279,7 +374,7 @@ void LanTransport::RefreshDiscoveryInterfacesLocked() {
 
     std::set<uint32_t> eligibleIfIndices;
     for (const auto& iface : ifaces) {
-        if (iface.isGamingVpn) {
+        if (iface.isGamingVpn || iface.isLayer3TunVpn) {
             eligibleIfIndices.insert(iface.ifIndex);
         }
     }
@@ -295,7 +390,9 @@ void LanTransport::RefreshDiscoveryInterfacesLocked() {
 }
 
 uint32_t ResolveLocalIpv4(std::string* outReason) {
-    return ResolveLocalIpv4Detailed(outReason, nullptr, nullptr);
+    ResolvedAdapterInfo info = ResolveLocalIpv4Detailed();
+    if (outReason) *outReason = std::move(info.reason);
+    return info.ipv4;
 }
 
 constexpr uint16_t REFIX_DEFAULT_DISCOVERY_PORT = 47584;
@@ -347,7 +444,14 @@ bool LanTransport::Start(uint16_t discoveryPort, ILanTransportListener* listener
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
-    m_localDataEndpoint.ipv4 = ResolveLocalIpv4Detailed(nullptr, &m_localPrefixLen, &m_interfaceBroadcasts);
+    ResolvedAdapterInfo resolved = ResolveLocalIpv4Detailed();
+    m_localDataEndpoint.ipv4 = resolved.ipv4;
+    m_localPrefixLen = resolved.prefixLen;
+    m_interfaceBroadcasts = std::move(resolved.interfaceBroadcasts);
+    m_isAdapterPinned = resolved.isPinned;
+    m_pinnedIsWindowsBestRoute = resolved.isWindowsBestRoute;
+    m_pinnedIsL3TunVpn = resolved.isL3TunVpn;
+    m_pinnedAdapterFilter = std::move(resolved.pinnedFilter);
     {
         std::lock_guard<std::mutex> dlock(m_discoveryNetMutex);
         RefreshDiscoveryInterfacesLocked();
@@ -414,7 +518,7 @@ bool LanTransport::Start(uint16_t discoveryPort, ILanTransportListener* listener
         if (m_localDataEndpoint.ipv4 != 0 && m_localDataEndpoint.ipv4 != 0x7F000001u) {
             joinIfs.push_back(m_localDataEndpoint.ipv4);
         }
-        {
+        if (!m_isAdapterPinned) {
             std::lock_guard<std::mutex> dlock(m_discoveryNetMutex);
             for (const auto& iface : m_eligibleInterfaces) {
                 if (iface.ipHostOrder != 0 && iface.ipHostOrder != 0x7F000001u &&
@@ -439,8 +543,8 @@ bool LanTransport::Start(uint16_t discoveryPort, ILanTransportListener* listener
                 mcastErr = WSAGetLastError();
             }
         }
-        if (!m_multicastJoined) {
-            // Fallback attempt to INADDR_ANY
+        if (!m_multicastJoined && !m_isAdapterPinned) {
+            // Fallback attempt to INADDR_ANY (only when adapter is not explicitly pinned)
             mreq.imr_interface.s_addr = htonl(INADDR_ANY);
             if (setsockopt(m_groupSocket, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == 0) {
                 m_multicastJoined = true;
@@ -452,6 +556,14 @@ bool LanTransport::Start(uint16_t discoveryPort, ILanTransportListener* listener
                 m_multicastJoined = false;
                 printf("[LanTransport] Multicast membership FAILED on interface %s (err %d) and INADDR_ANY (err %d). Operating in degraded broadcast-only discovery mode on port %u\n",
                        m_localDataEndpoint.ToIpString().c_str(), mcastErr, fallbackErr, m_discoveryPort);
+            }
+        } else if (!m_multicastJoined && m_isAdapterPinned) {
+            if (m_pinnedIsL3TunVpn) {
+                printf("[LanTransport] Multicast unavailable on pinned L3 VPN adapter %s (err %d); using unicast/peer-probe discovery on port %u\n",
+                       m_localDataEndpoint.ToIpString().c_str(), mcastErr, m_discoveryPort);
+            } else {
+                printf("[LanTransport] Multicast membership failed on pinned adapter %s (err %d); operating in subnet-broadcast discovery mode on port %u\n",
+                       m_localDataEndpoint.ToIpString().c_str(), mcastErr, m_discoveryPort);
             }
         }
     }
@@ -1652,8 +1764,10 @@ bool LanTransport::BroadcastDiscoveryPacket(MsgType type, const void* data, size
                            reinterpret_cast<const char*>(&restoreIf), sizeof(restoreIf));
             }
         }
-        // 2. Limited Broadcast (255.255.255.255)
-        sendToTarget(0xFFFFFFFF);
+        // 2. Limited Broadcast (255.255.255.255) - omit if user pinned a non-default adapter so other NICs aren't leaked
+        if (!m_isAdapterPinned || m_pinnedIsWindowsBestRoute) {
+            sendToTarget(0xFFFFFFFF);
+        }
         // 3. Localhost (127.0.0.1)
         sendToTarget(0x7F000001);
         // 4. Local adapter IP, real subnet broadcast, and secondary eligible interface broadcasts

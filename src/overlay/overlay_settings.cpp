@@ -148,9 +148,8 @@ const Values& Get() {
             g_values.windowHeight = 1080;
         }
         const int customDisp = ReadBool(ini, kSection, L"DisplayCustomized");
-        g_displayCustomized = (g_values.displayMode != DisplayMode::FullscreenWindowed)
-            ? (customDisp != 0)
-            : false;
+        g_displayCustomized = (customDisp == 1) ||
+            (g_values.displayMode != DisplayMode::FullscreenWindowed && customDisp != 0);
 
         const std::wstring gameSec = DisplaySectionForGame();
         if (gameSec != kSection && ReadBool(ini, gameSec.c_str(), L"PerGame") == 1) {
@@ -221,12 +220,15 @@ void ApplyEntitlements() {   // the saved pack is kept; without BLU a members-on
     sound::SetPack(blu::GatePack(Get().soundPack, blu::Active()));
 }
 
-bool ShouldAutoApplyDisplay(HWND gameHwnd) {
+bool ShouldAutoApplyDisplay(HWND gameHwnd, DisplayMode targetMode) {
     if (!gameHwnd || !IsWindow(gameHwnd) || IsHungAppWindow(gameHwnd)) return false;
     // DirectDraw / legacy fixed-resolution titles switch display modes exclusively or blit fixed-size surfaces;
     // stretching or restyling them into borderless fullscreen causes mode-fight flicker or corner rendering.
     if (GetModuleHandleW(L"ddraw.dll") != nullptr) return false;
     const LONG_PTR style = GetWindowLongPtrW(gameHwnd, GWL_STYLE);
+    if (targetMode == DisplayMode::Windowed) {
+        return (style & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_POPUP)) != 0;
+    }
     if ((style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) == 0) return false;
     return true;
 }

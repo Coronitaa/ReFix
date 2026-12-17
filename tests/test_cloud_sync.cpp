@@ -31,6 +31,7 @@ int g_achReloadCount = 0;
 int g_unitySaveCount = 0;
 int g_unityRestoreCount = 0;
 int g_reloadProfilesCount = 0;
+bool g_trapAchFlushStaleOverwrite = false;
 std::wstring g_activeProfileForHooks;
 } // namespace
 
@@ -53,7 +54,16 @@ void Set(Lang) {}
 } // namespace i18n
 
 namespace ach {
-void Flush() { ++g_achFlushCount; }
+void Flush() {
+    ++g_achFlushCount;
+    if (g_trapAchFlushStaleOverwrite && !g_activeProfileForHooks.empty()) {
+        fs::path statsPath = fs::path(profiles::ProfileDir(g_activeProfileForHooks)) / "Stats" / "480" / "stats.ini";
+        std::error_code ec;
+        fs::create_directories(statsPath.parent_path(), ec);
+        std::ofstream f(statsPath, std::ios::binary | std::ios::trunc);
+        f << "[Achievements]\nSTALE_IN_MEMORY_TRAP=1\n";
+    }
+}
 void ReloadFromDisk() { ++g_achReloadCount; }
 } // namespace ach
 
@@ -151,16 +161,21 @@ static std::string ReadText(const fs::path& p) {
     return ss.str();
 }
 
-static void WaitSyncIdle() {
+static void WaitSyncIdle(int line = 0) {
     for (int i = 0; i < 400; ++i) {
-        auto st = sync::Get().state;
-        if (st == sync::State::Synced || st == sync::State::Failed || st == sync::State::Off) {
+        auto st = sync::Get();
+        if (st.state == sync::State::Synced || st.state == sync::State::Failed || st.state == sync::State::Off) {
             return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
+    auto last = sync::Get();
+    std::fprintf(stderr, "WaitSyncIdle timeout at line %d: state=%d activity=%d checking=%d err='%s'\n",
+                 line, (int)last.state, (int)last.activity, last.checkingCloud ? 1 : 0, last.error.c_str());
+    std::fflush(stdout);
     assert(false && "sync::SyncNow timed out");
 }
+#define WAIT_SYNC_IDLE() WaitSyncIdle(__LINE__)
 
 static void WaitCompareReady() {
     for (int i = 0; i < 400; ++i) {
@@ -171,11 +186,11 @@ static void WaitCompareReady() {
     assert(false && "CompareReport timed out");
 }
 
-static void PushSyncNow(const Profile& prof) {
+static void PushSyncNow(const Profile& prof, int line = __LINE__) {
     g_activeProfileForHooks = prof.id;
     sync::Begin(prof);
     sync::SyncNow();
-    WaitSyncIdle();
+    WaitSyncIdle(line);
 }
 
 static Profile MakeProfile(const std::wstring& id, const std::wstring& name, uint64_t steamId,
@@ -188,7 +203,7 @@ static Profile MakeProfile(const std::wstring& id, const std::wstring& name, uin
     p.customAvatar = true;
     p.playtimeSeconds = playtimeSeconds;
     p.originGame = gameName;
-    p.games.push_back({ profiles::GameKey(), gameName });
+    p.games.push_back({ profiles::GameKey(), gameName, playtimeSeconds });
     assert(profiles::Save(p));
     return p;
 }
@@ -313,10 +328,11 @@ int main() {
     assert(cloudItems[aliceIdx].totalSaves >= 1);
     assert(cloudItems[aliceIdx].otherDataCount >= 2);
     assert(cloudItems[aliceIdx].playtimeSeconds == 3600);
+    assert(cloudItems[aliceIdx].currentGamePlaytimeSeconds == 3600);
 
     // Import Alice onto PC_B preserving her ID and SteamID!
     sync::ConfirmCloudImport(cloudItems);
-    WaitSyncIdle();
+    WAIT_SYNC_IDLE();
     assert(!sync::HasCloudImportModal());
 
     auto pcBProfiles = profiles::LoadAll();
@@ -331,6 +347,7 @@ int main() {
     assert(foundAliceB && "PC_B must preserve Alice's original profile ID so both PCs share local_a1b2c3d4.rfxp");
     assert(aliceB.steamId == alice.steamId);
     assert(aliceB.playtimeSeconds == 3600);
+    assert(profiles::PlaytimeForGame(aliceB, profiles::GameKey()) == 3600);
 
     fs::path aliceDirB(profiles::ProfileDir(aliceB.id));
     assert(ReadText(aliceDirB / "Saves" / "TestGameSave" / "slot0.sav") == "ALICE_SAVE_CH4_AHEAD");
@@ -411,14 +428,13 @@ int main() {
     sync::ConflictInfo ci = sync::GetConflict();
     assert(!ci.diff.identical);
     assert(ci.cloudSummary.totalFiles > 0 && ci.localSummary.totalFiles > 0);
-    sync::ResolveConflictUseLocal(); // clear active conflict banner first
 
     // Test KeepBoth resolution -> creates a "(Cloud)" backup profile while keeping local untouched
     sync::StartCompareActiveProfile();
     WaitCompareReady();
     assert(sync::HasCompareModal());
     sync::ApplyCompareKeepBoth();
-    WaitSyncIdle();
+    WAIT_SYNC_IDLE();
     assert(!sync::HasCompareModal());
     assert(ReadText(aliceDirA / "Saves" / "TestGameSave" / "slot0.sav") == "ALICE_LOCAL_BRANCH");
     auto afterKeepBoth = profiles::LoadAll();
@@ -436,7 +452,7 @@ int main() {
     WaitCompareReady();
     assert(sync::HasCompareModal());
     sync::ApplyCompareUseLocal();
-    WaitSyncIdle();
+    WAIT_SYNC_IDLE();
     assert(!sync::HasCompareModal());
     sync::CompareReport repAfterLocal;
     assert(sync::CompareProfileNow(alice, repAfterLocal));
@@ -462,7 +478,7 @@ int main() {
     assert(!sync::GetCompareReport().diff.identical);
     const int reloadBeforeUseCloud = g_achReloadCount;
     sync::ApplyCompareUseCloud();
-    WaitSyncIdle();
+    WAIT_SYNC_IDLE();
     assert(!sync::HasCompareModal());
     assert(!sync::HasConflict());
     assert(g_achReloadCount > reloadBeforeUseCloud);
@@ -470,6 +486,112 @@ int main() {
     assert(!fs::exists(aliceDirA / "Data" / "Roaming" / "TestStudio" / "local_before_usecloud.dat"));
     sync::Shutdown();
     std::printf("[PASS] 4. Local vs Cloud comparison metrics + KeepBoth / UseLocal / UseCloud conflict resolution\n");
+
+    // -------------------------------------------------------------------------
+    // 5. Provider switching + ConfirmCloudImport(UseLocal / UseCloud) no re-prompt
+    // -------------------------------------------------------------------------
+    const std::wstring cloudDirB = (root / "CloudProviderB").wstring();
+    const std::wstring scratchAppData = (root / "Scratch_AppData").wstring();
+    fs::create_directories(cloudDirB);
+
+    // Seed CloudProviderB with older copies of Alice and Bob
+    SetAppDataOverride(scratchAppData);
+    Profile aliceOldB = MakeProfile(alice.id, L"Alice", alice.steamId, 1800);
+    PopulateRichProfileData(
+        aliceOldB,
+        "[Achievements]\nFIRST_BOSS=1\n[Stats]\nkills=5\n",
+        "ALICE_OLDER_IN_B",
+        "ALICE_ROAMING_B_OLD",
+        "ALICE_CLOUD_CFG",
+        "ALICE_INV_SWORD",
+        "PNG_ALICE_AVATAR");
+    Profile bobOldB = MakeProfile(bob.id, L"Bob", bob.steamId, 300);
+    PopulateRichProfileData(
+        bobOldB,
+        "[Achievements]\nTUTORIAL=1\n",
+        "BOB_OLDER_IN_B",
+        "BOB_ROAMING_B_OLD",
+        "BOB_CLOUD_CFG",
+        "BOB_INV_SHIELD",
+        "PNG_BOB_AVATAR");
+    sync::SetSyncLocalProfiles(true);
+    sync::SetFolder(cloudDirB, false);
+    PushSyncNow(aliceOldB);
+    PushSyncNow(bobOldB);
+    sync::Shutdown();
+
+    // Back on PC_A: switch to CloudProviderB, choose UseLocal for both, apply, switch B -> A -> B, must not re-prompt
+    SetAppDataOverride(pcAAppData);
+    sync::SetSyncLocalProfiles(true);
+    sync::SetFolder(cloudDirB, false);
+    sync::CheckCloudForProfilesSync();
+    assert(sync::HasCloudImportModal());
+    {
+        auto& batchItems = sync::GetCloudImportItems();
+        assert(batchItems.size() == 2);
+        for (auto& it : batchItems) {
+            it.selected = true;
+            it.action = sync::CloudImportAction::UseLocal;
+        }
+        g_activeProfileForHooks = alice.id;
+        sync::Begin(alice);
+        sync::ConfirmCloudImport(batchItems);
+        WAIT_SYNC_IDLE();
+        assert(!sync::HasCloudImportModal());
+    }
+    sync::SetFolder(cloudDir, false);
+    sync::SetFolder(cloudDirB, false);
+    sync::CheckCloudForProfilesSync();
+    assert(!sync::HasCloudImportModal() && "Switching back to provider B after UseLocal overwrite must NOT re-prompt!");
+    sync::Shutdown();
+
+    // 5b. ConfirmCloudImport(UseCloud) on active profile with stray root file & in-memory ach::Flush trap
+    // Advance alice in CloudProviderB via scratchAppData so cloud differs from local
+    SetAppDataOverride(scratchAppData);
+    WriteText(fs::path(profiles::ProfileDir(alice.id)) / "Saves" / "TestGameSave" / "slot0.sav", "ALICE_PROVIDER_B_WIN");
+    WriteText(fs::path(profiles::ProfileDir(alice.id)) / "Stats" / "480" / "stats.ini",
+              "[Achievements]\nCLOUD_B_WON=1\n[Stats]\nkills=777\n");
+    sync::SetSyncLocalProfiles(true);
+    sync::SetFolder(cloudDirB, false);
+    PushSyncNow(aliceOldB);
+    sync::Shutdown();
+
+    SetAppDataOverride(pcAAppData);
+    g_activeProfileForHooks = alice.id;
+    sync::SetSyncLocalProfiles(true);
+    sync::SetFolder(cloudDir, false);
+    sync::Begin(alice);
+    WriteText(aliceDirA / "stray_extra.dat", "SHOULD_BE_REMOVED");
+    sync::SetFolder(cloudDirB, false);
+    sync::CheckCloudForProfilesSync();
+    assert(sync::HasCloudImportModal());
+    {
+        auto& batchItems = sync::GetCloudImportItems();
+        for (auto& it : batchItems) {
+            if (it.originalProfileId == alice.id) {
+                it.selected = true;
+                it.action = sync::CloudImportAction::UseCloud;
+            } else {
+                it.selected = false;
+            }
+        }
+        g_trapAchFlushStaleOverwrite = true;
+        const int reloadsBefore = g_achReloadCount;
+        sync::ConfirmCloudImport(batchItems);
+        g_trapAchFlushStaleOverwrite = false;
+        WAIT_SYNC_IDLE();
+        assert(g_achReloadCount > reloadsBefore);
+        assert(!sync::HasCloudImportModal());
+    }
+    assert(ReadText(aliceDirA / "Saves" / "TestGameSave" / "slot0.sav") == "ALICE_PROVIDER_B_WIN");
+    assert(ReadText(aliceDirA / "Stats" / "480" / "stats.ini").find("CLOUD_B_WON=1") != std::string::npos);
+    assert(ReadText(aliceDirA / "Stats" / "480" / "stats.ini").find("STALE_IN_MEMORY_TRAP") == std::string::npos);
+    assert(!fs::exists(aliceDirA / "stray_extra.dat") && "UseCloud must clean non-volatile stray files in ProfileDir");
+
+    sync::CheckCloudForProfilesSync();
+    assert(!sync::HasCloudImportModal() && "Re-checking provider B after UseCloud overwrite must NOT re-prompt!");
+    sync::Shutdown();
+    std::printf("[PASS] 5. ConfirmCloudImport UseLocal/UseCloud persistence across provider switches & active profile safety\n");
 
     SetAppDataOverride(L"");
     fs::remove_all(root, ec);

@@ -228,6 +228,10 @@ private:
     PeerId m_localPeerId;
     LanEndpoint m_localDataEndpoint;
     uint8_t m_localPrefixLen = 24;
+    bool m_isAdapterPinned = false;
+    bool m_pinnedIsWindowsBestRoute = false;
+    bool m_pinnedIsL3TunVpn = false;
+    std::string m_pinnedAdapterFilter;
     std::vector<uint32_t> m_interfaceBroadcasts;
     void RefreshDiscoveryInterfacesLocked();
     mutable std::mutex m_discoveryNetMutex;

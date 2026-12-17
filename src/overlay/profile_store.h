@@ -20,6 +20,7 @@ constexpr size_t kMaxNameChars = 32;
 struct GameUse {
     std::wstring key;                // ExeKey() of the game
     std::wstring name;               // shown in "Import from another game" (window title once known)
+    uint64_t playtimeSeconds = 0;    // accumulated active playtime in this game
 };
 
 struct Profile {
@@ -69,7 +70,8 @@ std::wstring GuestStatsRoot(uint32_t appId);
 std::wstring GuestInventoryRoot(uint32_t appId);
 void CleanupGuestFolders();                      // removes the temporary folders of guests no longer running
 void Touch(Profile& p);                          // lastUsed = now
-void AddPlaytime(const std::wstring& id, uint64_t deltaSeconds);
+void AddPlaytime(const std::wstring& id, uint64_t deltaSeconds, const std::wstring& gameKey = L"");
+uint64_t PlaytimeForGame(const Profile& p, const std::wstring& gameKey);
 
 // This game: key and default name (file name of the exe; the overlay replaces it by the window title).
 std::wstring GameKey();

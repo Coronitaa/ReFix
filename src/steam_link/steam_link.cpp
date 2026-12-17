@@ -64,6 +64,8 @@ std::map<int, ULONGLONG> g_avatarAsked;            // guarded by g_mu
 std::string g_gameName;                            // guarded by g_mu
 std::atomic<State> g_state{ State::Off };
 std::atomic<bool> g_wanted{ false };
+std::atomic<bool> g_accountChangeStopping{ false };
+std::atomic<ULONGLONG> g_onlineSinceMs{ 0 };
 std::atomic<uint32_t> g_appId{ 0 };
 std::atomic<uint32_t> g_bridgeAppId{ 480 };
 std::atomic<bool> g_steamOverlay{ false };
@@ -457,6 +459,7 @@ void OnHostState(proto::Reader& r) {
         std::lock_guard<std::mutex> lock(g_mu);
         g_error.clear();
     }
+    g_onlineSinceMs.store(GetTickCount64(), std::memory_order_release);
     g_state = State::Online;
     PublishPresence();
     if (g_steamOverlay && !GetModuleHandleW(sizeof(void*) == 8 ? L"GameOverlayRenderer64.dll" : L"GameOverlayRenderer.dll"))
@@ -506,6 +509,7 @@ void HandleHost(const uint8_t* buf, size_t n, const std::string& token, const so
         if (r.ok) {
             ReFixLog("[SteamLink] Active Steam account changed (new=%llu); stopping current session",
                      (unsigned long long)newSteamId);
+            g_accountChangeStopping = true;
             g_wanted = false;
             if (auto cb = g_accountChangedCb.load()) {
                 std::thread([cb, newSteamId] { cb(newSteamId); }).detach();
@@ -779,97 +783,149 @@ void LinkThread() {
         g_state = State::Failed;
         return;
     }
-    const std::string token = NewToken();
-    HANDLE host = StartHost(port, token);
-    g_activeHostProc.store(host, std::memory_order_release);
-    const ULONGLONG started = GetTickCount64();
+    constexpr int kMaxAutoRestarts = 3;
+    int consecutiveRestarts = 0;
+    HANDLE host = nullptr;
     HANDLE maskProc = nullptr;
-    uint32_t runningMaskApp = 0;
-    std::string maskToken;
-    bool maskFailed = false;
-    uint32_t failedMaskApp = 0;
     static std::vector<uint8_t> buf(proto::kMaxDatagram + 16);
-    while (host && g_wanted) {
-        const uint32_t bridgeNow = g_bridgeAppId.load() ? g_bridgeAppId.load() : 480;
-        const uint32_t rawMask = g_maskAppId.load();
-        const uint32_t desiredMask = (g_state == State::Online && bridgeNow == 480 && rawMask != 0 && rawMask != 480) ? rawMask : 0;
-        if (desiredMask != failedMaskApp) failedMaskApp = 0;
-        const uint32_t effectiveMask = (desiredMask == failedMaskApp) ? 0 : desiredMask;
 
-        if (effectiveMask != runningMaskApp) {
-            StopMaskHelper(maskProc);
-            runningMaskApp = 0;
-            maskFailed = false;
-            if (effectiveMask != 0) {
-                uint16_t maskPort = 0;
-                if (OpenIpcSock(g_maskIpc, maskPort)) {
-                    maskToken = NewToken();
-                    maskProc = StartHost(maskPort, maskToken, effectiveMask, true);
-                    g_activeMaskProc.store(maskProc, std::memory_order_release);
-                    if (maskProc) {
-                        runningMaskApp = effectiveMask;
-                    } else {
-                        StopMaskHelper(maskProc);
-                        failedMaskApp = effectiveMask;
+    while (g_wanted) {
+        g_hostKnown = false;
+        g_step = 0;
+        g_onlineSinceMs.store(0, std::memory_order_release);
+        g_accountChangeStopping = false;
+        const std::string token = NewToken();
+        host = StartHost(port, token);
+        g_activeHostProc.store(host, std::memory_order_release);
+        if (!host) {
+            g_state = State::Failed;
+            break;
+        }
+        const ULONGLONG started = GetTickCount64();
+        uint32_t runningMaskApp = 0;
+        std::string maskToken;
+        bool maskFailed = false;
+        uint32_t failedMaskApp = 0;
+        bool needsRestart = false;
+
+        while (host && g_wanted) {
+            const uint32_t bridgeNow = g_bridgeAppId.load() ? g_bridgeAppId.load() : 480;
+            const uint32_t rawMask = g_maskAppId.load();
+            const uint32_t desiredMask = (g_state == State::Online && bridgeNow == 480 && rawMask != 0 && rawMask != 480) ? rawMask : 0;
+            if (desiredMask != failedMaskApp) failedMaskApp = 0;
+            const uint32_t effectiveMask = (desiredMask == failedMaskApp) ? 0 : desiredMask;
+
+            if (effectiveMask != runningMaskApp) {
+                StopMaskHelper(maskProc);
+                runningMaskApp = 0;
+                maskFailed = false;
+                if (effectiveMask != 0) {
+                    uint16_t maskPort = 0;
+                    if (OpenIpcSock(g_maskIpc, maskPort)) {
+                        maskToken = NewToken();
+                        maskProc = StartHost(maskPort, maskToken, effectiveMask, true);
+                        g_activeMaskProc.store(maskProc, std::memory_order_release);
+                        if (maskProc) {
+                            runningMaskApp = effectiveMask;
+                        } else {
+                            StopMaskHelper(maskProc);
+                            failedMaskApp = effectiveMask;
+                        }
                     }
                 }
             }
-        }
 
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(g_ipc, &fds);
-        if (g_maskIpc != INVALID_SOCKET) FD_SET(g_maskIpc, &fds);
-        timeval tv{ 0, (long)kPumpIntervalMs * 1000 };
-        if (select(0, &fds, nullptr, nullptr, &tv) > 0) {
-            for (;;) {
-                sockaddr_in from{};
-                int fromLen = sizeof(from);
-                const int n = recvfrom(g_ipc, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fromLen);
-                if (n <= 0) break;
-                HandleHost(buf.data(), (size_t)n, token, from);
-            }
-            if (g_maskIpc != INVALID_SOCKET) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(g_ipc, &fds);
+            if (g_maskIpc != INVALID_SOCKET) FD_SET(g_maskIpc, &fds);
+            timeval tv{ 0, (long)kPumpIntervalMs * 1000 };
+            if (select(0, &fds, nullptr, nullptr, &tv) > 0) {
                 for (;;) {
                     sockaddr_in from{};
                     int fromLen = sizeof(from);
-                    const int n = recvfrom(g_maskIpc, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fromLen);
+                    const int n = recvfrom(g_ipc, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fromLen);
                     if (n <= 0) break;
-                    HandleMaskHost(buf.data(), (size_t)n, maskToken, from, runningMaskApp, maskFailed);
+                    HandleHost(buf.data(), (size_t)n, token, from);
+                }
+                if (g_maskIpc != INVALID_SOCKET) {
+                    for (;;) {
+                        sockaddr_in from{};
+                        int fromLen = sizeof(from);
+                        const int n = recvfrom(g_maskIpc, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fromLen);
+                        if (n <= 0) break;
+                        HandleMaskHost(buf.data(), (size_t)n, maskToken, from, runningMaskApp, maskFailed);
+                    }
                 }
             }
+            if (maskProc && (maskFailed || WaitForSingleObject(maskProc, 0) != WAIT_TIMEOUT)) {
+                failedMaskApp = runningMaskApp;
+                StopMaskHelper(maskProc);
+                runningMaskApp = 0;
+            }
+            FlushStatQueue(runningMaskApp);
+            PumpBridges();
+            if (g_state == State::Failed) break;
+            if (WaitForSingleObject(host, 0) != WAIT_TIMEOUT) {
+                DWORD exitCode = 0;
+                GetExitCodeProcess(host, &exitCode);
+                const ULONGLONG now = GetTickCount64();
+                const ULONGLONG onlineSince = g_onlineSinceMs.load(std::memory_order_acquire);
+                if (onlineSince != 0 && now >= onlineSince && (now - onlineSince) >= 60000) {
+                    consecutiveRestarts = 0;
+                }
+                ReFixLog("[SteamLink] The Steam helper stopped unexpectedly (exit=0x%08lX, wanted=%d, acctStop=%d, restarts=%d)",
+                         (unsigned long)exitCode, g_wanted ? 1 : 0, g_accountChangeStopping ? 1 : 0, consecutiveRestarts);
+                if (g_wanted && !g_accountChangeStopping && consecutiveRestarts < kMaxAutoRestarts) {
+                    ++consecutiveRestarts;
+                    needsRestart = true;
+                } else {
+                    SetError("The Steam helper stopped");
+                    g_state = State::Failed;
+                }
+                break;
+            }
+            if (!g_hostKnown && GetTickCount64() - started > kHelloTimeoutMs) {
+                ReFixLog("[SteamLink] The Steam helper did not answer within %u ms", (unsigned)kHelloTimeoutMs);
+                SetError("The Steam helper did not answer");
+                g_state = State::Failed;
+                break;
+            }
         }
-        if (maskProc && (maskFailed || WaitForSingleObject(maskProc, 0) != WAIT_TIMEOUT)) {
-            failedMaskApp = runningMaskApp;
-            StopMaskHelper(maskProc);
-            runningMaskApp = 0;
+
+        g_activeMaskProc.store(nullptr, std::memory_order_release);
+        StopMaskHelper(maskProc);
+        g_activeHostProc.store(nullptr, std::memory_order_release);
+        if (host) {
+            if (!needsRestart) {
+                ToHost(proto::Writer(proto::kQuit));
+                if (WaitForSingleObject(host, kQuitWaitMs) != WAIT_OBJECT_0) TerminateProcess(host, 0);
+            }
+            CloseHandle(host);
+            host = nullptr;
         }
-        FlushStatQueue(runningMaskApp);
-        PumpBridges();
-        if (g_state == State::Failed) break;
-        if (WaitForSingleObject(host, 0) != WAIT_TIMEOUT) {
-            SetError("The Steam helper stopped");
-            g_state = State::Failed;
-            break;
+        if (needsRestart && g_wanted) {
+            g_hostKnown = false;
+            g_step = 0;
+            g_state = State::Starting;
+            {
+                std::lock_guard<std::mutex> lock(g_mu);
+                g_error.clear();
+            }
+            const DWORD backoffMs = 1500u << (consecutiveRestarts - 1);   // 1.5s, 3.0s, 6.0s
+            ReFixLog("[SteamLink] Auto-restarting Steam helper (attempt %d/%d) in %u ms",
+                     consecutiveRestarts, kMaxAutoRestarts, (unsigned)backoffMs);
+            for (DWORD elapsed = 0; elapsed < backoffMs && g_wanted; elapsed += 100) {
+                Sleep(100);
+            }
+            continue;
         }
-        if (!g_hostKnown && GetTickCount64() - started > kHelloTimeoutMs) {
-            SetError("The Steam helper did not answer");
-            g_state = State::Failed;
-            break;
-        }
+        break;
     }
-    g_activeMaskProc.store(nullptr, std::memory_order_release);
-    StopMaskHelper(maskProc);
+
     {
         std::lock_guard<std::mutex> lock(g_statMu);
         g_statQueue.clear();
-    }
-    // Off or failed: the helper signs out of Steam and exits, so Steam stops showing Spacewar.
-    g_activeHostProc.store(nullptr, std::memory_order_release);
-    if (host) {
-        ToHost(proto::Writer(proto::kQuit));
-        if (WaitForSingleObject(host, kQuitWaitMs) != WAIT_OBJECT_0) TerminateProcess(host, 0);
-        CloseHandle(host);
     }
     CloseBridges();
     if (auto cb = g_sockCb.load()) cb((uintptr_t)g_ipc, false);
@@ -888,7 +944,6 @@ void LinkThread() {
         for (auto& [id, w] : g_authWaiters) w.done = true;
     }
     g_authCv.notify_all();
-    if (!host) g_state = State::Failed;
     if (!g_wanted) g_state = State::Off;
     else if (g_state != State::Failed) g_state = State::Failed;
     ReFixLog("[SteamLink] %s", g_state == State::Off ? "Off" : "Stopped (failed)");

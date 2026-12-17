@@ -70,6 +70,9 @@ private:
     Handler           m_handler;
     Endpoint          m_local;
     uint8_t           m_localPrefixLen = 24;
+    bool              m_isAdapterPinned = false;
+    bool              m_pinnedIsWindowsBestRoute = false;
+    std::string       m_pinnedAdapterFilter;
     uint32_t          m_groupAddr = 0;
     uint16_t          m_groupPort = 0;
     std::vector<Endpoint> m_extraBroadcasts;

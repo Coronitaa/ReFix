@@ -196,6 +196,32 @@ void TextColored(ImU32 col, const char* text);
 // Child window drawn as a Card at screen `pos`; the content area is inset by `padding` (unscaled px).
 void BeginCard(const char* id, ImVec2 pos, ImVec2 size, float padding = 20.0f);
 void EndCard();
+struct ModalAnim {
+    static constexpr float kEnterMs = 155.0f;
+    static constexpr float kExitMs = 125.0f;
+    bool open = false;
+    bool closing = false;
+    float progress = 0.0f;
+    uint64_t lastMs = 0;
+
+    void Open();
+    void BeginExit();
+    void Reset() {
+        open = false;
+        closing = false;
+        progress = 0.0f;
+        lastMs = 0;
+    }
+    // Advances enter/exit progress. Returns true on the frame exit animation completes.
+    bool Step(uint64_t now);
+    float Ease() const;
+    float Alpha() const { return 0.15f + 0.85f * Ease(); }
+    float SlideY() const { return (1.0f - Ease()) * S(14.0f); }
+    bool Animating() const { return open && ((closing && progress > 0.0f) || (!closing && progress < 1.0f)); }
+};
+ModalAnim& AnimFor(const char* id);
+bool AnyModalAnimating();
+
 bool BeginCenteredModal(const char* id, float width);
 // Small upper-case muted heading, with an optional count ("FAVORITOS Â· 2").
 void SectionLabel(const char* text, int count = -1);

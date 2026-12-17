@@ -26,8 +26,18 @@ enum class State {
     Failed,
 };
 
+enum class Activity {
+    Idle,
+    Switching,
+    CheckingCloud,
+    Downloading,
+    Uploading,
+};
+
 struct Status {
     State state = State::Off;
+    Activity activity = Activity::Idle;
+    bool checkingCloud = false;
     std::string error;            // UTF-8, English (overlay translates the known ones)
     uint64_t lastSync = 0;        // FILETIME of the last good sync on this PC
     std::wstring destination;     // shown to the player
@@ -52,6 +62,7 @@ struct DataSnapshotSummary {
     uint64_t totalBytes = 0;
     uint64_t savedAt = 0;         // FILETIME ticks (0 when unknown)
     uint64_t playtimeSeconds = 0;
+    uint64_t currentGamePlaytimeSeconds = 0;
     int totalFiles = 0;
     int totalSaves = 0;
     int currentGameSaves = 0;
@@ -147,6 +158,9 @@ struct CloudProfileItem {
     std::string remoteTag;
     uint64_t totalBytes = 0;
     uint64_t playtimeSeconds = 0;
+    uint64_t currentGamePlaytimeSeconds = 0;
+    uint64_t localPlaytimeSeconds = 0;
+    uint64_t localCurrentGamePlaytimeSeconds = 0;
     int totalSaves = 0;
     int currentGameSaves = 0;
     int totalAchievements = 0;
@@ -168,6 +182,7 @@ void ConfirmCloudImport(const std::vector<CloudProfileItem>& items);
 void DismissCloudImport();
 void CheckCloudForProfiles();
 void CheckCloudForProfilesSync();
+bool IsCheckingCloud();
 
 struct CloudFolder {
     std::wstring label;           // "OneDrive", "Google Drive", "Dropbox"

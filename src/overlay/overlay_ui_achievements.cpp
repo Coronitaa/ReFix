@@ -119,10 +119,48 @@ std::string Title(const ach::Entry& e) {
     return e.def.name[ach::kEnglish].empty() ? e.def.api : e.def.name[ach::kEnglish];
 }
 
+std::string NormalizeAchDesc(std::string s, bool singleLine) {
+    std::string out;
+    out.reserve(s.size());
+    bool lastSpace = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '\r') {
+            if (i + 1 < s.size() && s[i + 1] == '\n') continue;
+            c = '\n';
+        }
+        if (c == '\n') {
+            if (singleLine) {
+                if (!out.empty() && !lastSpace) {
+                    out.push_back(' ');
+                    lastSpace = true;
+                }
+            } else {
+                out.push_back('\n');
+                lastSpace = false;
+            }
+            continue;
+        }
+        if (singleLine && (c == ' ' || c == '\t')) {
+            if (!out.empty() && !lastSpace) {
+                out.push_back(' ');
+                lastSpace = true;
+            }
+            continue;
+        }
+        out.push_back(c);
+        lastSpace = (c == ' ');
+    }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\n' || out.back() == '\t')) {
+        out.pop_back();
+    }
+    return out;
+}
+
 std::string Description(const ach::Entry& e) {
     if (Concealed(e)) return i18n::T("Keep playing to reveal it.", "Sigue jugando para descubrirlo.");
     const std::string& local = e.def.desc[Lang()];
-    return local.empty() ? e.def.desc[ach::kEnglish] : local;
+    return NormalizeAchDesc(local.empty() ? e.def.desc[ach::kEnglish] : local, false);
 }
 
 // Progress the game reported, or none.
@@ -338,7 +376,7 @@ void App::DrawAchievementToast(ImDrawList* dl, const Toast& t, ImVec2 p0, ImVec2
     y += f.strong->FontSize + lineGap;
     if (unlocked) {
         std::string line = RarityText(pct);
-        if (line.empty()) line = Description(e);
+        if (line.empty()) line = NormalizeAchDesc(Description(e), true);
         else line += i18n::T(" of players", " de los jugadores");
         Text(dl, f.caption, ImVec2(tx, y), ui::Fade(tiered ? rarity.col : ui::color::Muted, a), Fit(f.caption, line, tw));
     } else {
@@ -494,23 +532,49 @@ void App::DrawAchievementsCard(ImVec2 pos, ImVec2 size) {
 }
 
 void App::DrawAchievementsModal(ImVec2 viewport) {
+    ui::ModalAnim& anim = ui::AnimFor("##achall");
     if (achModalRequested_) {
         achModalRequested_ = false;
         achModalOpen_ = true;
         achModalOpenedAt_ = GetTickCount64();
+        anim.Reset();
+        anim.Open();
     }
-    if (!achModalOpen_) return;
+    if (!achModalOpen_) {
+        anim.Reset();
+        return;
+    }
     if (!ImGui::IsPopupOpen("##achall")) {
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) return;
         ImGui::OpenPopup("##achall");
     }
+    if (anim.Step(GetTickCount64())) {
+        if (ImGui::IsPopupOpen("##achall")) {
+            const ImVec2 size(std::min(ui::S(kModalMaxWidth), viewport.x - 2 * ui::S(kModalMarginX)),
+                              viewport.y - 2 * ui::S(kModalMarginY));
+            ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(size);
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+            const bool open = ImGui::BeginPopupModal("##achall", nullptr,
+                                                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PopStyleVar();
+            if (open) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+        }
+        anim.Reset();
+        achModalOpen_ = false;
+        return;
+    }
+    if (anim.Animating()) host::Wake();
     const ImVec2 size(std::min(ui::S(kModalMaxWidth), viewport.x - 2 * ui::S(kModalMarginX)),
                       viewport.y - 2 * ui::S(kModalMarginY));
-    const float intro = EaseOutCubic((float)(GetTickCount64() - achModalOpenedAt_) / kModalFadeMs);
-    ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f + (1 - intro) * ui::S(18)), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    const float intro = anim.Ease();
+    ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f + anim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(intro);
-    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.2f + 0.8f * intro);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim.Alpha());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(14));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::PanelModal);
@@ -520,8 +584,11 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
     ImGui::PopStyleVar(3);
     if (!open) {
         achModalOpen_ = false;
+        anim.Reset();
         return;
     }
+    const bool disabledForExit = anim.closing;
+    if (disabledForExit) ImGui::BeginDisabled();
     ui::WindowDecor();
     const float grow = EaseOutCubic((float)(GetTickCount64() - achModalOpenedAt_) / 1000.0f / kBarGrowSec);
 
@@ -558,8 +625,10 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
     ImGui::BeginChild("##achlist", ImVec2(0, 0), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     dl = ImGui::GetWindowDrawList();
     const float w = ImGui::GetContentRegionAvail().x - ui::S(4);
-    const float h = ui::S(kModalRowHeight);
+    const float minRowH = ui::S(kModalRowHeight);
     const float icon = ui::S(kModalIcon);
+    const float topPad = ui::S(12);
+    const float bottomPad = ui::S(12);
     int group = -1;
     for (const ach::Entry* e : Ordered(achievements_)) {
         const int g = e->unlocked ? 0 : 1;
@@ -570,6 +639,23 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
             for (const ach::Entry& x : achievements_) n += (x.unlocked ? 0 : 1) == g ? 1 : 0;
             ui::SectionLabel(g == 0 ? i18n::T("Unlocked", "Desbloqueados") : i18n::T("Locked", "Bloqueados"), n);
         }
+
+        const std::string desc = Description(*e);
+        const float txOffset = ui::S(12) + icon + ui::S(16);
+        const float rightOffset = ui::S(16);
+        const float descWrapW = std::max(ui::S(80), w - txOffset - rightOffset);
+        const ImVec2 descSize = desc.empty()
+            ? ImVec2(0.0f, 0.0f)
+            : f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, descWrapW, desc.c_str());
+        const bool hasProgressBar = !e->unlocked && HasProgress(*e);
+        const bool hasProgressZero = !e->unlocked && !hasProgressBar && e->def.maxProgress > 0;
+        const bool hasFooter = e->unlocked || hasProgressBar || hasProgressZero;
+        const float footerH = hasFooter ? f.caption->FontSize : 0.0f;
+        const float contentH = f.strong->FontSize
+            + (desc.empty() ? 0.0f : ui::S(4) + descSize.y)
+            + (hasFooter ? ui::S(6) + footerH : 0.0f);
+        const float h = std::max(minRowH, topPad + contentH + bottomPad);
+
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const ImVec2 p1(p0.x + w, p0.y + h);
         ImGui::PushID(e->def.api.c_str());
@@ -579,34 +665,36 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
         ui::DrawElement(dl, p0, p1, hover ? ui::color::RowHover : ui::color::Row, ui::S(12));
         Icon(dl, AchievementIcon(*e), ImVec2(p0.x + ui::S(12), p0.y + (h - icon) * 0.5f), icon, !e->unlocked, 1.0f);
 
-        const float tx = p0.x + ui::S(12) + icon + ui::S(16);
-        float right = p1.x - ui::S(16);
-        const float midY = p0.y + h * 0.5f;
-        const float chipW = Chip(dl, right, p0.y + ui::S(22), e->def.percent);
+        const float tx = p0.x + txOffset;
+        const float right = p1.x - rightOffset;
+        float y = p0.y + (h - contentH) * 0.5f;
+        const float chipW = Chip(dl, right, y + f.strong->FontSize * 0.5f, e->def.percent);
         const float textRight = right - (chipW > 0 ? chipW + ui::S(12) : 0);
-        const float lines = f.strong->FontSize + f.caption->FontSize * 2 + ui::S(8);
-        float y = midY - lines * 0.5f;
-        Text(dl, f.strong, ImVec2(tx, y), e->unlocked ? ui::color::Text : ui::Fade(ui::color::Text, 0.8f), Fit(f.strong, Title(*e), textRight - tx));
-        y += f.strong->FontSize + ui::S(4);
-        const std::string desc = Description(*e);
-        Text(dl, f.caption, ImVec2(tx, y), ui::color::Muted, Fit(f.caption, desc, right - tx));
-        if (hover && TextWidth(f.caption, desc) > right - tx) ui::Tooltip(desc.c_str());
-        y += f.caption->FontSize + ui::S(4);
-        if (e->unlocked) {
-            const std::string when = std::string(ui::icon::Check) + "  " + i18n::T("Unlocked ", "Desbloqueado el ") + FormatDate(e->unlockTime);
-            Text(dl, f.caption, ImVec2(tx, y), ui::color::Accent, Fit(f.caption, when, right - tx));
-        } else if (HasProgress(*e)) {
-            char count[48];
-            snprintf(count, sizeof(count), "%u / %u", e->progress, e->progressMax);
-            const float cw = TextWidth(f.caption, count);
-            const float by = y + f.caption->FontSize * 0.5f;
-            const float barRight = std::min(right - cw - ui::S(12), tx + ui::S(360));
-            Bar(dl, ImVec2(tx, by - ui::S(3)), ImVec2(barRight, by + ui::S(3)), grow * Fraction(*e), ui::color::Accent);
-            Text(dl, f.caption, ImVec2(barRight + ui::S(12), y), ui::color::Muted, count);
-        } else if (e->def.maxProgress > 0) {
-            char count[64];
-            snprintf(count, sizeof(count), i18n::T("Progress: 0 / %d", "Progreso: 0 / %d"), e->def.maxProgress);
-            Text(dl, f.caption, ImVec2(tx, y), ui::color::Muted, count);
+        Text(dl, f.strong, ImVec2(tx, y), e->unlocked ? ui::color::Text : ui::Fade(ui::color::Text, 0.85f), Fit(f.strong, Title(*e), textRight - tx));
+        y += f.strong->FontSize;
+        if (!desc.empty()) {
+            y += ui::S(4);
+            dl->AddText(f.caption, f.caption->FontSize, ImVec2(tx, y), ui::color::Muted, desc.c_str(), nullptr, descWrapW);
+            y += descSize.y;
+        }
+        if (hasFooter) {
+            y += ui::S(6);
+            if (e->unlocked) {
+                const std::string when = std::string(ui::icon::Check) + "  " + i18n::T("Unlocked ", "Desbloqueado el ") + FormatDate(e->unlockTime);
+                Text(dl, f.caption, ImVec2(tx, y), ui::color::Accent, Fit(f.caption, when, right - tx));
+            } else if (hasProgressBar) {
+                char count[48];
+                snprintf(count, sizeof(count), "%u / %u", e->progress, e->progressMax);
+                const float cw = TextWidth(f.caption, count);
+                const float by = y + f.caption->FontSize * 0.5f;
+                const float barRight = std::min(right - cw - ui::S(12), tx + ui::S(360));
+                Bar(dl, ImVec2(tx, by - ui::S(3)), ImVec2(barRight, by + ui::S(3)), grow * Fraction(*e), ui::color::Accent);
+                Text(dl, f.caption, ImVec2(barRight + ui::S(12), y), ui::color::Muted, count);
+            } else if (hasProgressZero) {
+                char count[64];
+                snprintf(count, sizeof(count), i18n::T("Progress: 0 / %d", "Progreso: 0 / %d"), e->def.maxProgress);
+                Text(dl, f.caption, ImVec2(tx, y), ui::color::Muted, count);
+            }
         }
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + ui::S(kRowGap)));
         ImGui::Dummy(ImVec2(0, 0));
@@ -619,9 +707,10 @@ void App::DrawAchievementsModal(ImVec2 viewport) {
     ImGui::EndChild();
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) close = true;
-    if (close) {
-        achModalOpen_ = false;
-        ImGui::CloseCurrentPopup();
+    if (disabledForExit) {
+        ImGui::EndDisabled();
+    } else if (close) {
+        anim.BeginExit();
     }
     ImGui::EndPopup();
 }

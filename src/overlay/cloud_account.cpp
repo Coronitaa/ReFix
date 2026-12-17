@@ -473,7 +473,10 @@ public:
     }
     bool Write(const std::wstring& file, const std::vector<uint8_t>& data) override {
         std::string id;
-        if (!Find(file, id)) return false;
+        if (!Find(file, id)) {
+            ReFixLog("[Cloud] Google Drive find failed before writing %s", ToUtf8(file).c_str());
+            return false;
+        }
         // Resumable session: one PUT carries the whole package, whatever its size.
         Resp r;
         const std::wstring hdr = L"Content-Type: application/json; charset=UTF-8\r\nX-Upload-Content-Type: application/octet-stream\r\n";
@@ -481,10 +484,18 @@ public:
             ? Call(L"POST", L"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable", hdr,
                    "{\"name\":\"" + JsonEscape(ToUtf8(file)) + "\",\"parents\":[\"appDataFolder\"]}", r)
             : Call(L"PATCH", L"https://www.googleapis.com/upload/drive/v3/files/" + FromUtf8(id) + L"?uploadType=resumable", hdr, "{}", r);
-        if (!started || r.status != 200 || r.location.empty()) return false;
+        if (!started || r.status != 200 || r.location.empty()) {
+            ReFixLog("[Cloud] Google Drive upload session failed for %s (started=%d, HTTP %lu)",
+                     ToUtf8(file).c_str(), started ? 1 : 0, r.status);
+            return false;
+        }
         Resp put;
-        return Http(L"PUT", r.location, L"Content-Type: application/octet-stream\r\n", data.data(), data.size(), put) &&
-               (put.status == 200 || put.status == 201);
+        const bool putOk = Http(L"PUT", r.location, L"Content-Type: application/octet-stream\r\n", data.data(), data.size(), put) &&
+                           (put.status == 200 || put.status == 201);
+        if (!putOk) {
+            ReFixLog("[Cloud] Google Drive PUT failed for %s (HTTP %lu)", ToUtf8(file).c_str(), put.status);
+        }
+        return putOk;
     }
 
     std::vector<std::wstring> ListFiles() override {
@@ -584,17 +595,28 @@ public:
     bool Write(const std::wstring& file, const std::vector<uint8_t>& data) override {
         Resp r;
         if (!Call(L"POST", Item(file) + L"/createUploadSession", L"Content-Type: application/json\r\n",
-                  "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}", r) || r.status != 200) return false;
+                  "{\"item\":{\"@microsoft.graph.conflictBehavior\":\"replace\"}}", r) || r.status != 200) {
+            ReFixLog("[Cloud] OneDrive createUploadSession failed for %s (HTTP %lu)", ToUtf8(file).c_str(), r.status);
+            return false;
+        }
         const std::wstring url = FromUtf8(json::Parse(r.body).Str("uploadUrl"));
-        if (url.empty()) return false;
-        if (data.empty()) return false;
+        if (url.empty()) {
+            ReFixLog("[Cloud] OneDrive createUploadSession returned empty uploadUrl for %s", ToUtf8(file).c_str());
+            return false;
+        }
+        if (data.empty()) {
+            ReFixLog("[Cloud] OneDrive upload aborted for %s (empty payload)", ToUtf8(file).c_str());
+            return false;
+        }
         for (size_t at = 0; at < data.size(); at += kChunk) {   // the upload URL is pre-signed: no token
             const size_t n = std::min(kChunk, data.size() - at);
             const std::wstring range = L"Content-Range: bytes " + std::to_wstring(at) + L"-" + std::to_wstring(at + n - 1) +
                                        L"/" + std::to_wstring(data.size()) + L"\r\n";
             Resp put;
-            if (!Http(L"PUT", url, range, data.data() + at, n, put) || (put.status != 202 && put.status != 200 && put.status != 201))
+            if (!Http(L"PUT", url, range, data.data() + at, n, put) || (put.status != 202 && put.status != 200 && put.status != 201)) {
+                ReFixLog("[Cloud] OneDrive chunk PUT failed for %s at offset %zu (HTTP %lu)", ToUtf8(file).c_str(), at, put.status);
                 return false;
+            }
         }
         return true;
     }

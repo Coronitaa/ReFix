@@ -234,6 +234,29 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     Assert-True ($ini6 -match "BlockSteamOverlay\s*=\s*true") "Case 6 ReFix.ini must block Steam overlay in ReFix LAN"
     Write-Output "[PASS] Case 6: ReFix LAN (lanoffline) deploy without Steam helpers & InternetAccess=allow"
 
+    # ------------------------------------------------------------------
+    # Case 7: NetworkAdapter pinning via deploy_helper & select_adapter syntax
+    # ------------------------------------------------------------------
+    $selectAdapterScript = Join-Path $binDir "select_adapter.ps1"
+    Assert-True (Test-Path -LiteralPath $selectAdapterScript) "Case 7 select_adapter.ps1 must exist"
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($selectAdapterScript, [ref]$null, [ref]$parseErrors)
+    Assert-True ($parseErrors.Count -eq 0) "Case 7 select_adapter.ps1 syntax error"
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c6 -BinDir $binDir -ExeDir $c6 `
+        -OnlineMode "lanoffline" -OverlayMode "refix" -GameName "TestLanOnly" -RealAppId "1478500" -MaskAppId "1478500" -PortableRuntime "N" -NetworkAdapter "wg0" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 7 deploy_helper with -NetworkAdapter exited with $LASTEXITCODE"
+    $ini7 = Get-Content (Join-Path $c6 "ReFix.ini") -Raw
+    Assert-True ($ini7 -match "NetworkAdapter\s*=\s*wg0") "Case 7 ReFix.ini must contain NetworkAdapter = wg0"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c6 -BinDir $binDir -ExeDir $c6 `
+        -OnlineMode "lanoffline" -OverlayMode "refix" -GameName "TestLanOnly" -RealAppId "1478500" -MaskAppId "1478500" -PortableRuntime "N" -NetworkAdapter "__AUTO__" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 7 deploy_helper with __AUTO__ exited with $LASTEXITCODE"
+    $ini7Auto = Get-Content (Join-Path $c6 "ReFix.ini") -Raw
+    Assert-True ($ini7Auto -notmatch "NetworkAdapter\s*=\s*wg0") "Case 7 __AUTO__ must clear NetworkAdapter"
+    Write-Output "[PASS] Case 7: NetworkAdapter pinning, __AUTO__ clear, and select_adapter.ps1 syntax"
+
     Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {

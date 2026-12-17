@@ -369,7 +369,14 @@ void DrawSyncSummaryCard(const char* id, const char* title, const char* iconGlyp
 
     line(T("Stats & data:", "Stats y datos:"), std::to_string(sum.otherDataCount),
          sum.otherDataCount > 0 ? ui::color::Text : ui::color::Muted);
-    line(T("Playtime:", "Tiempo:"), FormatSyncPlaytime(sum.playtimeSeconds));
+    std::string ptVal;
+    if (sum.currentGamePlaytimeSeconds > 0) {
+        ptVal = FormatSyncPlaytime(sum.currentGamePlaytimeSeconds) + " (" + FormatSyncPlaytime(sum.playtimeSeconds) + " total)";
+        line(T("Playtime (game / total):", "Tiempo (juego / total):"), ptVal);
+    } else {
+        ptVal = FormatSyncPlaytime(sum.playtimeSeconds);
+        line(T("Playtime (profile total):", "Tiempo (total del perfil):"), ptVal);
+    }
     line(T("Files / size:", "Archivos / tamaño:"),
          std::to_string(sum.totalFiles) + " · " + FormatSyncBytes(sum.totalBytes));
 

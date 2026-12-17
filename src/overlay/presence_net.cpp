@@ -136,25 +136,6 @@ void SendTo(SOCKET s, uint32_t ip, uint16_t port, const std::vector<uint8_t>& da
 }
 
 void RefreshBroadcasts() {
-    std::vector<uint32_t> out = { 0xFFFFFFFFu, 0x7F000001u };
-    std::vector<refix_vpn::SubnetProbeTarget> newProbes;
-    auto ifaces = refix_vpn::EnumerateEligibleIpv4Interfaces(&newProbes);
-    std::set<uint32_t> vpnIfIndices;
-    for (const auto& iface : ifaces) {
-        if (iface.broadcastHostOrder != 0 && iface.broadcastHostOrder != 0xFFFFFFFFu) {
-            if (std::find(out.begin(), out.end(), iface.broadcastHostOrder) == out.end()) {
-                out.push_back(iface.broadcastHostOrder);
-            }
-        }
-        if (iface.isGamingVpn) {
-            vpnIfIndices.insert(iface.ifIndex);
-        }
-    }
-    std::set<uint32_t> localIps = refix_vpn::CollectLocalIpv4Set();
-    std::vector<uint32_t> directPeers = vpnIfIndices.empty()
-        ? std::vector<uint32_t>{}
-        : refix_vpn::CollectVpnPeerCandidates(localIps, vpnIfIndices);
-
     std::vector<std::string> iniPaths;
     HMODULE hm = nullptr;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -177,16 +158,75 @@ void RefreshBroadcasts() {
         iniPaths.push_back(ed + "..\\..\\..\\ReFix.ini");
     }
 
-    char customBuf[512] = {};
-    for (const auto& cand : iniPaths) {
-        if (GetFileAttributesA(cand.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        GetPrivateProfileStringA("Network", "CustomBroadcasts", "", customBuf, sizeof(customBuf), cand.c_str());
-        if (!customBuf[0]) {
-            GetPrivateProfileStringA("Unreal.Networking", "CustomBroadcasts", "", customBuf, sizeof(customBuf), cand.c_str());
+    auto readIniKey = [&](const char* key, const char* fallbackSection) -> std::string {
+        char val[512] = {};
+        for (const auto& cand : iniPaths) {
+            if (GetFileAttributesA(cand.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            GetPrivateProfileStringA("Network", key, "", val, sizeof(val), cand.c_str());
+            if (!val[0] && fallbackSection) {
+                GetPrivateProfileStringA(fallbackSection, key, "", val, sizeof(val), cand.c_str());
+            }
+            if (val[0]) {
+                return refix_vpn::TrimAsciiStr(val);
+            }
         }
-        if (customBuf[0]) break;
+        return {};
+    };
+
+    std::string explicitStr;
+    for (const char* envName : { "REFIX_LOCAL_IP", "REFIX_LAN_INTERFACE_IP", "REFIX_BIND_IP", "REFIX_NETWORK_LOCALIP", "REFIX_NETWORK_ADAPTER" }) {
+        char envBuf[256] = {};
+        DWORD n = GetEnvironmentVariableA(envName, envBuf, sizeof(envBuf));
+        if (n > 0 && n < sizeof(envBuf)) {
+            std::string t = refix_vpn::TrimAsciiStr(std::string(envBuf, n));
+            if (!t.empty()) { explicitStr = t; break; }
+        }
     }
-    if (customBuf[0]) {
+    if (explicitStr.empty()) explicitStr = readIniKey("LocalIP", nullptr);
+    if (explicitStr.empty()) explicitStr = readIniKey("NetworkAdapter", nullptr);
+    if (explicitStr.empty()) explicitStr = refix_vpn::ReadGlobalPreferredAdapter();
+
+    std::vector<refix_vpn::AdapterSelectCandidate> candidates =
+        refix_vpn::CollectAdapterSelectCandidates({});
+    bool matchedExplicit = false;
+    int pinnedIdx = -1;
+    if (!explicitStr.empty() && !candidates.empty()) {
+        int selIdx = refix_vpn::SelectBestAdapterIndex(candidates, explicitStr, nullptr, &matchedExplicit);
+        if (matchedExplicit && selIdx >= 0) {
+            pinnedIdx = selIdx;
+        }
+    }
+
+    std::vector<refix_vpn::SubnetProbeTarget> newProbes;
+    std::vector<refix_vpn::EligibleInterface> ifaces =
+        refix_vpn::BuildDiscoveryInterfacesForSelection(candidates, pinnedIdx, &newProbes);
+
+    std::vector<uint32_t> out;
+    if (pinnedIdx < 0 || candidates[pinnedIdx].isWindowsBestRoute) {
+        out.push_back(0xFFFFFFFFu);
+    }
+    out.push_back(0x7F000001u);
+
+    std::set<uint32_t> vpnIfIndices;
+    for (const auto& iface : ifaces) {
+        if (iface.broadcastHostOrder != 0 && iface.broadcastHostOrder != 0xFFFFFFFFu) {
+            if (std::find(out.begin(), out.end(), iface.broadcastHostOrder) == out.end()) {
+                out.push_back(iface.broadcastHostOrder);
+            }
+        }
+        if (iface.isGamingVpn || iface.isLayer3TunVpn) {
+            vpnIfIndices.insert(iface.ifIndex);
+        }
+    }
+    std::set<uint32_t> localIps = refix_vpn::CollectLocalIpv4Set();
+    std::vector<uint32_t> directPeers = vpnIfIndices.empty()
+        ? std::vector<uint32_t>{}
+        : refix_vpn::CollectVpnPeerCandidates(localIps, vpnIfIndices);
+
+    std::string customRaw = readIniKey("CustomBroadcasts", "Unreal.Networking");
+    if (!customRaw.empty()) {
+        char customBuf[512] = {};
+        snprintf(customBuf, sizeof(customBuf), "%s", customRaw.c_str());
         char* ctx = nullptr;
         char* token = strtok_s(customBuf, ",; ", &ctx);
         while (token) {

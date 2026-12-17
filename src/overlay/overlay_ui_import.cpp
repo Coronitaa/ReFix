@@ -456,13 +456,53 @@ std::string FormatSavedTime(uint64_t ticks) {
 }
 
 void App::DrawCloudImportModal() {
-    if (sync::HasConflict() || sync::HasCompareModal() || !sync::HasCloudImportModal()) return;
     auto& items = sync::GetCloudImportItems();
-    if (items.empty()) return;
+    const bool activeData = !sync::HasConflict() && !sync::HasCompareModal() && sync::HasCloudImportModal() && !items.empty();
+    static bool s_pendingConfirm = false;
+    static bool s_pendingDismiss = false;
+    ui::ModalAnim& anim = ui::AnimFor("##cloud_import_modal");
+
+    if (!activeData) {
+        anim.Reset();
+        s_pendingConfirm = false;
+        s_pendingDismiss = false;
+        return;
+    }
 
     if (!ImGui::IsPopupOpen("##cloud_import_modal")) {
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !ImGui::IsPopupOpen("##settings")) return;
+        anim.Reset();
+        anim.Open();
+        s_pendingConfirm = false;
+        s_pendingDismiss = false;
         ImGui::OpenPopup("##cloud_import_modal");
+    }
+
+    const bool exitFinished = anim.Step(GetTickCount64());
+    if (anim.Animating()) host::Wake();
+    if (exitFinished) {
+        if (ImGui::IsPopupOpen("##cloud_import_modal")) {
+            const ImVec2 vp = ImGui::GetIO().DisplaySize;
+            ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.0f);
+            const bool open = ImGui::BeginPopupModal("##cloud_import_modal", nullptr,
+                                                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::PopStyleVar();
+            if (open) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+        }
+        anim.Reset();
+        if (s_pendingConfirm) {
+            s_pendingConfirm = false;
+            sync::ConfirmCloudImport(items);
+        } else {
+            s_pendingDismiss = false;
+            sync::DismissCloudImport();
+        }
+        return;
     }
 
     bool anyConflict = false;
@@ -474,10 +514,10 @@ void App::DrawCloudImportModal() {
     }
 
     const ImVec2 vp = ImGui::GetIO().DisplaySize;
-    constexpr float kWidth = 820.0f;
-    const float kCardH = anyConflict ? 286.0f : 208.0f;
-    constexpr float kGap = 12.0f;
-    constexpr int kColumns = 3;
+    const float targetW = anyConflict ? 980.0f : 820.0f;
+    const float kCardH = anyConflict ? 344.0f : 226.0f;
+    constexpr float kGap = 14.0f;
+    const int columns = anyConflict ? (items.size() <= 2 ? std::max(1, (int)items.size()) : 3) : 3;
 
     auto formatPlaytime = [](uint64_t sec) -> std::string {
         if (sec == 0) return "";
@@ -487,6 +527,11 @@ void App::DrawCloudImportModal() {
         if (mins > 0) return std::to_string(mins) + "m";
         return std::to_string(sec) + "s";
     };
+    auto formatDelta = [](int delta) -> std::string {
+        if (delta > 0) return "+" + std::to_string(delta);
+        return std::to_string(delta);
+    };
+
     struct Seg { std::string text; ImU32 col; };
     auto drawCenteredSegments = [&](ImDrawList* drawList, ImFont* font, float cx, float y, float maxW, const std::vector<Seg>& segs) {
         if (segs.empty()) return;
@@ -498,21 +543,24 @@ void App::DrawCloudImportModal() {
             ws.push_back(w);
             totalW += w;
         }
-        if (totalW > maxW && segs.size() == 1) {
-            std::string ell = ui::Ellipsize(segs[0].text, maxW);
+        if (totalW > maxW) {
+            std::string combined;
+            for (const auto& s : segs) combined += s.text;
+            std::string ell = ui::Ellipsize(combined, maxW);
             float w = font->CalcTextSizeA(font->FontSize, FLT_MAX, 0, ell.c_str()).x;
             drawList->AddText(font, font->FontSize, ImVec2(cx - w * 0.5f, y), segs[0].col, ell.c_str());
             return;
         }
-        float x = cx - std::min(totalW, maxW) * 0.5f;
+        float x = cx - totalW * 0.5f;
         for (size_t idx = 0; idx < segs.size(); ++idx) {
             drawList->AddText(font, font->FontSize, ImVec2(x, y), segs[idx].col, segs[idx].text.c_str());
             x += ws[idx];
         }
     };
 
-    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(ui::S(kWidth), vp.x - ui::S(24)), 0));
+    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f + anim.SlideY()), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(ui::S(targetW), vp.x - ui::S(24)), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, anim.Alpha());
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(20)));
     ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(14));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
@@ -521,12 +569,13 @@ void App::DrawCloudImportModal() {
                                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                              ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
     if (!open) return;
+    const bool disabledForExit = anim.closing;
+    if (disabledForExit) ImGui::BeginDisabled();
     ui::WindowDecor();
 
     const ui::Fonts& f = ui::F();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
 
     // Header
     ImGui::PushFont(f.heading);
@@ -539,8 +588,8 @@ void App::DrawCloudImportModal() {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
     ui::TextColored(ui::color::Muted,
                     anyConflict
-                        ? T("Profiles were found in your cloud sync. For profiles already on this PC, choose whether to use the cloud version (overwrites local), local version (overwrites cloud), or keep both:",
-                            "Se encontraron perfiles en tu nube. Para los que ya están en este PC, elige si usar el de la nube (sobrescribe el local), el local (sobrescribe la nube) o mantener ambos:")
+                        ? T("Select Cloud, Local, or Both to inspect each copy's contents and how it compares to the other version:",
+                            "Elige Nube, Local o Ambos para ver qué contiene cada copia y su diferencia respecto a la otra versión:")
                         : T("Existing profiles were detected in your cloud sync. Select which profiles you want to import to this PC:",
                             "Se detectaron perfiles existentes en la nube. Selecciona cuáles deseas importar a este equipo:"));
     ImGui::PopTextWrapPos();
@@ -552,12 +601,12 @@ void App::DrawCloudImportModal() {
     const float avail = ImGui::GetContentRegionAvail().x;
     const float gap = ui::S(kGap);
     const float cardH = ui::S(kCardH);
-    const int rows = std::max(1, ((int)items.size() + kColumns - 1) / kColumns);
+    const int rows = std::max(1, ((int)items.size() + columns - 1) / columns);
     const float totalH = rows * (cardH + gap) - gap;
-    const float gridH = std::min(totalH, vp.y * 0.58f);
+    const float gridH = std::min(totalH, vp.y * 0.62f);
     const bool hasScroll = totalH > gridH;
     const float contentW = avail - (hasScroll ? ImGui::GetStyle().ScrollbarSize + ui::S(6) : 0.0f);
-    const float cardW = (contentW - gap * (kColumns - 1)) / kColumns;
+    const float cardW = (contentW - gap * (columns - 1)) / columns;
 
     ImGui::BeginChild("##cloudgrid", ImVec2(avail, gridH), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     ImDrawList* childDl = ImGui::GetWindowDrawList();
@@ -565,7 +614,7 @@ void App::DrawCloudImportModal() {
 
     for (int i = 0; i < (int)items.size(); ++i) {
         auto& item = items[i];
-        const ImVec2 p0(origin.x + (i % kColumns) * (cardW + gap), origin.y + (i / kColumns) * (cardH + gap));
+        const ImVec2 p0(origin.x + (i % columns) * (cardW + gap), origin.y + (i / columns) * (cardH + gap));
         const ImVec2 p1(p0.x + cardW, p0.y + cardH);
 
         ImGui::PushID(i);
@@ -593,11 +642,11 @@ void App::DrawCloudImportModal() {
             childDl->AddCircleFilled(checkC, ui::S(10), ui::color::Accent, 24);
             childDl->AddText(f.caption, f.caption->FontSize, ImVec2(checkC.x - ui::S(6), checkC.y - ui::S(7)), ui::color::AccentInk, ui::icon::Check);
         } else {
-            childDl->AddCircle(checkC, ui::S(10), ui::color::Faint, 24, ui::S(1.5f));
+            childDl->AddCircle(checkC, ui::S(10), ui::color::Muted, 24, ui::S(1.5f));
         }
 
         // Avatar (real custom avatar from package if present)
-        const ImVec2 ac(p0.x + cardW * 0.5f, p0.y + ui::S(16 + 26));
+        const ImVec2 ac(p0.x + cardW * 0.5f, p0.y + ui::S(14 + 24));
         ui::AvatarRef av;
         av.stock = item.stockAvatar;
         av.steam = (item.steamId != 0);
@@ -608,79 +657,28 @@ void App::DrawCloudImportModal() {
                 return image::DecodeMemory(bytes.data(), bytes.size(), img, 184);
             });
         }
-        ui::DrawAvatar(childDl, ac, ui::S(26), av);
+        ui::DrawAvatar(childDl, ac, ui::S(24), av);
 
         // Name
         ImGui::PushFont(f.strong);
         const std::string name = ui::Ellipsize(ToUtf8(item.name), cardW - ui::S(20));
         const ImVec2 ns = ImGui::CalcTextSize(name.c_str());
         ImGui::PopFont();
-        childDl->AddText(f.strong, f.strong->FontSize, ImVec2(ac.x - ns.x * 0.5f, p0.y + ui::S(76)), ui::color::Text, name.c_str());
+        childDl->AddText(f.strong, f.strong->FontSize, ImVec2(ac.x - ns.x * 0.5f, p0.y + ui::S(68)), ui::color::Text, name.c_str());
 
         // Origin game display
         ImGui::PushFont(f.caption);
-        const float lineH = f.caption->FontSize + ui::S(2);
-        const float maxTextW = cardW - ui::S(18);
+        const float lineH = f.caption->FontSize + ui::S(3);
+        const float maxTextW = cardW - ui::S(20);
         std::string disp = ui::Ellipsize(item.originDisplay, maxTextW);
         const ImVec2 ds = ImGui::CalcTextSize(disp.c_str());
-        float curY = p0.y + ui::S(76) + f.strong->FontSize + ui::S(3);
+        float curY = p0.y + ui::S(68) + f.strong->FontSize + ui::S(2);
         childDl->AddText(f.caption, f.caption->FontSize, ImVec2(ac.x - ds.x * 0.5f, curY),
                          item.hasCurrentGame ? ui::color::Accent : ui::color::Muted, disp.c_str());
-        curY += lineH + ui::S(2);
-
-        // Playtime + Cloud date
-        const std::string ptStr = formatPlaytime(item.playtimeSeconds);
-        const std::string cloudDate = FormatSavedTime(item.cloudSavedAt);
-        std::string metaLine;
-        if (!ptStr.empty()) metaLine += std::string(T("Playtime: ", "Tiempo: ")) + ptStr + "  ·  ";
-        metaLine += std::string(T("Cloud: ", "Nube: ")) + (cloudDate.empty() ? T("Unknown", "Desconocida") : cloudDate);
-        drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { metaLine, ui::color::Muted } });
-        curY += lineH;
-
-        // Saves & Achievements (with current-game breakdown in parentheses & accent color)
-        {
-            std::vector<Seg> segs;
-            segs.push_back({ std::to_string(item.totalSaves) + (item.totalSaves == 1 ? T(" save", " partida") : T(" saves", " partidas")), ui::color::Text });
-            if (item.currentGameSaves > 0) {
-                segs.push_back({ " (" + std::to_string(item.currentGameSaves) + ")", ui::color::Accent });
-            }
-            if (item.totalAchievements > 0) {
-                segs.push_back({ " · " + std::to_string(item.totalAchievements) + (item.totalAchievements == 1 ? T(" ach", " logro") : T(" achs", " logros")), ui::color::Text });
-                if (item.currentGameAchievements > 0) {
-                    segs.push_back({ " (" + std::to_string(item.currentGameAchievements) + ")", ui::color::Accent });
-                }
-            }
-            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, segs);
-            curY += lineH;
-        }
-
-        // Extra stats/inventory data
-        if (item.otherDataCount > 0) {
-            std::string extra = "+ " + std::to_string(item.otherDataCount) +
-                                (item.otherDataCount == 1 ? T(" other data", " otro dato") : T(" other data", " otros datos"));
-            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { extra, ui::color::Muted } });
-            curY += lineH;
-        }
+        curY += lineH + ui::S(4);
 
         if (item.hasLocalMatch) {
-            const std::string localDate = FormatSavedTime(item.localSavedAt);
-            char localMetrics[192];
-            snprintf(localMetrics, sizeof(localMetrics),
-                     T("Local: %d saves · %d ach · %s", "Local: %d part · %d logros · %s"),
-                     item.localSummary.totalSaves, item.localSummary.totalAchievements,
-                     (localDate.empty() ? T("Unknown", "Desconocida") : localDate.c_str()));
-            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { localMetrics, ui::color::Muted } });
-            curY += lineH;
-
-            if (!item.diff.identical) {
-                char diffSummary[128];
-                snprintf(diffSummary, sizeof(diffSummary),
-                         T("Diff: %d mod · %d local+ · %d cloud+", "Dif: %d mod · %d local+ · %d nube+"),
-                         item.diff.filesModified, item.diff.filesOnlyLocal, item.diff.filesOnlyCloud);
-                drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { diffSummary, ui::color::SyncPending } });
-            }
-
-            // 3-way conflict resolution pills: Cloud / Local / Both
+            // 3-way selector pills right above the dynamic preview box
             struct ChoiceOpt {
                 sync::CloudImportAction act;
                 const char* label;
@@ -689,13 +687,12 @@ void App::DrawCloudImportModal() {
                 { sync::CloudImportAction::UseLocal, T("Local", "Local") },
                 { sync::CloudImportAction::KeepBoth, T("Both", "Ambos") },
             };
-            const float pillPad = ui::S(8);
-            const float pillGap = ui::S(4);
-            const float pillW = (cardW - pillPad * 2 - pillGap * 2) / 3.0f;
-            const float pillH = ui::S(26);
-            const float pillY = p1.y - pillH - ui::S(10);
+            const float boxPad = ui::S(10);
+            const float pillGap = ui::S(5);
+            const float pillW = (cardW - boxPad * 2 - pillGap * 2) / 3.0f;
+            const float pillH = ui::S(28);
             for (int k = 0; k < 3; ++k) {
-                const ImVec2 b0(p0.x + pillPad + k * (pillW + pillGap), pillY);
+                const ImVec2 b0(p0.x + boxPad + k * (pillW + pillGap), curY);
                 const ImVec2 b1(b0.x + pillW, b0.y + pillH);
                 ImGui::SetCursorScreenPos(b0);
                 ImGui::PushID(k + 100);
@@ -710,15 +707,187 @@ void App::DrawCloudImportModal() {
                 const bool activeOpt = item.selected && (item.action == opts[k].act);
                 const ImU32 bg = activeOpt ? ui::color::Accent : (bHov ? ui::color::RowHover : ui::color::Panel);
                 const ImU32 fg = activeOpt ? ui::color::AccentInk : ui::color::Text;
-                childDl->AddRectFilled(b0, b1, bg, ui::S(6));
-                if (!activeOpt) childDl->AddRect(b0, b1, ui::color::Border, ui::S(6), 0, 1.0f);
+                childDl->AddRectFilled(b0, b1, bg, ui::S(7));
+                if (!activeOpt) childDl->AddRect(b0, b1, ui::color::Border, ui::S(7), 0, 1.0f);
                 const ImVec2 ts = ImGui::CalcTextSize(opts[k].label);
                 childDl->AddText(f.caption, f.caption->FontSize,
                                  ImVec2(b0.x + (pillW - ts.x) * 0.5f, b0.y + (pillH - f.caption->FontSize) * 0.5f),
                                  fg, opts[k].label);
             }
+            curY += pillH + ui::S(8);
+
+            // Preview box for the currently chosen action + clear delta vs the other version
+            const ImVec2 pv0(p0.x + boxPad, curY);
+            const ImVec2 pv1(p1.x - boxPad, p1.y - ui::S(10));
+            const bool isLocal = (item.action == sync::CloudImportAction::UseLocal);
+            const bool isCloud = (item.action == sync::CloudImportAction::UseCloud);
+            const ImU32 pvBorder = isCloud ? ui::Fade(ui::color::Invite, 0.55f) : ui::Fade(ui::color::Accent, 0.45f);
+            childDl->AddRectFilled(pv0, pv1, ui::color::PanelRaised, ui::S(10));
+            childDl->AddRect(pv0, pv1, pvBorder, ui::S(10), 0, 1.0f);
+
+            const float px = pv0.x + ui::S(10);
+            const float pr = pv1.x - ui::S(10);
+            const float pw = std::max(ui::S(60), pr - px);
+            float py = pv0.y + ui::S(9);
+
+            auto drawLR = [&](const std::string& lStr, ImU32 lCol, const std::string& rStr, ImU32 rCol) {
+                const float rW = rStr.empty() ? 0.0f : f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, rStr.c_str()).x;
+                const std::string lFit = ui::Ellipsize(lStr, std::max(ui::S(30), pw - (rW > 0 ? rW + ui::S(8) : 0.0f)));
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), lCol, lFit.c_str());
+                if (!rStr.empty()) {
+                    childDl->AddText(f.caption, f.caption->FontSize, ImVec2(pr - rW, py), rCol, rStr.c_str());
+                }
+                py += lineH;
+            };
+
+            auto formatPlaytimeLine = [&](uint64_t gameSec, uint64_t totalSec) -> std::string {
+                const std::string gp = formatPlaytime(gameSec);
+                const std::string tp = formatPlaytime(totalSec);
+                if (!gp.empty()) {
+                    return std::string(T("This game: ", "Este juego: ")) + gp +
+                           (tp.empty() ? "" : (" \xC2\xB7 " + std::string(T("Total: ", "Total: ")) + tp));
+                }
+                if (!tp.empty()) {
+                    return std::string(T("Profile total: ", "Total del perfil: ")) + tp;
+                }
+                return T("Playtime: No record", "Tiempo: Sin registro");
+            };
+
+            if (isLocal || isCloud) {
+                const auto& shown = isLocal ? item.localSummary : item.cloudSummary;
+                const auto& other = isLocal ? item.cloudSummary : item.localSummary;
+                const uint64_t savedAt = isLocal ? item.localSavedAt : item.cloudSavedAt;
+                const uint64_t ptTotal = isLocal ? item.localPlaytimeSeconds : item.playtimeSeconds;
+                const uint64_t ptGame = isLocal ? item.localCurrentGamePlaytimeSeconds : item.currentGamePlaytimeSeconds;
+
+                const std::string head = isLocal ? T("LOCAL COPY", "COPIA LOCAL") : T("CLOUD COPY", "COPIA EN LA NUBE");
+                const ImU32 headCol = isLocal ? ui::color::Accent : ui::color::Invite;
+                const std::string dt = FormatSavedTime(savedAt);
+                drawLR(head, headCol, dt.empty() ? T("Unknown date", "Fecha desconocida") : dt, ui::color::Muted);
+
+                // Saves & achievements of chosen version
+                std::string contents = std::to_string(shown.totalSaves) +
+                                       (shown.totalSaves == 1 ? T(" save", " partida") : T(" saves", " partidas"));
+                if (shown.currentGameSaves > 0) {
+                    contents += " (" + std::to_string(shown.currentGameSaves) + T(" here", " aquí") + ")";
+                }
+                contents += " \xC2\xB7 " + std::to_string(shown.totalAchievements) +
+                            (shown.totalAchievements == 1 ? T(" ach", " logro") : T(" ach", " logros"));
+                if (shown.currentGameAchievements > 0) {
+                    contents += " (" + std::to_string(shown.currentGameAchievements) + ")";
+                }
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Text,
+                                 ui::Ellipsize(contents, pw).c_str());
+                py += lineH;
+
+                // Playtime (explicitly distinguishing game vs profile total)
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Muted,
+                                 ui::Ellipsize(formatPlaytimeLine(ptGame, ptTotal), pw).c_str());
+                py += lineH;
+
+                // Extra data
+                if (shown.otherDataCount > 0) {
+                    std::string extra = "+ " + std::to_string(shown.otherDataCount) +
+                                        (shown.otherDataCount == 1 ? T(" stat/data item", " stat/dato") : T(" stats & data", " stats y datos"));
+                    childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Muted,
+                                     ui::Ellipsize(extra, pw).c_str());
+                } else {
+                    childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Muted,
+                                     T("No extra stats/inventory items", "Sin stats ni datos extra"));
+                }
+                py += lineH + ui::S(2);
+
+                // Divider before delta strip
+                childDl->AddLine(ImVec2(px, py), ImVec2(pr, py), ui::color::Border);
+                py += ui::S(6);
+
+                // Comparison delta indicator relative to the OTHER version
+                const int dSaves = shown.totalSaves - other.totalSaves;
+                const int dAch = shown.totalAchievements - other.totalAchievements;
+                const int uniqueOther = isLocal ? item.diff.filesOnlyCloud : item.diff.filesOnlyLocal;
+                const char* otherLbl = isLocal ? T("vs Cloud: ", "vs Nube: ") : T("vs Local: ", "vs Local: ");
+                std::string deltaStr = std::string(otherLbl) + formatDelta(dSaves) + T(" saves, ", " part, ") +
+                                       formatDelta(dAch) + T(" ach", " logros");
+                if (item.diff.filesModified > 0) {
+                    deltaStr += " \xC2\xB7 " + std::to_string(item.diff.filesModified) + T(" mod", " mod");
+                }
+                if (uniqueOther > 0) {
+                    deltaStr += isLocal
+                        ? (" \xC2\xB7 " + std::to_string(uniqueOther) + T(" cloud-only", " solo nube"))
+                        : (" \xC2\xB7 " + std::to_string(uniqueOther) + T(" local-only", " solo local"));
+                }
+                const bool losesProgress = (dSaves < 0 || dAch < 0 || uniqueOther > 0);
+                const ImU32 deltaCol = losesProgress
+                    ? ((dSaves < 0 || dAch < 0) ? ui::color::Danger : ui::color::SyncPending)
+                    : ui::color::SyncOk;
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), deltaCol, deltaStr.c_str(), nullptr, pw);
+            } else {
+                // KeepBoth preview
+                drawLR(T("KEEP BOTH COPIES", "CONSERVAR AMBAS"), ui::color::Accent, "", ui::color::Muted);
+
+                char localLine[160];
+                snprintf(localLine, sizeof(localLine),
+                         T("Local kept: %d saves \xC2\xB7 %d ach", "Local conservado: %d part \xC2\xB7 %d logros"),
+                         item.localSummary.totalSaves, item.localSummary.totalAchievements);
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Text,
+                                 ui::Ellipsize(localLine, pw).c_str());
+                py += lineH;
+
+                char cloudLine[160];
+                snprintf(cloudLine, sizeof(cloudLine),
+                         T("Cloud (+): %d saves \xC2\xB7 %d ach", "Nube (+): %d part \xC2\xB7 %d logros"),
+                         item.cloudSummary.totalSaves, item.cloudSummary.totalAchievements);
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Invite,
+                                 ui::Ellipsize(cloudLine, pw).c_str());
+                py += lineH;
+
+                std::string ptBoth = std::string(T("Profile total: Local ", "Total perfil: Local ")) +
+                                     (formatPlaytime(item.localPlaytimeSeconds).empty() ? "0m" : formatPlaytime(item.localPlaytimeSeconds)) +
+                                     T(" / Cloud ", " / Nube ") +
+                                     (formatPlaytime(item.playtimeSeconds).empty() ? "0m" : formatPlaytime(item.playtimeSeconds));
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::Muted,
+                                 ui::Ellipsize(ptBoth, pw).c_str());
+                py += lineH + ui::S(2);
+
+                childDl->AddLine(ImVec2(px, py), ImVec2(pr, py), ui::color::Border);
+                py += ui::S(6);
+                childDl->AddText(f.caption, f.caption->FontSize, ImVec2(px, py), ui::color::SyncOk,
+                                 T("Safe choice: adds '(Cloud)' without overwriting local.", "Opción segura: añade '(Cloud)' sin sobrescribir."),
+                                 nullptr, pw);
+            }
         } else {
-            // Non-conflict card: clicking the card body toggles selection
+            // Pure new profile import card
+            const std::string cloudDate = FormatSavedTime(item.cloudSavedAt);
+            std::string ptLine;
+            const std::string gp = formatPlaytime(item.currentGamePlaytimeSeconds);
+            const std::string tp = formatPlaytime(item.playtimeSeconds);
+            if (!gp.empty()) ptLine = std::string(T("Game: ", "Juego: ")) + gp + " \xC2\xB7 ";
+            else if (!tp.empty()) ptLine = std::string(T("Profile: ", "Perfil: ")) + tp + " \xC2\xB7 ";
+            ptLine += std::string(T("Cloud: ", "Nube: ")) + (cloudDate.empty() ? T("Unknown", "Desconocida") : cloudDate);
+            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { ptLine, ui::color::Muted } });
+            curY += lineH;
+
+            std::vector<Seg> segs;
+            segs.push_back({ std::to_string(item.totalSaves) + (item.totalSaves == 1 ? T(" save", " partida") : T(" saves", " partidas")), ui::color::Text });
+            if (item.currentGameSaves > 0) {
+                segs.push_back({ " (" + std::to_string(item.currentGameSaves) + ")", ui::color::Accent });
+            }
+            if (item.totalAchievements > 0) {
+                segs.push_back({ " \xC2\xB7 " + std::to_string(item.totalAchievements) + (item.totalAchievements == 1 ? T(" ach", " logro") : T(" ach", " logros")), ui::color::Text });
+                if (item.currentGameAchievements > 0) {
+                    segs.push_back({ " (" + std::to_string(item.currentGameAchievements) + ")", ui::color::Accent });
+                }
+            }
+            drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, segs);
+            curY += lineH;
+
+            if (item.otherDataCount > 0) {
+                std::string extra = "+ " + std::to_string(item.otherDataCount) +
+                                    (item.otherDataCount == 1 ? T(" other data", " otro dato") : T(" other data", " otros datos"));
+                drawCenteredSegments(childDl, f.caption, ac.x, curY, maxTextW, { { extra, ui::color::Muted } });
+            }
+
+            // Clicking the non-conflict card body toggles selection
             ImGui::SetCursorScreenPos(p0);
             if (ui::Clicked(ui::NavButton("##cloudcard", ImVec2(cardW, cardH)))) {
                 item.selected = !item.selected;
@@ -756,18 +925,22 @@ void App::DrawCloudImportModal() {
     snprintf(impBuf, sizeof(impBuf), "%s (%d)",
              anyConflict ? T("Apply selected", "Aplicar seleccionados") : T("Import selected", "Importar seleccionados"),
              selectedCount);
-    if (ui::PrimaryButton(impBuf, ImVec2(ui::S(190), ui::S(38)), selectedCount > 0)) {
-        sync::ConfirmCloudImport(items);
-        ImGui::CloseCurrentPopup();
+    if (ui::PrimaryButton(impBuf, ImVec2(ui::S(190), ui::S(38)), !disabledForExit && selectedCount > 0) && !disabledForExit) {
+        s_pendingConfirm = true;
+        anim.BeginExit();
     }
 
     ImGui::SameLine(0, btnGap);
-    if (ui::SecondaryButton(T("Cancel", "Cancelar"), ImVec2(ui::S(110), ui::S(38))) ||
-        ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
-        sync::DismissCloudImport();
-        ImGui::CloseCurrentPopup();
+    if (!disabledForExit &&
+        (ui::SecondaryButton(T("Cancel", "Cancelar"), ImVec2(ui::S(110), ui::S(38))) ||
+         ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {
+        s_pendingDismiss = true;
+        anim.BeginExit();
     }
 
+    if (disabledForExit) {
+        ImGui::EndDisabled();
+    }
     ImGui::EndPopup();
 }
 

@@ -391,7 +391,103 @@ void TestIssue61PreferredEthernetAdapterSelection() {
         assert(SelectBestAdapterIndex(list) == 1);
     }
 
-    // 6. Live ResolveLocalIpv4 integrates [Overlay] PreferredAdapter via REFIX_APPDATA_OVERRIDE + REFIX_NETWORK_ADAPTER.
+    // 6. Reporter scenario (Issue #61): 10GbE secondary NIC (10.10.10.2/28, No Gateway) vs Hyper-V / bridged
+    //    External 1GbE adapter carrying Windows' Default Route & Gateway -> bridged/default-route 1GbE MUST win!
+    {
+        AdapterSelectCandidate nic10g = makeEth(Ipv4Host(10, 10, 10, 2), 15, 0xFFFFFFFFu, 10000000000ULL, false,
+                                                "Ethernet 2", "Marvell AQtion 10Gbit Network Adapter", "{10G}");
+        nic10g.prefixLen = 28;
+
+        auto brCls = ClassifyAdapter("hyper-v virtual ethernet adapter vethernet (external 1gbe)", IF_TYPE_ETHERNET_CSMACD);
+        assert(brCls.isVirtual && !brCls.isHostOnlyVirtual);
+        AdapterSelectCandidate extBridge = makeEth(Ipv4Host(192, 168, 1, 50), 25, 25, 1000000000ULL, true,
+                                                   "vEthernet (External 1GbE)", "Hyper-V Virtual Ethernet Adapter", "{1GBE}");
+        extBridge.isVirtual = brCls.isVirtual;
+        extBridge.isHostOnlyVirtual = brCls.isHostOnlyVirtual;
+
+        std::vector<AdapterSelectCandidate> list = { nic10g, extBridge };
+        bool matched = false;
+        int idx = SelectBestAdapterIndex(list, "", nullptr, &matched);
+        assert(!matched && idx == 1);
+        assert(list[idx].ipHostOrder == Ipv4Host(192, 168, 1, 50));
+
+        // Discovery in automatic mode keeps both physical Ethernet and External Bridged adapter
+        std::vector<SubnetProbeTarget> probes;
+        auto disc = BuildDiscoveryInterfacesForSelection(list, -1, &probes);
+        assert(disc.size() == 2);
+    }
+
+    // 7. WSL and VirtualBox Host-Only virtual adapters MUST still lose to physical Ethernet (even vs gateway-less physical NIC).
+    {
+        AdapterSelectCandidate nic10g = makeEth(Ipv4Host(10, 10, 10, 2), 15, 0xFFFFFFFFu, 10000000000ULL, false,
+                                                "Ethernet 2", "Marvell AQtion 10Gbit Network Adapter", "{10G}");
+
+        auto wslCls = ClassifyAdapter("hyper-v virtual ethernet adapter vethernet (wsl)", IF_TYPE_ETHERNET_CSMACD);
+        assert(wslCls.isVirtual && wslCls.isHostOnlyVirtual);
+        AdapterSelectCandidate wsl = makeEth(Ipv4Host(172, 25, 0, 1), 15, 0xFFFFFFFFu, 10000000000ULL, false,
+                                             "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", "{WSL}");
+        wsl.prefixLen = 20;
+        wsl.isVirtual = wslCls.isVirtual;
+        wsl.isHostOnlyVirtual = wslCls.isHostOnlyVirtual;
+
+        auto vboxCls = ClassifyAdapter("virtualbox host-only ethernet adapter", IF_TYPE_ETHERNET_CSMACD);
+        assert(vboxCls.isVirtual && vboxCls.isHostOnlyVirtual);
+        AdapterSelectCandidate vbox = makeEth(Ipv4Host(192, 168, 56, 1), 25, 0xFFFFFFFFu, 1000000000ULL, false,
+                                              "VirtualBox Host-Only Network", "VirtualBox Host-Only Ethernet Adapter", "{VBOX}");
+        vbox.isVirtual = vboxCls.isVirtual;
+        vbox.isHostOnlyVirtual = vboxCls.isHostOnlyVirtual;
+
+        std::vector<AdapterSelectCandidate> list = { wsl, vbox, nic10g };
+        int idx = SelectBestAdapterIndex(list);
+        assert(idx == 2);
+        auto disc = BuildDiscoveryInterfacesForSelection(list, -1, nullptr);
+        assert(disc.size() == 1 && disc[0].ipHostOrder == Ipv4Host(10, 10, 10, 2));
+    }
+
+    // 8. Pinning WireGuard (/32 L3 TUN) selects ONLY wg0 and excludes the unwanted 10GbE port.
+    {
+        AdapterSelectCandidate nic10g = makeEth(Ipv4Host(10, 10, 10, 2), 15, 0xFFFFFFFFu, 10000000000ULL, false,
+                                                "Ethernet 2", "Marvell AQtion 10Gbit Network Adapter", "{10G}");
+        nic10g.prefixLen = 28;
+
+        auto wgCls = ClassifyAdapter("wireguard tunnel wg0", IF_TYPE_PROP_VIRTUAL);
+        assert(wgCls.isGamingVpn && wgCls.isLayer3TunVpn && !wgCls.isVirtual);
+        AdapterSelectCandidate wg = makeEth(Ipv4Host(10, 66, 66, 2), 5, 0xFFFFFFFFu, 10000000000ULL, false,
+                                            "wg0", "WireGuard Tunnel", "{WG0}");
+        wg.ifIndex = 0; // avoid live route table lookup in unit test
+        wg.ifType = IF_TYPE_PROP_VIRTUAL;
+        wg.prefixLen = 32;
+        wg.isGamingVpn = wgCls.isGamingVpn;
+        wg.isLayer3TunVpn = wgCls.isLayer3TunVpn;
+
+        std::vector<AdapterSelectCandidate> list = { nic10g, wg };
+        bool matched = false;
+        int idx = SelectBestAdapterIndex(list, "wg0", nullptr, &matched);
+        assert(matched && idx == 1);
+        assert(list[idx].ipHostOrder == Ipv4Host(10, 66, 66, 2));
+
+        std::vector<SubnetProbeTarget> probes;
+        auto disc = BuildDiscoveryInterfacesForSelection(list, idx, &probes);
+        assert(disc.size() == 1 && disc[0].ipHostOrder == Ipv4Host(10, 66, 66, 2));
+    }
+
+    // 9. Pinning a bridged/virtual adapter scopes discovery strictly to that single adapter.
+    {
+        AdapterSelectCandidate nic10g = makeEth(Ipv4Host(10, 10, 10, 2), 15, 0xFFFFFFFFu, 10000000000ULL, false,
+                                                "Ethernet 2", "Marvell AQtion 10Gbit Network Adapter", "{10G}");
+        AdapterSelectCandidate extBridge = makeEth(Ipv4Host(192, 168, 1, 50), 25, 25, 1000000000ULL, true,
+                                                   "vEthernet (External 1GbE)", "Hyper-V Virtual Ethernet Adapter", "{1GBE}");
+        extBridge.isVirtual = true;
+
+        std::vector<AdapterSelectCandidate> list = { nic10g, extBridge };
+        bool matched = false;
+        int idx = SelectBestAdapterIndex(list, "vEthernet (External 1GbE)", nullptr, &matched);
+        assert(matched && idx == 1);
+        auto disc = BuildDiscoveryInterfacesForSelection(list, idx, nullptr);
+        assert(disc.size() == 1 && disc[0].ipHostOrder == Ipv4Host(192, 168, 1, 50));
+    }
+
+    // 10. Live ResolveLocalIpv4 integrates [Overlay] PreferredAdapter via REFIX_APPDATA_OVERRIDE + REFIX_NETWORK_ADAPTER.
     auto ifaces = EnumerateEligibleIpv4Interfaces();
     if (!ifaces.empty()) {
         const auto& chosen = ifaces.front();
@@ -421,6 +517,103 @@ void TestIssue61PreferredEthernetAdapterSelection() {
     }
 }
 
+void TestLiveAdapterSwitchingOnHost() {
+    using namespace refix_vpn;
+    auto selectable = EnumerateSelectableIpv4Adapters();
+    auto candidates = CollectAdapterSelectCandidates({});
+    std::vector<EligibleInterface> distinct;
+    for (const auto& c : selectable) {
+        if (c.ipHostOrder == 0 || c.friendlyName.empty()) continue;
+        bool seenIp = false;
+        for (const auto& d : distinct) {
+            if (d.ipHostOrder == c.ipHostOrder) {
+                seenIp = true;
+                break;
+            }
+        }
+        if (!seenIp) distinct.push_back(c);
+    }
+
+    auto formatIp = [](uint32_t ip) {
+        char buf[32] = {};
+        snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                 (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
+        return std::string(buf);
+    };
+
+    std::printf("[Info] Selectable live adapters on host (%zu distinct IPs):\n", distinct.size());
+    for (const auto& d : distinct) {
+        std::printf("       - %s | %s/%u | virtual=%d | gateway=%d\n",
+                    d.friendlyName.c_str(), formatIp(d.ipHostOrder).c_str(),
+                    d.prefixLen, d.isVirtual ? 1 : 0, d.hasGateway ? 1 : 0);
+    }
+
+    if (distinct.size() < 2) {
+        std::printf("[Skip] Host has fewer than 2 active IPv4 adapters; skipping 2-adapter live bind switch.\n");
+        return;
+    }
+
+    const auto nicA = distinct[0];
+    const auto nicB = distinct[1];
+    assert(nicA.ipHostOrder != nicB.ipHostOrder);
+
+    // Clear any leftover env override first and capture automatic best-route IP.
+    SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", nullptr);
+    SetEnvironmentVariableA("REFIX_LOCAL_IP", nullptr);
+    const uint32_t autoIp = refix::lan::ResolveLocalIpv4();
+    assert(autoIp != 0);
+
+    // Pin Adapter A and start real LanTransport sockets
+    {
+        SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", nicA.friendlyName.c_str());
+        assert(refix::lan::ResolveLocalIpv4() == nicA.ipHostOrder);
+
+        refix::lan::LanTransport tr;
+        assert(tr.Start(19601));
+        const uint32_t boundA = tr.GetLocalDataEndpoint().ipv4;
+        assert(boundA == nicA.ipHostOrder);
+
+        int idxA = SelectBestAdapterIndex(candidates, nicA.friendlyName);
+        assert(idxA >= 0);
+        auto discA = BuildDiscoveryInterfacesForSelection(candidates, idxA);
+        assert(discA.size() == 1 && discA[0].ipHostOrder == nicA.ipHostOrder);
+        tr.Stop();
+        std::printf("[LiveSwitch] Pinned '%s' -> bound IPv4 %s (discovery ifaces=%zu)\n",
+                    nicA.friendlyName.c_str(), formatIp(boundA).c_str(), discA.size());
+    }
+
+    // Switch live to Adapter B and verify LanTransport binds the new adapter's IP
+    {
+        SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", nicB.friendlyName.c_str());
+        assert(refix::lan::ResolveLocalIpv4() == nicB.ipHostOrder);
+
+        refix::lan::LanTransport tr;
+        assert(tr.Start(19602));
+        const uint32_t boundB = tr.GetLocalDataEndpoint().ipv4;
+        assert(boundB == nicB.ipHostOrder);
+        assert(boundB != nicA.ipHostOrder);
+
+        int idxB = SelectBestAdapterIndex(candidates, nicB.friendlyName);
+        assert(idxB >= 0);
+        auto discB = BuildDiscoveryInterfacesForSelection(candidates, idxB);
+        assert(discB.size() == 1 && discB[0].ipHostOrder == nicB.ipHostOrder);
+        tr.Stop();
+        std::printf("[LiveSwitch] Switched '%s' -> bound IPv4 %s (discovery ifaces=%zu)\n",
+                    nicB.friendlyName.c_str(), formatIp(boundB).c_str(), discB.size());
+    }
+
+    // Restore Automatic and verify it reverts to Windows default best-route IP
+    {
+        SetEnvironmentVariableA("REFIX_NETWORK_ADAPTER", nullptr);
+        assert(refix::lan::ResolveLocalIpv4() == autoIp);
+        refix::lan::LanTransport tr;
+        assert(tr.Start(19603));
+        assert(tr.GetLocalDataEndpoint().ipv4 == autoIp);
+        tr.Stop();
+        std::printf("[LiveSwitch] Restored Automatic -> bound IPv4 %s\n", formatIp(autoIp).c_str());
+    }
+}
+
 } // namespace
 
 int main() {
@@ -431,6 +624,7 @@ int main() {
     TestEosTransportAndLobbyDirectoryRadmin();
     TestIssue50EasyTierVpnClassificationAndProbing();
     TestIssue61PreferredEthernetAdapterSelection();
+    TestLiveAdapterSwitchingOnHost();
     WSACleanup();
     std::printf("[PASS] test_radmin_vpn_and_eos (all assertions passed)\n");
     return 0;

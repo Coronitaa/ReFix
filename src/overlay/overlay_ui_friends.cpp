@@ -350,7 +350,7 @@ float App::DrawSyncButton(float right, float cy) {
                           done ? ui::icon::Check : ui::icon::Refresh);
     }
     if (clicked) {
-        if (s.destination.empty()) { settingsSection_ = 4; settingsRequested_ = true; }   // Settings > Syncing   // nowhere to sync yet: the choice is in Settings
+        if (s.destination.empty()) { settingsSection_ = kSettingsSync; settingsRequested_ = true; }   // Settings > Syncing
         else sync::SyncNow();
     }
     return right - d;
