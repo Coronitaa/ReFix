@@ -37,7 +37,24 @@ constexpr int kHttpTimeoutMs = 8000;
 constexpr size_t kMaxSchemaBytes = 8u << 20;
 constexpr size_t kMaxIconBytes = 1u << 20;
 constexpr size_t kMaxEvents = 32;
-const char* const kApiLang[kLangCount] = { "english", "spanish" };
+const char* const kApiLang[kLangCount] = {
+    "english",
+    "spanish",
+    "schinese",
+    "tchinese",
+    "japanese",
+    "koreana",
+    "french",
+    "german",
+    "italian",
+    "russian",
+    "brazilian",
+    "portuguese",
+    "polish",
+    "turkish",
+    "thai",
+    "ukrainian"
+};
 
 struct StatState {
     std::map<std::string, int32_t> ints;
@@ -346,9 +363,9 @@ void InstallSchema(std::vector<Def> defs) {
     ++g_version;
 }
 
-bool CacheFresh(const std::wstring& dir) {
+bool CacheFileFresh(const std::wstring& filePath) {
     WIN32_FILE_ATTRIBUTE_DATA a{};
-    if (!GetFileAttributesExW(SchemaFile(dir, kEnglish).c_str(), GetFileExInfoStandard, &a)) return false;
+    if (!GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &a)) return false;
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
     const ULONGLONG t = ((ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
@@ -356,18 +373,35 @@ bool CacheFresh(const std::wstring& dir) {
     return n > t && (n - t) / 10000 < kSchemaMaxAgeMs;
 }
 
+bool CacheFresh(const std::wstring& dir) {
+    if (!CacheFileFresh(SchemaFile(dir, kEnglish))) return false;
+    const Lang active = ActiveLang();
+    if (active != kEnglish && !CacheFileFresh(SchemaFile(dir, active))) return false;
+    return true;
+}
+
 void FetchSchema(uint32_t appId, std::wstring dir) {
     bool any = false;
-    for (int lang = 0; lang < kLangCount; ++lang) {
+    std::vector<int> targets;
+    targets.push_back(kEnglish);
+    const Lang active = ActiveLang();
+    if (active != kEnglish) targets.push_back((int)active);
+    if (active != kSpanish) targets.push_back(kSpanish);
+
+    for (int lang : targets) {
         const std::wstring path = L"/IPlayerService/GetGameAchievements/v1/?appid=" + std::to_wstring(appId) +
                                   L"&language=" + FromUtf8(kApiLang[lang]);
         std::string body;
         if (!HttpGet(L"api.steampowered.com", path, kMaxSchemaBytes, body)) {
             ReFixLog("[Achievements] Schema download failed (app %u, %s)", appId, kApiLang[lang]);
-            break;
+            if (lang == kEnglish) break;
+            continue;
         }
         // Keep the cache only when the answer is a real list (an empty response means no achievements).
-        if (json::Parse(body)["response"].type != json::Value::Type::Object) break;
+        if (json::Parse(body)["response"].type != json::Value::Type::Object) {
+            if (lang == kEnglish) break;
+            continue;
+        }
         if (WriteFileAtomic(SchemaFile(dir, lang), body)) any = true;
     }
     if (any) {
@@ -555,8 +589,27 @@ void IconWorker() {
 } // namespace
 
 Lang LangFromSteam(const char* l) {
-    if (!l) return kEnglish;
-    return (_strnicmp(l, "spanish", 7) == 0 || _stricmp(l, "latam") == 0) ? kSpanish : kEnglish;
+    if (!l || !l[0]) return kEnglish;
+    if (_stricmp(l, "schinese") == 0 || _stricmp(l, "zh-cn") == 0 || _stricmp(l, "zh_cn") == 0 || _stricmp(l, "chinese") == 0) return kSChinese;
+    if (_stricmp(l, "tchinese") == 0 || _stricmp(l, "zh-tw") == 0 || _stricmp(l, "zh_tw") == 0) return kTChinese;
+    if (_strnicmp(l, "japanese", 8) == 0 || _stricmp(l, "ja") == 0) return kJapanese;
+    if (_strnicmp(l, "korea", 5) == 0 || _stricmp(l, "ko") == 0) return kKorean;
+    if (_strnicmp(l, "spanish", 7) == 0 || _stricmp(l, "latam") == 0 || _stricmp(l, "es") == 0) return kSpanish;
+    if (_strnicmp(l, "french", 6) == 0 || _stricmp(l, "fr") == 0) return kFrench;
+    if (_strnicmp(l, "german", 6) == 0 || _stricmp(l, "de") == 0) return kGerman;
+    if (_strnicmp(l, "italian", 7) == 0 || _stricmp(l, "it") == 0) return kItalian;
+    if (_strnicmp(l, "russian", 7) == 0 || _stricmp(l, "ru") == 0) return kRussian;
+    if (_stricmp(l, "brazilian") == 0 || _stricmp(l, "pt-br") == 0) return kBrazilian;
+    if (_strnicmp(l, "portuguese", 10) == 0 || _stricmp(l, "pt") == 0) return kPortuguese;
+    if (_strnicmp(l, "polish", 6) == 0 || _stricmp(l, "pl") == 0) return kPolish;
+    if (_strnicmp(l, "turkish", 7) == 0 || _stricmp(l, "tr") == 0) return kTurkish;
+    if (_strnicmp(l, "thai", 4) == 0 || _stricmp(l, "th") == 0) return kThai;
+    if (_strnicmp(l, "ukrainian", 9) == 0 || _stricmp(l, "uk") == 0) return kUkrainian;
+    return kEnglish;
+}
+
+Lang ActiveLang() {
+    return LangFromSteam(UnrealSteamEmu::GetGameLanguage());
 }
 
 bool GetAchievement(const char* name, bool* achieved, uint32_t* unlockTime) {
