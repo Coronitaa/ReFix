@@ -7,9 +7,28 @@ set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 set "BIN_DIR=%SCRIPT_DIR%\bin"
 
+:: Optional reusable presets: copy AutoDeploy.preset.example.bat to AutoDeploy.preset.bat
+set "PRESET_LOADED="
+if exist "%SCRIPT_DIR%\AutoDeploy.preset.bat" (
+    call "%SCRIPT_DIR%\AutoDeploy.preset.bat"
+    set "PRESET_LOADED=1"
+)
+if "%PRESET_SKIP_PROMPTS%"=="1" if "%REFIX_NON_INTERACTIVE%"=="" set "REFIX_NON_INTERACTIVE=1"
+if not "%PRESET_DEPLOY_MODE%"=="" if "%REFIX_DEPLOY_MODE%"=="" set "REFIX_DEPLOY_MODE=%PRESET_DEPLOY_MODE%"
+if not "%PRESET_OVERLAY_MODE%"=="" if "%REFIX_OVERLAY_MODE%"=="" set "REFIX_OVERLAY_MODE=%PRESET_OVERLAY_MODE%"
+if not "%PRESET_FIREWALL%"=="" if "%REFIX_FIREWALL%"=="" set "REFIX_FIREWALL=%PRESET_FIREWALL%"
+if not "%PRESET_PORTABLE_RUNTIME%"=="" if "%REFIX_PORTABLE_RUNTIME%"=="" set "REFIX_PORTABLE_RUNTIME=%PRESET_PORTABLE_RUNTIME%"
+
 echo ====================================================================
 echo                   ReFix Universal AutoDeploy Tool
 echo ====================================================================
+if "%PRESET_LOADED%"=="1" (
+    if "%PRESET_SKIP_PROMPTS%"=="1" (
+        echo  [PRESET] Loaded AutoDeploy.preset.bat ^(unattended mode^)
+    ) else (
+        echo  [PRESET] Loaded AutoDeploy.preset.bat ^(defaults prefilled^)
+    )
+)
 echo:
 
 if not exist "%BIN_DIR%\online\steam_api64.dll" if not exist "%BIN_DIR%\lan\steam_api64.dll" if not exist "%BIN_DIR%\lan_offline\steam_api64.dll" if not exist "%BIN_DIR%\steam_api64.dll" (
@@ -23,14 +42,18 @@ if not "%~1"=="" (
     goto GOT_TARGET_DIR
 )
 
+set "TARGET_CHOICE=%PRESET_TARGET_CHOICE%"
+if "%TARGET_CHOICE%"=="" set "TARGET_CHOICE=2"
+if "%PRESET_SKIP_PROMPTS%"=="1" goto ROUTE_TARGET_CHOICE
 echo Select deployment target mode:
 echo [1] Deploy to game in CURRENT folder (%SCRIPT_DIR%)
 echo [2] Select game folder using File Explorer (GUI Picker)
 echo [3] Enter game folder path manually
 echo:
-set "TARGET_CHOICE=2"
-set /p "TARGET_CHOICE=Select option [1-3] (Default: 2): "
+set /p "TARGET_CHOICE=Select option [1-3] (Default: %TARGET_CHOICE%): "
+if "%TARGET_CHOICE%"=="" set "TARGET_CHOICE=%PRESET_TARGET_CHOICE%"
 if "%TARGET_CHOICE%"=="" set "TARGET_CHOICE=2"
+:ROUTE_TARGET_CHOICE
 
 if "%TARGET_CHOICE%"=="1" (
     set "TARGET_DIR=%SCRIPT_DIR%"
@@ -232,7 +255,7 @@ echo:
 set "ONLINE_MODE_CHOICE=1"
 :: Unattended deploys pick the product with REFIX_DEPLOY_MODE=1 (Mixed: LAN + Online), 2 (Offline LAN) or 3 (Online Legacy)
 if not "%REFIX_DEPLOY_MODE%"=="" set "ONLINE_MODE_CHOICE=%REFIX_DEPLOY_MODE%"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "ONLINE_MODE_CHOICE=Select Option [1-3] (Default: 1): "
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "ONLINE_MODE_CHOICE=Select Option [1-3] (Default: %ONLINE_MODE_CHOICE%): "
 if "%ONLINE_MODE_CHOICE%"=="" set "ONLINE_MODE_CHOICE=1"
 
 :: ONLINE_MODE_NAME drives the prompts ("goldberg" = a LAN product, "valve" = Online Legacy); HELPER_MODE tells
@@ -270,10 +293,12 @@ if not "%REFIX_NON_INTERACTIVE%"=="1" (
     )
 )
 
-set "CUSTOM_USERNAME=%EXISTING_USERNAME%"
+set "CUSTOM_USERNAME=%PRESET_USERNAME%"
+if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%EXISTING_USERNAME%"
 if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%USERNAME%"
 if not "%REFIX_NON_INTERACTIVE%"=="1" (
-    set /p "CUSTOM_USERNAME=Enter Custom Username (Optional - Enter to use Steam name): "
+    set /p "CUSTOM_USERNAME=Enter Custom Username (Default: %CUSTOM_USERNAME%): "
+    if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%PRESET_USERNAME%"
     if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%EXISTING_USERNAME%"
     if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%USERNAME%"
 )
@@ -285,10 +310,12 @@ goto AFTER_MODE_PROMPTS
 echo:
 echo [INFO] Selected Mode: %PRODUCT_LABEL%
 echo:
-set "CUSTOM_USERNAME=%EXISTING_USERNAME%"
+set "CUSTOM_USERNAME=%PRESET_USERNAME%"
+if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%EXISTING_USERNAME%"
 if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%USERNAME%"
 if not "%REFIX_NON_INTERACTIVE%"=="1" (
-    set /p "CUSTOM_USERNAME=Enter Player Username (Leave empty to auto-generate): "
+    set /p "CUSTOM_USERNAME=Enter Player Username (Default: %CUSTOM_USERNAME%): "
+    if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%PRESET_USERNAME%"
     if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%EXISTING_USERNAME%"
     if "%CUSTOM_USERNAME%"=="" set "CUSTOM_USERNAME=%USERNAME%"
 )
@@ -306,18 +333,20 @@ if not "%REFIX_NON_INTERACTIVE%"=="1" (
 )
 set "MASK_APPID=%REAL_APPID%"
 
-set "LAN_PORT=%EXISTING_LAN_PORT%"
+set "LAN_PORT=%PRESET_LAN_PORT%"
+if "%LAN_PORT%"=="" set "LAN_PORT=%EXISTING_LAN_PORT%"
 if not "%REFIX_NON_INTERACTIVE%"=="1" (
-    set /p "LAN_PORT=Enter LAN Listen Port (Default: %EXISTING_LAN_PORT%): "
+    set /p "LAN_PORT=Enter LAN Listen Port (Default: %LAN_PORT%): "
+    if "%LAN_PORT%"=="" set "LAN_PORT=%PRESET_LAN_PORT%"
     if "%LAN_PORT%"=="" set "LAN_PORT=%EXISTING_LAN_PORT%"
 )
 
-set "CUSTOM_BROADCASTS="
+set "CUSTOM_BROADCASTS=%PRESET_CUSTOM_BROADCASTS%"
 if not "%REFIX_NON_INTERACTIVE%"=="1" (
-    set /p "CUSTOM_BROADCASTS=Enter Custom Broadcast IPs [Comma-separated, Optional]: "
+    set /p "CUSTOM_BROADCASTS=Enter Custom Broadcast IPs [Comma-separated, Optional] (Default: %CUSTOM_BROADCASTS%): "
 )
 
-set "NETWORK_ADAPTER="
+set "NETWORK_ADAPTER=%PRESET_NETWORK_ADAPTER%"
 if "%REFIX_NON_INTERACTIVE%"=="1" goto SKIP_ADAPTER_SELECT
 if not exist "%BIN_DIR%\select_adapter.ps1" goto SKIP_ADAPTER_SELECT
 set "REFIX_ADAPTER_OUT=%TEMP%\refix_adapter_%RANDOM%.txt"
@@ -343,7 +372,7 @@ echo:
 set "OVERLAY_CHOICE=1"
 :: Unattended deploys: REFIX_OVERLAY_MODE=1/2/3 or refix/steam/none
 if not "%REFIX_OVERLAY_MODE%"=="" set "OVERLAY_CHOICE=%REFIX_OVERLAY_MODE%"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "OVERLAY_CHOICE=Select Option [1-3] (Default: 1): "
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "OVERLAY_CHOICE=Select Option [1-3] (Default: %OVERLAY_CHOICE%): "
 set "OVERLAY_MODE=refix"
 if "%OVERLAY_CHOICE%"=="2" set "OVERLAY_MODE=steam"
 if /i "%OVERLAY_CHOICE%"=="steam" set "OVERLAY_MODE=steam"
@@ -375,8 +404,10 @@ echo  [1] Import ALL DLCs (Declare all DLCs)
 echo  [2] Import NO DLCs (None)
 echo  [3] Choose specific DLCs to import (Steam Store catalog or manual IDs)
 echo:
-set "DLC_CHOICE=1"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "DLC_CHOICE=Select Option [1-3] (Default: 1): "
+set "DLC_CHOICE=%PRESET_DLC_CHOICE%"
+if "%DLC_CHOICE%"=="" set "DLC_CHOICE=1"
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "DLC_CHOICE=Select Option [1-3] (Default: %DLC_CHOICE%): "
+if "%DLC_CHOICE%"=="" set "DLC_CHOICE=%PRESET_DLC_CHOICE%"
 if "%DLC_CHOICE%"=="" set "DLC_CHOICE=1"
 
 set "DLC_MODE=all"
@@ -431,7 +462,8 @@ set "FW_CHOICE=Y"
 :: Unattended deploys never touch Windows Firewall unless REFIX_FIREWALL=Y is set explicitly
 if "%REFIX_NON_INTERACTIVE%"=="1" set "FW_CHOICE=N"
 if "%REFIX_NON_INTERACTIVE%"=="1" if /i "%REFIX_FIREWALL%"=="Y" set "FW_CHOICE=Y"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "FW_CHOICE=Apply Firewall rules? [Y/N] (Default: Y): "
+if not "%PRESET_FIREWALL%"=="" set "FW_CHOICE=%PRESET_FIREWALL%"
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "FW_CHOICE=Apply Firewall rules? [Y/N] (Default: %FW_CHOICE%): "
 if /i not "%FW_CHOICE%"=="N" set "FIREWALL_AUTO_APPLY=true"
 :AFTER_FIREWALL_PROMPT
 
@@ -448,7 +480,7 @@ echo:
 set "PORTABLE_CHOICE=Y"
 :: Unattended deploys: REFIX_PORTABLE_RUNTIME=Y/N (default Y)
 if not "%REFIX_PORTABLE_RUNTIME%"=="" set "PORTABLE_CHOICE=%REFIX_PORTABLE_RUNTIME%"
-if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "PORTABLE_CHOICE=Include portable runtime libraries? [Y/N] (Default: Y): "
+if not "%REFIX_NON_INTERACTIVE%"=="1" set /p "PORTABLE_CHOICE=Include portable runtime libraries? [Y/N] (Default: %PORTABLE_CHOICE%): "
 set "PORTABLE_RUNTIME=true"
 if /i "%PORTABLE_CHOICE%"=="N" set "PORTABLE_RUNTIME=false"
 if /i "%PORTABLE_CHOICE%"=="NO" set "PORTABLE_RUNTIME=false"
@@ -468,7 +500,16 @@ set "REFIX_GAME_NAME=%GAME_NAME%"
 set "REFIX_USER_NAME=%CUSTOM_USERNAME%"
 set "REFIX_REAL_APPID=%REAL_APPID%"
 set "REFIX_MASK_APPID=%MASK_APPID%"
-set "REFIX_LANGUAGE=english"
+set "CUSTOM_STEAMID=%PRESET_STEAMID%"
+if "%CUSTOM_STEAMID%"=="" set "CUSTOM_STEAMID=%EXISTING_STEAMID%"
+set "CUSTOM_LANGUAGE=%PRESET_LANGUAGE%"
+if "%CUSTOM_LANGUAGE%"=="" set "CUSTOM_LANGUAGE=english"
+set "ARBITRATION_MODE=%PRESET_NETWORK_MODE%"
+if "%ARBITRATION_MODE%"=="" set "ARBITRATION_MODE=auto"
+set "DEFAULT_REGION=%PRESET_DEFAULT_REGION%"
+if "%DEFAULT_REGION%"=="" set "DEFAULT_REGION=sa"
+set "REFIX_STEAM_ID=%CUSTOM_STEAMID%"
+set "REFIX_LANGUAGE=%CUSTOM_LANGUAGE%"
 set "REFIX_DLCS=%DLCS%"
 set "REFIX_DLC_MODE=%DLC_MODE%"
 set "REFIX_LISTEN_PORT=%LAN_PORT%"
@@ -482,7 +523,7 @@ if not exist "%BIN_DIR%\deploy_helper.ps1" (
 )
 
 echo [1/3] Running ReFix deployment and topology engine...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\deploy_helper.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -ExeDir "%EXE_DIR%" -EngineType "%ENGINE_TYPE%" -OnlineMode "%HELPER_MODE%" -GameName "%GAME_NAME%" -UserName "%CUSTOM_USERNAME%" -RealAppId "%REAL_APPID%" -MaskAppId "%MASK_APPID%" -Language "english" -DLCs "%DLCS%" -DLCMode "%DLC_MODE%" -ListenPort "%LAN_PORT%" -CustomBroadcasts "%CUSTOM_BROADCASTS%" -PhotonAppId "%PHOTON_APPID%" -PhotonRegion "%PHOTON_REGION%" -OverlayMode "%OVERLAY_MODE%" -PortableRuntime "%PORTABLE_RUNTIME%" -NetworkAdapter "%NETWORK_ADAPTER%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%BIN_DIR%\deploy_helper.ps1" -TargetDir "%TARGET_DIR%" -BinDir "%BIN_DIR%" -ExeDir "%EXE_DIR%" -EngineType "%ENGINE_TYPE%" -OnlineMode "%HELPER_MODE%" -GameName "%GAME_NAME%" -UserName "%CUSTOM_USERNAME%" -SteamId "%CUSTOM_STEAMID%" -RealAppId "%REAL_APPID%" -MaskAppId "%MASK_APPID%" -Language "%CUSTOM_LANGUAGE%" -DLCs "%DLCS%" -DLCMode "%DLC_MODE%" -ListenPort "%LAN_PORT%" -CustomBroadcasts "%CUSTOM_BROADCASTS%" -PhotonAppId "%PHOTON_APPID%" -PhotonRegion "%PHOTON_REGION%" -ArbitrationMode "%ARBITRATION_MODE%" -DefaultRegion "%DEFAULT_REGION%" -OverlayMode "%OVERLAY_MODE%" -PortableRuntime "%PORTABLE_RUNTIME%" -NetworkAdapter "%NETWORK_ADAPTER%" -IsolateSaves "%PRESET_ISOLATE_SAVES%" -InternetAccess "%PRESET_INTERNET_ACCESS%" -LocalIP "%PRESET_LOCAL_IP%" -FirstRunDialog "%PRESET_FIRST_RUN_DIALOG%" -OverlaySounds "%PRESET_OVERLAY_SOUNDS%" -OverlayShortcut "%PRESET_OVERLAY_SHORTCUT%" -OverlayOpenBehavior "%PRESET_OVERLAY_OPEN_BEHAVIOR%" -EnableIL2CPPBridge "%PRESET_IL2CPP_BRIDGE%" -OnlineServices "%PRESET_ONLINE_SERVICES%"
 if errorlevel 1 (
     echo:
     echo [ERROR] Deployment engine reported failure! Aborting.
@@ -571,6 +612,8 @@ echo:
 
 :: Offer one-click launch if game executable is found
 if "%GAME_EXE_PATH%"=="" goto SKIP_LAUNCH_OFFER
+if /i "%PRESET_LAUNCH_AFTER_DEPLOY%"=="Y" goto DO_LAUNCH_GAME
+if /i "%PRESET_LAUNCH_AFTER_DEPLOY%"=="N" goto SKIP_LAUNCH_OFFER
 if "%REFIX_NON_INTERACTIVE%"=="1" goto SKIP_LAUNCH_OFFER
 
 echo  Executable ready: "%GAME_EXE_PATH%"
@@ -578,6 +621,7 @@ echo:
 set "LAUNCH_NOW=Y"
 set /p "LAUNCH_NOW=Launch game now? [Y/N] (Default: Y): "
 if /i "%LAUNCH_NOW%"=="N" goto SKIP_LAUNCH_OFFER
+:DO_LAUNCH_GAME
 
 echo:
 echo [LAUNCH] Starting "%GAME_NAME%"...
