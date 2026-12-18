@@ -101,10 +101,13 @@ bool IsInUseAnywhere(const std::wstring& id);    // by any game on this PC (this
 std::optional<SteamSession> ReadSteamSession(std::wstring& error);
 // Every Steam account that has signed in on this PC (config\loginusers.vdf), signed in or not.
 std::vector<SteamSession> ReadSteamAccounts();
+bool IsSteamProfileDeleted(uint64_t steamId);
+void ClearSteamProfileDeleted(uint64_t steamId);
 // The profile of that Steam account (name and real SteamID), created on first use and listed in this game.
 // Saved; `all` is updated. A profile imported from the same account earlier is reused. The caller adds the
 // Steam avatar (profile_store does not depend on the image code).
-Profile EnsureSteamProfile(const SteamSession& session, std::vector<Profile>& all);
+// A deleted account with no existing profile is skipped during automatic import.
+std::optional<Profile> EnsureSteamProfile(const SteamSession& session, std::vector<Profile>& all);
 bool IsSteamProfile(const Profile& p);
 
 } // namespace profiles

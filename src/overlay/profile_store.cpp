@@ -402,6 +402,26 @@ bool Save(const Profile& p) {
     return GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+static std::wstring SteamDeletionKey(uint64_t steamId) {
+    return L"steam_" + std::to_wstring(steamId);
+}
+
+bool IsSteamProfileDeleted(uint64_t steamId) {
+    if (!steamId) return false;
+    const std::wstring syncIni = RootDir() + L"\\sync.ini";
+    const std::wstring key = SteamDeletionKey(steamId);
+    return GetPrivateProfileIntW(L"Deleted", key.c_str(), 0, syncIni.c_str()) != 0 ||
+           GetPrivateProfileIntW(L"Deleted", (key + L".rfxp").c_str(), 0, syncIni.c_str()) != 0;
+}
+
+void ClearSteamProfileDeleted(uint64_t steamId) {
+    if (!IsSteamProfileDeleted(steamId)) return;
+    const std::wstring syncIni = RootDir() + L"\\sync.ini";
+    const std::wstring key = SteamDeletionKey(steamId);
+    WritePrivateProfileStringW(L"Deleted", key.c_str(), nullptr, syncIni.c_str());
+    WritePrivateProfileStringW(L"Deleted", (key + L".rfxp").c_str(), nullptr, syncIni.c_str());
+}
+
 bool Remove(const std::wstring& id) {
     if (!IsValidId(id) || IsInUseAnywhere(id)) return false;
     if (auto p = Load(id)) {
@@ -409,8 +429,9 @@ bool Remove(const std::wstring& id) {
         WritePrivateProfileStringW(L"Deleted", id.c_str(), L"1", syncIni.c_str());
         WritePrivateProfileStringW(L"Deleted", (L"local_" + id + L".rfxp").c_str(), L"1", syncIni.c_str());
         if (p->steamId != 0) {
-            WritePrivateProfileStringW(L"Deleted", (L"steam_" + std::to_wstring(p->steamId)).c_str(), L"1", syncIni.c_str());
-            WritePrivateProfileStringW(L"Deleted", (L"steam_" + std::to_wstring(p->steamId) + L".rfxp").c_str(), L"1", syncIni.c_str());
+            const std::wstring key = SteamDeletionKey(p->steamId);
+            WritePrivateProfileStringW(L"Deleted", key.c_str(), L"1", syncIni.c_str());
+            WritePrivateProfileStringW(L"Deleted", (key + L".rfxp").c_str(), L"1", syncIni.c_str());
         }
     }
     // The definition goes first: a half-deleted folder never shows up as a profile again.
@@ -635,12 +656,17 @@ bool IsSteamProfile(const Profile& p) {
     return p.importedFromSteam && !p.guest;
 }
 
-Profile EnsureSteamProfile(const SteamSession& session, std::vector<Profile>& all) {
+std::optional<Profile> EnsureSteamProfile(const SteamSession& session, std::vector<Profile>& all) {
     auto it = std::find_if(all.begin(), all.end(), [&](const Profile& p) { return p.steamId == session.steamId; });
     Profile p;
     if (it != all.end()) {
         p = *it;
     } else {
+        if (IsSteamProfileDeleted(session.steamId)) {
+            ReFixLog("[Profiles] Skipped automatic import of deleted Steam account %llu",
+                     (unsigned long long)session.steamId);
+            return std::nullopt;
+        }
         p = MakeNew(session.name, all);
         p.steamId = session.steamId;
         ReFixLog("[Profiles] Created the Steam profile %s for %llu", ToUtf8(p.id).c_str(), (unsigned long long)p.steamId);
@@ -648,7 +674,7 @@ Profile EnsureSteamProfile(const SteamSession& session, std::vector<Profile>& al
     p.importedFromSteam = true;
     const bool added = AddGame(p, GameKey(), DefaultGameName(), false);
     if (it == all.end() || added || !it->importedFromSteam) {
-        Save(p);
+        if (!Save(p)) return std::nullopt;
         if (it == all.end()) all.insert(all.begin(), p);
         else *it = p;
     }
@@ -680,31 +706,46 @@ std::vector<SteamSession> ReadSteamAccounts() {
 }
 
 std::optional<SteamSession> ReadSteamSession(std::wstring& error) {
+    if (ReFixIsWine()) {
 #if REFIX_STEAM_LINK
-    if (ReFixIsWine() && steamlink::GetState() != steamlink::State::Off) {
         const auto state = steamlink::GetState();
         if (state == steamlink::State::Starting) {
             error = i18n::TW(L"Connecting to Steam. Try importing again once connected.",
                              L"Conectando a Steam. Intenta importar de nuevo cuando se conecte.");
             return std::nullopt;
         }
-        if (state != steamlink::State::Online || !steamlink::LocalSteamId()) {
+        const uint64_t steamId = steamlink::LocalSteamId();
+        if (state != steamlink::State::Online || !steamId) {
             error = i18n::TW(L"Could not connect to Steam. Check the Steam connection in the overlay.",
                              L"No se pudo conectar a Steam. Comprueba la conexión en la interfaz.");
             return std::nullopt;
         }
         SteamSession session;
-        session.steamId = steamlink::LocalSteamId();
+        session.steamId = steamId;
         const std::wstring path = SteamPath();
         if (!path.empty()) {
             session.name = PersonaFromLoginUsers(path, session.steamId);
             const std::wstring avatar = path + L"\\config\\avatarcache\\" + std::to_wstring(session.steamId) + L".png";
             if (GetFileAttributesW(avatar.c_str()) != INVALID_FILE_ATTRIBUTES) session.avatarPath = avatar;
         }
-        if (session.name.empty()) session.name = L"Steam " + std::to_wstring(session.steamId);
+        if (session.name.empty()) {
+            for (const Profile& p : LoadAll()) {
+                if (p.steamId == steamId) {
+                    session.name = p.name;
+                    break;
+                }
+            }
+        }
+        if (session.name.empty()) {
+            session.name = L"Steam " + std::to_wstring(steamId > kSteamIdBase ? (steamId - kSteamIdBase) : steamId);
+        }
         return session;
-    }
+#else
+        error = i18n::TW(L"SteamLink is required to verify a Steam session under Wine.",
+                         L"Se necesita SteamLink para verificar una sesión de Steam en Wine.");
+        return std::nullopt;
 #endif
+    }
     DWORD pid = 0, accountId = 0;
     if (!ReadActiveProcess(pid, accountId) || !IsProcessAlive(pid)) {
         error = i18n::TW(L"Steam is not running. Open it and sign in to import your account.",

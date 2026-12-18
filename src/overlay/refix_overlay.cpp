@@ -177,8 +177,10 @@ bool Allowed() {
 // `otherInstance`: another window of this game is open, so the player of this one has to say who they are.
 // `all`: the profiles of this game.
 // Profile of a Steam account with its cached Steam avatar (added once; a picture the player set later stays).
-Profile ImportSteamAccount(const SteamSession& acc, std::vector<Profile>& all) {
-    Profile p = profiles::EnsureSteamProfile(acc, all);
+std::optional<Profile> ImportSteamAccount(const SteamSession& acc, std::vector<Profile>& all) {
+    auto imported = profiles::EnsureSteamProfile(acc, all);
+    if (!imported) return std::nullopt;
+    Profile& p = *imported;
     if (p.customAvatar || acc.avatarPath.empty()) return p;
     std::wstring imgErr;
     CreateDirectoryW(profiles::ProfileDir(p.id).c_str(), nullptr);
@@ -303,15 +305,20 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
     };
     const bool steamInstalled = refix::steamlink::SteamInstalled();
     if (!session && ReFixIsWine() && WantSteamOnline(true)) {
-        // Under Proton the registry ActiveUser is often empty until SteamLink IPC connects.
+        // Proton's prefix can report a different account than the native Steam session.
         refix::steamlink::LicenseProbe probe;
         if (refix::steamlink::ProbeLicensesSync(appId, 0, probe) &&
             probe.steamSignedIn && probe.steamId > 76561197960265728ULL) {
             SteamSession s;
             s.steamId = probe.steamId;
-            s.name = probe.steamName.empty()
-                ? (L"Steam " + std::to_wstring(probe.steamId))
-                : FromUtf8(probe.steamName);
+            for (const SteamSession& remembered : profiles::ReadSteamAccounts()) {
+                if (remembered.steamId == probe.steamId) {
+                    s = remembered;
+                    break;
+                }
+            }
+            if (!probe.steamName.empty()) s.name = FromUtf8(probe.steamName);
+            if (s.name.empty()) s.name = L"Steam " + std::to_wstring(probe.steamId - 76561197960265728ULL);
             session = std::move(s);
             ReFixLog("[SteamLink] Wine/Proton probe resolved SteamID %llu early",
                      (unsigned long long)session->steamId);
@@ -335,12 +342,14 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
             }
         }
     }
-    if (steamInstalled) {
-        // Every Steam account of this PC is a profile; the signed-in one is the default while Steam is on.
+    if (steamInstalled || (ReFixIsWine() && session)) {
         std::optional<Profile> signedIn;
-        for (const SteamSession& acc : profiles::ReadSteamAccounts()) {
-            Profile p = ImportSteamAccount(acc, all);
-            if (session && acc.steamId == session->steamId) signedIn = p;
+        // Only the IPC-verified account is eligible for automatic import under Wine.
+        if (!ReFixIsWine()) {
+            for (const SteamSession& acc : profiles::ReadSteamAccounts()) {
+                auto imported = ImportSteamAccount(acc, all);
+                if (session && acc.steamId == session->steamId) signedIn = std::move(imported);
+            }
         }
         if (session && !signedIn) signedIn = ImportSteamAccount(*session, all);
         if (WantSteamOnline(session.has_value())) {

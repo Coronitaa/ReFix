@@ -1200,6 +1200,7 @@ void App::ImportProfile(const std::wstring& id) {
                  i18n::T("Its folder in %APPDATA%\\ReFix could not be written.", "No se pudo escribir su carpeta en %APPDATA%\\ReFix."));
         return;
     }
+    if (profiles::IsSteamProfile(p)) profiles::ClearSteamProfileDeleted(p.steamId);
     ReFixLog("[Overlay] Profile %s imported from another game", ToUtf8(p.id).c_str());
     ReFixOverlay::InvalidateAvatar(p.steamId);
     ReloadProfiles();
