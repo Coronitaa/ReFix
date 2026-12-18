@@ -8,7 +8,7 @@
 
 param(
     [string]$OutDir = "",
-    [string]$Version = "2.7.4"
+    [string]$Version = "2.7.6"
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,7 +41,7 @@ function Copy-Into([string]$relative) {
 }
 
 # Entry points
-foreach ($f in "AutoDeploy.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "Import_DLCs.bat", "ReFix.ini", "LICENSE") { Copy-Into $f }
+foreach ($f in "AutoDeploy.bat", "AutoDeploy.preset.example.bat", "AutoDeploy.sh", "Uninstall_ReFix.bat", "Uninstall_ReFix.sh", "Import_DLCs.bat", "ReFix.ini", "LICENSE") { Copy-Into $f }
 
 # Game mods AutoDeploy installs from the catalog without downloading them
 Get-ChildItem -LiteralPath (Join-Path $repo "refix_mods") -File | Where-Object { $_.Extension -in ".tsv", ".rfmod" } |
