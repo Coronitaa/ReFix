@@ -108,7 +108,11 @@ void TraceRoundedRect(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float 
     if (out.Size >= 2) dl->AddPolyline(out.Data, out.Size, col, ImDrawFlags_None, thick);
 }
 
-int Lang() { return i18n::Spanish() ? ach::kSpanish : ach::kEnglish; }
+int Lang() {
+    const ach::Lang gameLang = ach::ActiveLang();
+    if (gameLang != ach::kEnglish) return (int)gameLang;
+    return i18n::Spanish() ? (int)ach::kSpanish : (int)ach::kEnglish;
+}
 
 bool Concealed(const ach::Entry& e) { return e.def.hidden && !e.unlocked; }
 

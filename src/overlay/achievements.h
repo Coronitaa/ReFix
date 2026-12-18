@@ -16,7 +16,25 @@
 
 namespace refix::overlay::ach {
 
-enum Lang { kEnglish = 0, kSpanish = 1, kLangCount = 2 };
+enum Lang {
+    kEnglish = 0,
+    kSpanish = 1,
+    kSChinese = 2,
+    kTChinese = 3,
+    kJapanese = 4,
+    kKorean = 5,
+    kFrench = 6,
+    kGerman = 7,
+    kItalian = 8,
+    kRussian = 9,
+    kBrazilian = 10,
+    kPortuguese = 11,
+    kPolish = 12,
+    kTurkish = 13,
+    kThai = 14,
+    kUkrainian = 15,
+    kLangCount = 16
+};
 
 struct Def {
     std::string api;                 // API name the game uses
@@ -77,6 +95,7 @@ bool SchemaReady();
 std::wstring IconFile(const std::string& icon);
 
 Lang LangFromSteam(const char* steamLanguage);
+Lang ActiveLang();
 
 // HTTPS GET with the overlay's shared WinHTTP session (any thread). False unless HTTP 200 within maxBytes.
 bool WebGet(const std::wstring& host, const std::wstring& path, size_t maxBytes, std::string& out);
