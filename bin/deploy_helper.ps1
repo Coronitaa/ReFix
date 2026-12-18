@@ -721,6 +721,56 @@ EnableConsole = false
 # ------------------------------------------------------------
 # Helper: SteamStub DRM Detector & Automatic Unpacker
 # ------------------------------------------------------------
+function Test-IsSteamStubProtected {
+    param(
+        [string]$ExePath
+    )
+
+    $fs = $null
+    try {
+        if (-not (Test-Path -LiteralPath $ExePath)) { return $false }
+        $fs = [System.IO.File]::Open($ExePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        if ($fs.Length -lt 64) { return $false }
+
+        $dos = New-Object byte[] 64
+        if ($fs.Read($dos, 0, 64) -lt 64) { return $false }
+        if ($dos[0] -ne 0x4D -or $dos[1] -ne 0x5A) { return $false }
+
+        $eLfanew = [System.BitConverter]::ToInt32($dos, 0x3C)
+        if ($eLfanew -lt 64 -or ($eLfanew + 24) -gt $fs.Length) { return $false }
+
+        $fs.Position = $eLfanew
+        $coff = New-Object byte[] 24
+        if ($fs.Read($coff, 0, 24) -lt 24) { return $false }
+        if ($coff[0] -ne 0x50 -or $coff[1] -ne 0x45 -or $coff[2] -ne 0x00 -or $coff[3] -ne 0x00) { return $false }
+
+        $numSections = [System.BitConverter]::ToUInt16($coff, 6)
+        $optSize = [System.BitConverter]::ToUInt16($coff, 20)
+        if ($numSections -eq 0 -or $numSections -gt 96) { return $false }
+
+        $secTableOffset = [int64]$eLfanew + 24 + [int64]$optSize
+        $secTableBytes = [int64]$numSections * 40
+        if (($secTableOffset + $secTableBytes) -gt $fs.Length) { return $false }
+
+        $fs.Position = $secTableOffset
+        $secTable = New-Object byte[] $secTableBytes
+        if ($fs.Read($secTable, 0, $secTableBytes) -lt $secTableBytes) { return $false }
+
+        for ($i = 0; $i -lt $numSections; $i++) {
+            $rawName = [System.Text.Encoding]::ASCII.GetString($secTable, $i * 40, 8)
+            $secName = $rawName.TrimEnd([char]0)
+            if ($secName -ieq ".bind") {
+                return $true
+            }
+        }
+        return $false
+    } catch {
+        return $false
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
 function Unpack-SteamStubIfProtected {
     param(
         [string]$TargetFolder,
@@ -743,11 +793,8 @@ function Unpack-SteamStubIfProtected {
 
     foreach ($exe in $exeFiles) {
         try {
-            $bytes = [System.IO.File]::ReadAllBytes($exe.FullName)
-            if ($bytes.Length -lt 2048) { continue }
-            
-            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
-            if ($text -match "\.bind" -or $text -match "SteamDRMP\.dll") {
+            if ($exe.Length -lt 2048) { continue }
+            if (Test-IsSteamStubProtected -ExePath $exe.FullName) {
                 Write-Host "  [SteamStub DRM] Detected Valve SteamStub protection on: $($exe.Name)" -ForegroundColor Yellow
                 Write-Host "  [SteamStub DRM] Automatically unpacking with Steamless..." -ForegroundColor Cyan
                 

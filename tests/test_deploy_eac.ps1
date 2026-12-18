@@ -257,6 +257,59 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     Assert-True ($ini7Auto -notmatch "NetworkAdapter\s*=\s*wg0") "Case 7 __AUTO__ must clear NetworkAdapter"
     Write-Output "[PASS] Case 7: NetworkAdapter pinning, __AUTO__ clear, and select_adapter.ps1 syntax"
 
+    # ------------------------------------------------------------------
+    # Case 8: SteamStub PE .bind section-header detection (#24)
+    # ------------------------------------------------------------------
+    $parseErrs = $null
+    $deployAst = [System.Management.Automation.Language.Parser]::ParseFile($deployScript, [ref]$null, [ref]$parseErrs)
+    Assert-True ($parseErrs.Count -eq 0) "Case 8 deploy_helper.ps1 parse error"
+    $stubFnAst = $deployAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Test-IsSteamStubProtected"
+    }, $true)
+    Assert-True ($null -ne $stubFnAst) "Case 8 deploy_helper.ps1 must define Test-IsSteamStubProtected"
+    Invoke-Expression $stubFnAst.Extent.Text
+
+    function Write-PeWithSections([string]$Path, [string[]]$SectionNames, [byte[]]$TrailingPayload = @()) {
+        $secStart = 0x188
+        $dataStart = [Math]::Max(512, $secStart + 40 * $SectionNames.Length)
+        $buf = New-Object byte[] ($dataStart + $TrailingPayload.Length)
+        $buf[0] = 0x4D; $buf[1] = 0x5A
+        [System.BitConverter]::GetBytes([int]0x80).CopyTo($buf, 0x3C)
+        $buf[0x80] = 0x50; $buf[0x81] = 0x45
+        [System.BitConverter]::GetBytes([uint16]0x8664).CopyTo($buf, 0x84)
+        [System.BitConverter]::GetBytes([uint16]$SectionNames.Length).CopyTo($buf, 0x86)
+        [System.BitConverter]::GetBytes([uint16]0xF0).CopyTo($buf, 0x94)
+        [System.BitConverter]::GetBytes([uint16]0x20B).CopyTo($buf, 0x98)
+        for ($i = 0; $i -lt $SectionNames.Length; $i++) {
+            $nameBytes = [System.Text.Encoding]::ASCII.GetBytes($SectionNames[$i])
+            $copyLen = [Math]::Min(8, $nameBytes.Length)
+            [System.Array]::Copy($nameBytes, 0, $buf, $secStart + ($i * 40), $copyLen)
+        }
+        if ($TrailingPayload.Length -gt 0) {
+            [System.Array]::Copy($TrailingPayload, 0, $buf, $dataStart, $TrailingPayload.Length)
+        }
+        [System.IO.File]::WriteAllBytes($Path, $buf)
+    }
+
+    $c8 = Join-Path $tmpRoot "steamstub_pe_case"
+    New-Item -ItemType Directory -Path $c8 -Force | Out-Null
+    $c8DrmFree = Join-Path $c8 "drm_free_bind_string.exe"
+    $c8Packed = Join-Path $c8 "packed_steamstub.exe"
+    $c8PackedUpper = Join-Path $c8 "packed_steamstub_upper.exe"
+    $c8Truncated = Join-Path $c8 "truncated_non_pe.exe"
+
+    Write-PeWithSections $c8DrmFree @(".text", ".rdata") ([System.Text.Encoding]::ASCII.GetBytes("some.function.bind(this) in code"))
+    Write-PeWithSections $c8Packed @(".text", ".bind")
+    Write-PeWithSections $c8PackedUpper @(".text", ".BIND")
+    [System.IO.File]::WriteAllBytes($c8Truncated, [byte[]](0x4D, 0x5A, 0x90, 0x00))
+
+    Assert-True (-not (Test-IsSteamStubProtected -ExePath $c8DrmFree)) "Case 8 DRM-free PE containing '.bind(' string must NOT trigger SteamStub"
+    Assert-True (Test-IsSteamStubProtected -ExePath $c8Packed) "Case 8 PE with '.bind' section header MUST trigger SteamStub"
+    Assert-True (Test-IsSteamStubProtected -ExePath $c8PackedUpper) "Case 8 PE with '.BIND' section header MUST trigger SteamStub"
+    Assert-True (-not (Test-IsSteamStubProtected -ExePath $c8Truncated)) "Case 8 truncated/non-PE file must return false cleanly"
+    Write-Output "[PASS] Case 8: SteamStub PE .bind section-header detection"
+
     Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
