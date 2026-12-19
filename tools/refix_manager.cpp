@@ -1787,27 +1787,28 @@ void DrawIniEditorView(ImVec2 disp, GameEntry& game) {
     ImGui::Dummy(ImVec2(0, 12.0f * s));
 
     if (g_iniTab == 0) {
-        // Common high-frequency keys surfaced in Card 1 (auto-bound to actual entries in g_iniDoc)
-        struct CommonSpec { const char* sec; const char* key; const char* en; const char* es; const char* zh; };
+        // Common high-frequency keys surfaced in Card 1 (deduplicated across [User] and legacy [Steam] aliases)
+        struct CommonSpec {
+            const char* sec; const char* key;
+            const char* altSec; const char* altKey;
+            const char* en; const char* es; const char* zh;
+        };
         static const CommonSpec kCommon[] = {
-            { "user",    "name",              "Player Name",        "Nombre de jugador", "玩家名称 (User.Name)" },
-            { "steam",   "playername",        "Player Name",        "Nombre de jugador", "玩家名称 (PlayerName)" },
-            { "user",    "identitymode",      "Identity Mode",      "Modo de identidad", "SteamID 策略" },
-            { "steam",   "identitymode",      "Identity Mode",      "Modo de identidad", "SteamID 策略" },
-            { "user",    "steamid",           "Fixed SteamId",      "SteamId fijo",      "固定 SteamId" },
-            { "steam",   "steamid",           "Fixed SteamId",      "SteamId fijo",      "固定 SteamId" },
-            { "steam",   "language",          "Game Language",      "Idioma del juego",  "游戏与成就语言" },
-            { "steam",   "realappid",         "RealAppId",          "RealAppId",         "RealAppId" },
-            { "steam",   "maskappid",         "MaskAppId",          "MaskAppId",         "MaskAppId" },
-            { "steam",   "dlcs",              "DLCs",               "DLCs",              "DLC 解锁" },
-            { "steam",   "onlineservices",    "OnlineServices",     "OnlineServices",    "Steam 在线服务" },
-            { "network", "mode",              "Network Mode",       "Modo de red",       "网络仲裁模式" },
-            { "network", "custombroadcasts",  "CustomBroadcasts",   "CustomBroadcasts",  "自定义广播 IP" },
-            { "network", "localip",           "LocalIP",            "LocalIP",           "指定本机 IPv4" },
-            { "overlay", "enabled",           "ReFix Overlay",      "Overlay ReFix",     "启用 ReFix 浮窗" },
-            { "overlay", "blocksteamoverlay", "Block Steam Overlay","Bloquear Steam",    "屏蔽 Steam 原生浮窗" },
-            { "overlay", "displaymode",       "DisplayMode",        "DisplayMode",       "显示模式" },
-            { "eos",     "mode",              "EOS Mode",           "Modo EOS",          "EOS 模式" }
+            { "user",    "name",              "steam",   "playername",   "Player Name",        "Nombre de jugador", "玩家名称" },
+            { "user",    "identitymode",      "steam",   "identitymode", "Identity Mode",      "Modo de identidad", "SteamID 策略" },
+            { "user",    "steamid",           "steam",   "steamid",      "Fixed SteamId",      "SteamId fijo",      "固定 SteamId" },
+            { "steam",   "language",          nullptr,   nullptr,        "Game Language",      "Idioma del juego",  "游戏与成就语言" },
+            { "steam",   "realappid",         nullptr,   nullptr,        "RealAppId",          "RealAppId",         "RealAppId" },
+            { "steam",   "maskappid",         nullptr,   nullptr,        "MaskAppId",          "MaskAppId",         "MaskAppId" },
+            { "steam",   "dlcs",              "dlc",     "dlcmode",      "DLCs",               "DLCs",              "DLC 解锁" },
+            { "steam",   "onlineservices",    "network", "onlineservices","OnlineServices",    "OnlineServices",    "Steam 在线服务" },
+            { "network", "mode",              nullptr,   nullptr,        "Network Mode",       "Modo de red",       "网络仲裁模式" },
+            { "network", "custombroadcasts",  nullptr,   nullptr,        "CustomBroadcasts",   "CustomBroadcasts",  "自定义广播 IP" },
+            { "network", "localip",           nullptr,   nullptr,        "LocalIP",            "LocalIP",           "指定本机 IPv4" },
+            { "overlay", "enabled",           nullptr,   nullptr,        "ReFix Overlay",      "Overlay ReFix",     "启用 ReFix 浮窗" },
+            { "overlay", "blocksteamoverlay", nullptr,   nullptr,        "Block Steam Overlay","Bloquear Steam",    "屏蔽 Steam 原生浮窗" },
+            { "overlay", "displaymode",       nullptr,   nullptr,        "DisplayMode",        "DisplayMode",       "显示模式" },
+            { "eos",     "mode",              nullptr,   nullptr,        "EOS Mode",           "Modo EOS",          "EOS 模式" }
         };
 
         std::vector<bool> shownInCommon(g_iniDoc.entries.size(), false);
@@ -1815,12 +1816,19 @@ void DrawIniEditorView(ImVec2 disp, GameEntry& game) {
         ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Common Settings", "Ajustes frecuentes", "常用配置"));
         ImGui::Spacing();
         for (const auto& sp : kCommon) {
+            int primaryIdx = -1, altIdx = -1;
             for (size_t i = 0; i < g_iniDoc.entries.size(); ++i) {
-                auto& e = g_iniDoc.entries[i];
-                if (e.sectionLower == sp.sec && e.keyLower == sp.key) {
-                    DrawDynamicIniEntry(e, s, Tr(sp.en, sp.es, sp.zh));
-                    shownInCommon[i] = true;
-                    break;
+                const auto& e = g_iniDoc.entries[i];
+                if (primaryIdx < 0 && e.sectionLower == sp.sec && e.keyLower == sp.key) primaryIdx = (int)i;
+                if (sp.altSec && altIdx < 0 && e.sectionLower == sp.altSec && e.keyLower == sp.altKey) altIdx = (int)i;
+            }
+            int showIdx = (primaryIdx >= 0) ? primaryIdx : altIdx;
+            if (showIdx >= 0) {
+                DrawDynamicIniEntry(g_iniDoc.entries[showIdx], s, Tr(sp.en, sp.es, sp.zh));
+                shownInCommon[showIdx] = true;
+                if (primaryIdx >= 0 && altIdx >= 0) {
+                    g_iniDoc.entries[altIdx].value = g_iniDoc.entries[primaryIdx].value;
+                    shownInCommon[altIdx] = true;
                 }
             }
         }
