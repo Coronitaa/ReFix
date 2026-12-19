@@ -158,6 +158,22 @@ struct IniConfig {
     bool modsDevMode = false;
 };
 
+struct IniEntry {
+    std::string section;
+    std::string sectionLower;
+    std::string key;
+    std::string keyLower;
+    std::string value;
+    std::string comment;
+    size_t lineIndex = 0;
+};
+
+struct DynamicIniDoc {
+    std::vector<std::string> rawLines;
+    std::vector<std::string> sectionOrder;
+    std::vector<IniEntry> entries;
+};
+
 struct GlobalPreset {
     std::string mode = "lan_mixed";
     std::string language = "english";
@@ -242,6 +258,9 @@ bool g_showSettings = false;
 bool g_showIniModal = false;
 int g_iniTab = 0; // 0 Visual, 1 Raw
 IniConfig g_iniDraft;
+DynamicIniDoc g_iniDoc;
+bool g_showIniAdvanced = false;
+char g_iniSearchBuf[128] = {};
 std::string g_iniRawCache;
 
 bool g_showManualModal = false;
@@ -451,8 +470,10 @@ IniConfig ParseReFixIni(const std::wstring& path) {
         if (eq == std::string::npos) continue;
         std::string k = ToLowerAscii(Trim(t.substr(0, eq)));
         std::string v = Trim(t.substr(eq + 1));
-        if (section == "network") {
+        if (section == "online") {
             if (k == "mode") cfg.mode = v;
+        } else if (section == "network") {
+            if (k == "mode" && cfg.mode == "goldberg") { /* network arbitration mode */ }
             else if (k == "onlineservices") cfg.onlineServices = v;
             else if (k == "custombroadcasts") cfg.customBroadcasts = v;
         } else if (section == "steam") {
@@ -461,6 +482,12 @@ IniConfig ParseReFixIni(const std::wstring& path) {
             else if (k == "language") cfg.language = v;
             else if (k == "playername") cfg.playerName = v;
             else if (k == "identitymode") cfg.identityMode = v;
+            else if (k == "steamid") cfg.steamId = v;
+            else if (k == "dlcs") cfg.dlcMode = v;
+            else if (k == "onlineservices") cfg.onlineServices = v;
+        } else if (section == "user") {
+            if (k == "name" && !v.empty()) cfg.playerName = v;
+            else if (k == "identitymode" && !v.empty()) cfg.identityMode = v;
             else if (k == "steamid") cfg.steamId = v;
         } else if (section == "overlay") {
             if (k == "enabled") cfg.overlayEnabled = (ToLowerAscii(v) == "true" || v == "1");
@@ -475,6 +502,80 @@ IniConfig ParseReFixIni(const std::wstring& path) {
         }
     }
     return cfg;
+}
+
+DynamicIniDoc LoadDynamicIni(const std::wstring& path) {
+    DynamicIniDoc doc;
+    std::ifstream f(fs::path(path), std::ios::binary);
+    if (!f) return doc;
+    std::string line, curSec, curSecLow, pendingComment;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t idx = doc.rawLines.size();
+        doc.rawLines.push_back(line);
+
+        std::string t = Trim(line);
+        if (t.empty()) {
+            pendingComment.clear();
+            continue;
+        }
+        if (t[0] == ';' || t[0] == '#') {
+            std::string c = Trim(t.substr(1));
+            if (!c.empty() && c.find("====") == std::string::npos) {
+                if (!pendingComment.empty()) pendingComment += "\n";
+                pendingComment += c;
+            }
+            continue;
+        }
+        if (t.front() == '[' && t.back() == ']') {
+            curSec = Trim(t.substr(1, t.size() - 2));
+            curSecLow = ToLowerAscii(curSec);
+            pendingComment.clear();
+            if (std::find(doc.sectionOrder.begin(), doc.sectionOrder.end(), curSec) == doc.sectionOrder.end()) {
+                doc.sectionOrder.push_back(curSec);
+            }
+            continue;
+        }
+        size_t eq = t.find('=');
+        if (eq == std::string::npos) {
+            pendingComment.clear();
+            continue;
+        }
+        IniEntry e;
+        e.section = curSec;
+        e.sectionLower = curSecLow;
+        e.key = Trim(t.substr(0, eq));
+        e.keyLower = ToLowerAscii(e.key);
+        e.value = Trim(t.substr(eq + 1));
+        e.comment = pendingComment;
+        e.lineIndex = idx;
+        doc.entries.push_back(std::move(e));
+        pendingComment.clear();
+    }
+    return doc;
+}
+
+std::string SerializeDynamicIni(const DynamicIniDoc& doc) {
+    std::vector<std::string> lines = doc.rawLines;
+    for (const auto& e : doc.entries) {
+        if (e.lineIndex < lines.size()) {
+            lines[e.lineIndex] = e.key + " = " + e.value;
+        }
+    }
+    std::string out;
+    for (const auto& l : lines) {
+        out += l;
+        out += "\r\n";
+    }
+    return out;
+}
+
+bool WriteDynamicIni(const std::wstring& path, const DynamicIniDoc& doc) {
+    std::string merged = SerializeDynamicIni(doc);
+    std::ofstream out(fs::path(path), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(merged.data(), (std::streamsize)merged.size());
+    return out.good();
 }
 
 std::string MergeReFixIniText(const std::wstring& existingPath, const IniConfig& cfg) {
@@ -1485,127 +1586,309 @@ void DrawOnboarding(ImVec2 disp) {
 }
 
 // ---- Modals (Visual INI Editor, Manual Deploy, Global Settings, Task Log) ----
-void DrawIniEditorModal(GameEntry& game) {
-    if (!g_showIniModal) return;
-    ImGui::OpenPopup("##ini_modal");
-    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(660.0f * g_dpiScale, 560.0f * g_dpiScale), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("##ini_modal", &g_showIniModal, ImGuiWindowFlags_NoTitleBar)) {
-        if (g_fontHeading) ImGui::PushFont(g_fontHeading);
-        ImGui::Text("%s - %s", Tr("Visual ReFix.ini Editor", "Editor visual de ReFix.ini", "可视化修改 ReFix.ini"), game.name.c_str());
-        if (g_fontHeading) ImGui::PopFont();
-        ImGui::Spacing();
+// Auto-renders any IniEntry with the right control (toggle / enum / combo / text) + original comment tooltip
+void DrawDynamicIniEntry(IniEntry& e, float s, const char* displayLabel = nullptr) {
+    ImGui::PushID((int)e.lineIndex);
+    const std::string sk = e.sectionLower + "." + e.keyLower;
+    const char* label = displayLabel ? displayLabel : e.key.c_str();
+    const std::string vLow = ToLowerAscii(e.value);
 
-        std::string tabStr = g_iniTab == 0 ? "visual" : "raw";
-        if (SegmentedChoice("ini_tabs", tabStr, {
-            { "visual", Tr("Visual Controls", "Controles visuales", "可视化配置") },
-            { "raw",    Tr("Raw ReFix.ini Preview", "Vista previa INI", "原始 ReFix.ini 预览") }
-        })) {
-            g_iniTab = (tabStr == "visual") ? 0 : 1;
-            if (g_iniTab == 1) g_iniRawCache = MergeReFixIniText(Widen(game.iniPath), g_iniDraft);
+    auto showTip = [&]() {
+        if (!e.comment.empty() && ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(420.0f * s);
+            ImGui::TextUnformatted(e.comment.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
         }
-        ImGui::Separator();
+    };
 
-        ImGui::BeginChild("##ini_scroll", ImVec2(0, -48.0f * g_dpiScale), false);
-        if (g_iniTab == 0) {
-            ImGui::TextColored(U32ToV4(kColAccent), "[Steam]");
-            int langIdx = 0;
-            for (int i = 0; i < kSteamLangCount; ++i) if (g_iniDraft.language == kSteamLangs[i]) langIdx = i;
-            if (ImGui::Combo(Tr("Language", "Idioma", "游戏与成就语言"), &langIdx, kSteamLangs, kSteamLangCount)) {
-                g_iniDraft.language = kSteamLangs[langIdx];
+    auto drawSegmentedWithFallback = [&](std::vector<std::pair<std::string, std::string>> opts) {
+        bool found = false;
+        for (const auto& o : opts) {
+            if (ToLowerAscii(o.first) == vLow) {
+                e.value = o.first; // normalize case to match option key
+                found = true;
+                break;
             }
+        }
+        if (!found && !e.value.empty()) {
+            opts.push_back({ e.value, e.value });
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", label);
+        showTip();
+        ImGui::SameLine(230.0f * s);
+        std::vector<std::pair<const char*, const char*>> cOpts;
+        cOpts.reserve(opts.size());
+        for (const auto& o : opts) cOpts.push_back({ o.first.c_str(), o.second.c_str() });
+        SegmentedChoice("##seg", e.value, cOpts);
+        showTip();
+    };
 
-            char pbuf[128] = {};
-            strncpy_s(pbuf, g_iniDraft.playerName.c_str(), sizeof(pbuf) - 1);
-            if (ImGui::InputText(Tr("PlayerName", "Nombre", "玩家名称"), pbuf, sizeof(pbuf))) g_iniDraft.playerName = pbuf;
-
-            ImGui::Text("%s", Tr("IdentityMode", "Modo de identidad", "SteamID 策略"));
-            ImGui::SameLine();
-            SegmentedChoice("ini_idmode", g_iniDraft.identityMode, { { "auto", "auto" }, { "fixed", "fixed" } });
-
-            char sidBuf[64] = {};
-            strncpy_s(sidBuf, g_iniDraft.steamId.c_str(), sizeof(sidBuf) - 1);
-            ImGui::BeginDisabled(g_iniDraft.identityMode == "auto");
-            if (ImGui::InputText("SteamId", sidBuf, sizeof(sidBuf))) g_iniDraft.steamId = sidBuf;
-            ImGui::EndDisabled();
-
-            char rApp[32] = {}, mApp[32] = {};
-            strncpy_s(rApp, g_iniDraft.realAppId.c_str(), sizeof(rApp) - 1);
-            strncpy_s(mApp, g_iniDraft.maskAppId.c_str(), sizeof(mApp) - 1);
-            if (ImGui::InputText("RealAppId", rApp, sizeof(rApp))) g_iniDraft.realAppId = rApp;
-            if (ImGui::InputText("MaskAppId", mApp, sizeof(mApp))) g_iniDraft.maskAppId = mApp;
-
-            ImGui::Spacing();
-            ImGui::TextColored(U32ToV4(kColAccent), "[Network]");
-            char bcast[256] = {};
-            strncpy_s(bcast, g_iniDraft.customBroadcasts.c_str(), sizeof(bcast) - 1);
-            if (ImGui::InputText("CustomBroadcasts", bcast, sizeof(bcast))) g_iniDraft.customBroadcasts = bcast;
-            ImGui::Text("OnlineServices");
-            ImGui::SameLine();
-            SegmentedChoice("ini_os", g_iniDraft.onlineServices, { { "off", "off" }, { "on", "on" } });
-
-            ImGui::Spacing();
-            ImGui::TextColored(U32ToV4(kColAccent), "[Overlay]");
-            ImGui::AlignTextToFramePadding();
-            ImGui::Text("%s", Tr("Enable ReFix Overlay", "Activar Overlay ReFix", "启用 ReFix 游戏内浮窗"));
-            ImGui::SameLine();
-            ToggleSwitch("##ini_ov_en", &g_iniDraft.overlayEnabled);
-
-            ImGui::AlignTextToFramePadding();
-            ImGui::Text("%s", Tr("Block Steam Overlay", "Bloquear Overlay Steam", "屏蔽 Steam 原生浮窗"));
-            ImGui::SameLine();
-            ToggleSwitch("##ini_ov_blk", &g_iniDraft.blockSteamOverlay);
-
-            std::string dmStr = std::to_string(g_iniDraft.displayMode);
-            ImGui::Text("DisplayMode");
-            ImGui::SameLine();
-            if (SegmentedChoice("ini_dm", dmStr, { { "0", "0 Fullscreen" }, { "1", "1 Windowed" }, { "2", "2 Borderless" } })) {
-                g_iniDraft.displayMode = atoi(dmStr.c_str());
+    if (vLow == "true" || vLow == "false") {
+        bool b = (vLow == "true");
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(label);
+        showTip();
+        ImGui::SameLine(230.0f * s);
+        if (ToggleSwitch("##tog", &b)) {
+            e.value = b ? "true" : "false";
+        }
+        showTip();
+    } else if (sk == "steam.language") {
+        std::vector<std::string> langs;
+        int curIdx = -1;
+        for (int i = 0; i < kSteamLangCount; ++i) {
+            langs.push_back(kSteamLangs[i]);
+            if (ToLowerAscii(kSteamLangs[i]) == vLow) curIdx = i;
+        }
+        if (curIdx < 0) {
+            curIdx = (int)langs.size();
+            langs.push_back(e.value.empty() ? "english" : e.value);
+        }
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", label);
+        showTip();
+        ImGui::SameLine(230.0f * s);
+        ImGui::SetNextItemWidth(260.0f * s);
+        if (ImGui::BeginCombo("##lang", langs[curIdx].c_str())) {
+            for (int i = 0; i < (int)langs.size(); ++i) {
+                if (ImGui::Selectable(langs[i].c_str(), i == curIdx)) e.value = langs[i];
             }
+            ImGui::EndCombo();
+        }
+        showTip();
+    } else if (sk == "user.identitymode" || sk == "steam.identitymode") {
+        drawSegmentedWithFallback({ { "auto", "auto" }, { "fixed", "fixed" } });
+    } else if (sk == "network.mode") {
+        drawSegmentedWithFallback({ { "auto", "auto" }, { "force_p2p", "force_p2p" }, { "force_relay", "force_relay" }, { "force_lan", "force_lan" }, { "offline", "offline" } });
+    } else if (sk == "network.internetaccess") {
+        drawSegmentedWithFallback({ { "allow", "allow" }, { "block", "block" } });
+    } else if (sk == "steam.onlineservices" || sk == "network.onlineservices") {
+        drawSegmentedWithFallback({ { "auto", "auto" }, { "on", "on" }, { "off", "off" } });
+    } else if (sk == "steam.dlcs" || sk == "dlc.dlcmode") {
+        drawSegmentedWithFallback({ { "all", "all" }, { "none", "none" }, { "custom", "custom" } });
+    } else if (sk == "online.mode") {
+        drawSegmentedWithFallback({ { "goldberg", "goldberg" }, { "valve", "valve" }, { "photon", "photon" } });
+    } else if (sk == "eos.mode") {
+        drawSegmentedWithFallback({ { "emulated", "emulated" }, { "auto", "auto" }, { "offline", "offline" }, { "disabled", "disabled" } });
+    } else if (sk == "photon.backend") {
+        drawSegmentedWithFallback({ { "ReFixCloud", "ReFixCloud" }, { "OfficialPhoton", "OfficialPhoton" }, { "CustomPhoton", "CustomPhoton" } });
+    } else if (sk == "photon.regionmode") {
+        drawSegmentedWithFallback({ { "dynamic", "dynamic" }, { "auto", "auto" }, { "fixed", "fixed" } });
+    } else if (sk == "photon.defaultregion") {
+        drawSegmentedWithFallback({ { "sa", "sa" }, { "us", "us" }, { "eu", "eu" }, { "asia", "asia" }, { "jp", "jp" }, { "ru", "ru" } });
+    } else if (sk == "playfab.backend") {
+        drawSegmentedWithFallback({ { "auto", "auto" }, { "ReFixPlayFab", "ReFixPlayFab" }, { "OfficialPlayFab", "OfficialPlayFab" } });
+    } else if (sk == "voice.backend") {
+        drawSegmentedWithFallback({ { "PhotonVoice", "PhotonVoice" }, { "EOSRTC", "EOSRTC" }, { "SteamVoice", "SteamVoice" }, { "Disabled", "Disabled" } });
+    } else if (sk == "matchmaking.lobbydistancefilter") {
+        drawSegmentedWithFallback({ { "close", "close" }, { "default", "default" }, { "far", "far" }, { "worldwide", "worldwide" } });
+    } else if (sk == "overlay.displaymode") {
+        drawSegmentedWithFallback({ { "0", "0 Fullscreen" }, { "1", "1 Windowed" }, { "2", "2 Borderless" } });
+    } else if (sk == "overlay.openbehavior") {
+        drawSegmentedWithFallback({ { "0", "0 Keep active" }, { "1", "1 Mute" }, { "2", "2 Pause" } });
+    } else if (sk == "overlay.shortcut") {
+        static const char* kSc[] = { "0 - Shift+Tab", "1 - Ctrl+Tab", "2 - Shift+F1", "3 - Shift+F2", "4 - F11", "5 - F12", "6 - Home", "7 - Insert" };
+        int idx = std::clamp(atoi(e.value.c_str()), 0, 7);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", label);
+        showTip();
+        ImGui::SameLine(230.0f * s);
+        ImGui::SetNextItemWidth(220.0f * s);
+        if (ImGui::Combo("##sc", &idx, kSc, 8)) e.value = std::to_string(idx);
+        showTip();
+    } else {
+        char buf[512] = {};
+        strncpy_s(buf, e.value.c_str(), sizeof(buf) - 1);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", label);
+        showTip();
+        ImGui::SameLine(230.0f * s);
+        ImGui::SetNextItemWidth(std::max(220.0f * s, ImGui::GetContentRegionAvail().x - 16.0f * s));
+        if (ImGui::InputText("##txt", buf, sizeof(buf))) e.value = buf;
+        showTip();
+    }
+    ImGui::PopID();
+}
 
-            ImGui::Spacing();
-            ImGui::TextColored(U32ToV4(kColAccent), "[DLC & EOS & Mods]");
-            ImGui::Text("DLCMode");
-            ImGui::SameLine();
-            SegmentedChoice("ini_dlc", g_iniDraft.dlcMode, { { "none", "none" }, { "all", "all" }, { "custom", "custom" } });
-            ImGui::Text("EOS.Mode");
-            ImGui::SameLine();
-            SegmentedChoice("ini_eos", g_iniDraft.eosMode, { { "auto", "auto" }, { "offline", "offline" }, { "disabled", "disabled" } });
-            ImGui::AlignTextToFramePadding();
-            ImGui::Text("Mods.DevMode");
-            ImGui::SameLine();
-            ToggleSwitch("##ini_dev", &g_iniDraft.modsDevMode);
+void DrawIniEditorView(ImVec2 disp, GameEntry& game) {
+    const float s = g_dpiScale;
+    const float topH = 56.0f * s;
+
+    // Top Bar
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColPanel));
+    ImGui::BeginChild("##ini_topbar", ImVec2(disp.x, topH), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
+
+    ImGui::SetCursorPos(ImVec2(18.0f * s, 11.0f * s));
+    if (ImGui::Button(Tr("<- Back to Library", "<- Volver", "<- 返回游戏库"), ImVec2(148.0f * s, 34.0f * s))) {
+        g_showIniModal = false;
+    }
+    ImGui::SameLine(0.0f, 16.0f * s);
+    ImGui::SetCursorPosY(16.0f * s);
+    if (g_fontHeading) ImGui::PushFont(g_fontHeading);
+    ImGui::TextColored(U32ToV4(kColAccent), "%s - %s", Tr("ReFix.ini Editor", "Editor de ReFix.ini", "编辑 ReFix.ini"), game.name.c_str());
+    if (g_fontHeading) ImGui::PopFont();
+
+    const float noteW = 128.0f * s;
+    const float saveW = 124.0f * s;
+    const float gap = 10.0f * s;
+    ImGui::SetCursorPos(ImVec2(disp.x - noteW - saveW - gap - 18.0f * s, 11.0f * s));
+    if (ImGui::Button(Tr("Open Notepad", "Bloc de notas", "记事本打开"), ImVec2(noteW, 34.0f * s))) {
+        ShellExecuteW(g_hwnd, L"open", Widen(game.iniPath).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (AccentButton(Tr("Save INI", "Guardar INI", "保存配置"), ImVec2(saveW, 34.0f * s))) {
+        if (WriteDynamicIni(Widen(game.iniPath), g_iniDoc)) {
+            game.ini = ParseReFixIni(Widen(game.iniPath));
+            if (!game.ini.realAppId.empty()) game.appId = game.ini.realAppId;
+            g_showIniModal = false;
+            ShowToast(Tr("Saved ReFix.ini", "ReFix.ini guardado", "已无损保存 ReFix.ini"));
         } else {
-            ImGui::TextColored(U32ToV4(kColMuted), "%s", game.iniPath.c_str());
-            ImGui::InputTextMultiline("##raw_ini", g_iniRawCache.data(), g_iniRawCache.size() + 1,
-                                      ImVec2(-1, -8), ImGuiInputTextFlags_ReadOnly);
+            ShowToast(Tr("Failed to write ReFix.ini", "Error al escribir ReFix.ini", "写入 ReFix.ini 失败"), kColDanger);
+        }
+    }
+    ImGui::EndChild();
+
+    // Scrollable Centered Content
+    ImGui::BeginChild("##ini_page_scroll", ImVec2(disp.x, disp.y - topH), false);
+    const float colW = std::min(840.0f * s, disp.x - 40.0f * s);
+    const float colX = std::max(20.0f * s, (disp.x - colW) * 0.5f);
+
+    auto beginCard = [&](const char* id) {
+        ImGui::SetCursorPosX(colX);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColPanel));
+        ImGui::PushStyleColor(ImGuiCol_Border, U32ToV4(kColBorder));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * s, 18.0f * s));
+        ImGui::BeginChild(id, ImVec2(colW, 0.0f),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY);
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
+    };
+
+    ImGui::Dummy(ImVec2(0, 14.0f * s));
+    ImGui::SetCursorPosX(colX);
+    std::string tabStr = g_iniTab == 0 ? "visual" : "raw";
+    if (SegmentedChoice("ini_tabs", tabStr, {
+        { "visual", Tr("Visual Controls (Auto-Detected)", "Controles visuales", "可视化配置 (自动识别)") },
+        { "raw",    Tr("Raw ReFix.ini Preview", "Vista previa INI", "原始 ReFix.ini 预览") }
+    })) {
+        g_iniTab = (tabStr == "visual") ? 0 : 1;
+        if (g_iniTab == 1) g_iniRawCache = SerializeDynamicIni(g_iniDoc);
+    }
+    ImGui::SameLine(0.0f, 16.0f * s);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(U32ToV4(kColMuted), "%s", Tr("Hover any field for ReFix.ini comments", "Pasa el raton para ver notas", "悬停任意项可查看原文件注释"));
+
+    ImGui::Dummy(ImVec2(0, 12.0f * s));
+
+    if (g_iniTab == 0) {
+        // Common high-frequency keys surfaced in Card 1 (auto-bound to actual entries in g_iniDoc)
+        struct CommonSpec { const char* sec; const char* key; const char* en; const char* es; const char* zh; };
+        static const CommonSpec kCommon[] = {
+            { "user",    "name",              "Player Name",        "Nombre de jugador", "玩家名称 (User.Name)" },
+            { "steam",   "playername",        "Player Name",        "Nombre de jugador", "玩家名称 (PlayerName)" },
+            { "user",    "identitymode",      "Identity Mode",      "Modo de identidad", "SteamID 策略" },
+            { "steam",   "identitymode",      "Identity Mode",      "Modo de identidad", "SteamID 策略" },
+            { "user",    "steamid",           "Fixed SteamId",      "SteamId fijo",      "固定 SteamId" },
+            { "steam",   "steamid",           "Fixed SteamId",      "SteamId fijo",      "固定 SteamId" },
+            { "steam",   "language",          "Game Language",      "Idioma del juego",  "游戏与成就语言" },
+            { "steam",   "realappid",         "RealAppId",          "RealAppId",         "RealAppId" },
+            { "steam",   "maskappid",         "MaskAppId",          "MaskAppId",         "MaskAppId" },
+            { "steam",   "dlcs",              "DLCs",               "DLCs",              "DLC 解锁" },
+            { "steam",   "onlineservices",    "OnlineServices",     "OnlineServices",    "Steam 在线服务" },
+            { "network", "mode",              "Network Mode",       "Modo de red",       "网络仲裁模式" },
+            { "network", "custombroadcasts",  "CustomBroadcasts",   "CustomBroadcasts",  "自定义广播 IP" },
+            { "network", "localip",           "LocalIP",            "LocalIP",           "指定本机 IPv4" },
+            { "overlay", "enabled",           "ReFix Overlay",      "Overlay ReFix",     "启用 ReFix 浮窗" },
+            { "overlay", "blocksteamoverlay", "Block Steam Overlay","Bloquear Steam",    "屏蔽 Steam 原生浮窗" },
+            { "overlay", "displaymode",       "DisplayMode",        "DisplayMode",       "显示模式" },
+            { "eos",     "mode",              "EOS Mode",           "Modo EOS",          "EOS 模式" }
+        };
+
+        std::vector<bool> shownInCommon(g_iniDoc.entries.size(), false);
+        beginCard("##ini_card_common");
+        ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Common Settings", "Ajustes frecuentes", "常用配置"));
+        ImGui::Spacing();
+        for (const auto& sp : kCommon) {
+            for (size_t i = 0; i < g_iniDoc.entries.size(); ++i) {
+                auto& e = g_iniDoc.entries[i];
+                if (e.sectionLower == sp.sec && e.keyLower == sp.key) {
+                    DrawDynamicIniEntry(e, s, Tr(sp.en, sp.es, sp.zh));
+                    shownInCommon[i] = true;
+                    break;
+                }
+            }
         }
         ImGui::EndChild();
 
-        ImGui::Separator();
-        if (ImGui::Button(Tr("Open in Notepad", "Abrir en Bloc", "记事本打开"))) {
-            ShellExecuteW(g_hwnd, L"open", Widen(game.iniPath).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ImGui::Dummy(ImVec2(0, 14.0f * s));
+
+        // Collapsible Advanced Drawer: automatically renders EVERY remaining section & key from ReFix.ini
+        ImGui::SetCursorPosX(colX);
+        const char* advBtn = g_showIniAdvanced
+            ? Tr("v  All Advanced INI Sections (Hide)", "v  Todas las secciones avanzadas (Ocultar)", "v  全部高级配置项 (按原文件分段自动识别 - 点击收起)")
+            : Tr(">  All Advanced INI Sections (Auto-Detected from ReFix.ini)", ">  Todas las secciones avanzadas (Auto-detectadas)", ">  全部高级配置项 (自动识别 ReFix.ini 剩余全部字段)");
+        ImGui::PushStyleColor(ImGuiCol_Button, U32ToV4(kColRaised));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, U32ToV4(kColRowHover));
+        ImGui::PushStyleColor(ImGuiCol_Text, U32ToV4(kColAccent));
+        if (ImGui::Button(advBtn, ImVec2(colW, 36.0f * s))) {
+            g_showIniAdvanced = !g_showIniAdvanced;
         }
-        ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f * g_dpiScale);
-        if (ImGui::Button(Tr("Cancel", "Cancelar", "取消"), ImVec2(85.0f * g_dpiScale, 0))) {
-            g_showIniModal = false;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (AccentButton(Tr("Save", "Guardar", "保存配置"), ImVec2(100.0f * g_dpiScale, 0))) {
-            if (WriteReFixIni(Widen(game.iniPath), g_iniDraft)) {
-                game.ini = g_iniDraft;
-                game.appId = g_iniDraft.realAppId;
-                ShowToast(Tr("Saved ReFix.ini", "ReFix.ini guardado", "已保存 ReFix.ini"));
-            } else {
-                ShowToast(Tr("Failed to write ReFix.ini", "Error al escribir ReFix.ini", "写入 ReFix.ini 失败"), kColDanger);
+        ImGui::PopStyleColor(3);
+
+        if (g_showIniAdvanced) {
+            ImGui::Dummy(ImVec2(0, 10.0f * s));
+            ImGui::SetCursorPosX(colX);
+            ImGui::SetNextItemWidth(colW);
+            ImGui::InputTextWithHint("##ini_adv_search",
+                                     Tr("Filter keys or sections (e.g. Photon, Voice, Port, Log)...",
+                                        "Filtrar claves o secciones...",
+                                        "快速搜索配置项或分段名 (如 Photon、Voice、Port、Log)..."),
+                                     g_iniSearchBuf, sizeof(g_iniSearchBuf));
+            const std::string q = ToLowerAscii(Trim(g_iniSearchBuf));
+
+            for (const auto& secName : g_iniDoc.sectionOrder) {
+                std::string secLow = ToLowerAscii(secName);
+                std::vector<size_t> idxs;
+                for (size_t i = 0; i < g_iniDoc.entries.size(); ++i) {
+                    if (shownInCommon[i]) continue;
+                    const auto& e = g_iniDoc.entries[i];
+                    if (e.sectionLower != secLow) continue;
+                    if (!q.empty() && e.sectionLower.find(q) == std::string::npos &&
+                        e.keyLower.find(q) == std::string::npos &&
+                        ToLowerAscii(e.value).find(q) == std::string::npos) continue;
+                    idxs.push_back(i);
+                }
+                if (idxs.empty()) continue;
+
+                ImGui::Dummy(ImVec2(0, 10.0f * s));
+                std::string cid = "##ini_sec_" + secLow;
+                beginCard(cid.c_str());
+                ImGui::TextColored(U32ToV4(kColAccent), "[%s]", secName.c_str());
+                ImGui::Spacing();
+                for (size_t idx : idxs) {
+                    DrawDynamicIniEntry(g_iniDoc.entries[idx], s);
+                }
+                ImGui::EndChild();
             }
-            g_showIniModal = false;
-            ImGui::CloseCurrentPopup();
         }
-        ImGui::EndPopup();
+    } else {
+        beginCard("##ini_card_raw");
+        ImGui::TextColored(U32ToV4(kColMuted), "%s", game.iniPath.c_str());
+        ImGui::Spacing();
+        ImGui::InputTextMultiline("##raw_ini", g_iniRawCache.data(), g_iniRawCache.size() + 1,
+                                  ImVec2(-1.0f, std::max(360.0f * s, disp.y - topH - 180.0f * s)),
+                                  ImGuiInputTextFlags_ReadOnly);
+        ImGui::EndChild();
     }
+
+    ImGui::Dummy(ImVec2(0, 24.0f * s));
+    ImGui::EndChild();
 }
 
 void DrawManualDeployModal(GameEntry& game) {
@@ -2249,8 +2532,10 @@ void DrawMainManager(ImVec2 disp) {
             }
             ImGui::SameLine(0.0f, 10.0f * s);
             if (ImGui::Button(Tr("Edit ReFix.ini", "Editar ReFix.ini", "修改 ini"), ImVec2(134.0f * s, bh))) {
-                g_iniDraft = g.ini;
+                g_iniDoc = LoadDynamicIni(Widen(g.iniPath));
                 g_iniTab = 0;
+                g_showIniAdvanced = false;
+                g_iniSearchBuf[0] = '\0';
                 g_showIniModal = true;
             }
             ImGui::SameLine(0.0f, 10.0f * s);
@@ -2295,7 +2580,6 @@ void DrawMainManager(ImVec2 disp) {
         }
         ImGui::EndChild();
 
-        DrawIniEditorModal(g);
         DrawManualDeployModal(g);
 
         if (g_showAppIdPrompt) {
@@ -2494,7 +2778,7 @@ void LoadFonts(float scale) {
     // Prevents DX11 16384px texture atlas overflow at high DPI + XL font scale
     ImFontGlyphRangesBuilder builder;
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-    builder.AddText("“”、。一上下不与个中为事互以仲件体你使侧便保修停允入全关内册写准出击列则删别到制前剪功加务动化区卡即卸原取口可右名后听启呼回固在域填墙复多大失夹套始子字存完官定实家导将小少尚就局屏左已常并序库开式引弹当录志快戏成或所手打执扫找拟择持指按捷接推描提搜携支收改放效数文料新方日时显暂有服未本机板查标根框桌档桥模次欢正此步注流浏浮消添游火点版特玩理生用界略的监目直真知确示离称程窗端策简管索级纯线络继续编网置署联自至荐蔽虚行表裁规视览角解言认记许设访识词询语请败贴资起跳载辑输过迎运返还进退选通部配重锁键闭问防除随隔静面音预首高默，：");
+    builder.AddText("“”、。一上下不与个中为义事互以仲件任体余你使侧便保修停允入全关内册写准出击分列则删别到制前剩剪功加务动化区卡即卸原取口可右名后听启呼回固在域填墙复多大失夹套如始子字存完官定实家导将小少尚就局屏左已常并广序库开式引弹当录志快悬意戏成或所手打执扫找拟择持指按损捷接推描提搜携播支收改放效数文料新方无日时显暂有服未本机板查标根框桌档桥模次欢正此步段注流浏浮消添游火点版特玩理生用界略的监目直看真知确示离称程窗端策简管索级纯线络继续编网置署联自至荐蔽虚行表裁规视览角解言认记许设访识词询语请败贴资起跳载辑输过迎运返还进退选通速部配释重锁键闭问防除随隔静面音项预首高默，：");
     for (const auto& g : g_games) builder.AddText(g.name.c_str());
     g_cjkRanges.clear();
     builder.BuildRanges(&g_cjkRanges);
@@ -2561,6 +2845,7 @@ void RenderFrame() {
 
         if (g_onboarding) DrawOnboarding(disp);
         else if (g_showSettings) DrawSettingsView(disp);
+        else if (g_showIniModal && g_selectedIdx >= 0 && g_selectedIdx < (int)g_games.size()) DrawIniEditorView(disp, g_games[g_selectedIdx]);
         else DrawMainManager(disp);
 
         ImGui::End();
