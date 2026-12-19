@@ -2387,39 +2387,67 @@ if ($EngineType -eq "Unity") {
             exit 1
         }
 
-        # Deploy winhttp.dll (doorstop proxy) to game root
+        $bepinexDir = Join-Path $TargetDir "BepInEx"
+        $bepinexMarker = Join-Path $bepinexDir ".refix_bepinex"
+        $hadUserBepInEx = (Test-Path -LiteralPath $bepinexDir) -and (-not (Test-Path -LiteralPath $bepinexMarker))
+        $manifestPath = Join-Path $TargetDir ".refix_installed"
+        $recordInstalled = {
+            param([string]$relPath)
+            if (-not ((Test-Path -LiteralPath $manifestPath) -and (Get-Content -LiteralPath $manifestPath -ErrorAction SilentlyContinue) -contains $relPath)) {
+                Add-Content -LiteralPath $manifestPath -Value $relPath
+            }
+        }
+
+        # Deploy winhttp.dll (doorstop proxy) to game root; preserve user-owned BepInEx doorstop if already present
         $winhttpSrc = Join-Path $bepinexSrc "winhttp.dll"
-        if (Test-Path $winhttpSrc) {
+        $winhttpDst = Join-Path $TargetDir "winhttp.dll"
+        if ((Test-Path $winhttpSrc) -and ((-not $hadUserBepInEx) -or (-not (Test-Path -LiteralPath $winhttpDst)))) {
+            $winhttpExisted = Test-Path -LiteralPath $winhttpDst
             Copy-Item -Path $winhttpSrc -Destination $TargetDir -Force
+            if (-not $winhttpExisted) { & $recordInstalled "winhttp.dll" }
             Write-Host "  [OK] Deployed winhttp.dll (BepInEx doorstop) to game root" -ForegroundColor Green
+        } elseif ($hadUserBepInEx) {
+            Write-Host "  [INFO] Preserving existing user winhttp.dll for BepInEx" -ForegroundColor DarkGray
         }
 
-        # Deploy doorstop_config.ini to game root
+        # Deploy doorstop_config.ini to game root; preserve user-owned config if already present
         $doorstopSrc = Join-Path $bepinexSrc "doorstop_config.ini"
-        if (Test-Path $doorstopSrc) {
+        $doorstopDst = Join-Path $TargetDir "doorstop_config.ini"
+        if ((Test-Path $doorstopSrc) -and ((-not $hadUserBepInEx) -or (-not (Test-Path -LiteralPath $doorstopDst)))) {
+            $doorstopExisted = Test-Path -LiteralPath $doorstopDst
             Copy-Item -Path $doorstopSrc -Destination $TargetDir -Force
+            if (-not $doorstopExisted) { & $recordInstalled "doorstop_config.ini" }
             Write-Host "  [OK] Deployed doorstop_config.ini to game root" -ForegroundColor Green
+        } elseif ($hadUserBepInEx) {
+            Write-Host "  [INFO] Preserving existing user doorstop_config.ini" -ForegroundColor DarkGray
         }
 
-        # Deploy BepInEx/core/ directory
+        # Deploy BepInEx/core/ only when ReFix owns BepInEx (do not overwrite user-installed BepInEx)
         $coreSrc = Join-Path $bepinexSrc "core"
         $coreDst = Join-Path $TargetDir "BepInEx\core"
-        if (-not (Test-Path $coreDst)) { New-Item -ItemType Directory -Path $coreDst -Force | Out-Null }
-        Copy-Item -Path "$coreSrc\*" -Destination $coreDst -Recurse -Force
-        Write-Host "  [OK] Deployed BepInEx\core\ ($(Get-ChildItem $coreDst -File | Measure-Object | Select-Object -Exp Count) files)" -ForegroundColor Green
+        if (-not $hadUserBepInEx) {
+            if (-not (Test-Path $coreDst)) { New-Item -ItemType Directory -Path $coreDst -Force | Out-Null }
+            Copy-Item -Path "$coreSrc\*" -Destination $coreDst -Recurse -Force
+            Set-Content -LiteralPath $bepinexMarker -Value "refix" -NoNewline
+            Write-Host "  [OK] Deployed BepInEx\core\ ($(Get-ChildItem $coreDst -File | Measure-Object | Select-Object -Exp Count) files)" -ForegroundColor Green
+        } else {
+            Write-Host "  [INFO] Existing user BepInEx detected; adding ReFix plugin only (Uninstall will preserve user mods)" -ForegroundColor Yellow
+        }
 
-        # Deploy UniversalPhotonFix plugin
+        # Deploy UniversalPhotonFix plugin and record it in .refix_installed
         $pluginsSrc = Join-Path $bepinexSrc "plugins"
         $pluginsDst = Join-Path $TargetDir "BepInEx\plugins"
         if (-not (Test-Path $pluginsDst)) { New-Item -ItemType Directory -Path $pluginsDst -Force | Out-Null }
         $pluginSrc = Join-Path $pluginsSrc "UniversalPhotonFix.dll"
         if (Test-Path $pluginSrc) {
             Copy-Item -Path $pluginSrc -Destination $pluginsDst -Force
+            & $recordInstalled "BepInEx\plugins\UniversalPhotonFix.dll"
             Write-Host "  [OK] Deployed UniversalPhotonFix.dll plugin" -ForegroundColor Green
         } else {
             $nekogiriSrc = Join-Path $pluginsSrc "NekogiriFix.dll"
             if (Test-Path $nekogiriSrc) {
                 Copy-Item -Path $nekogiriSrc -Destination $pluginsDst -Force
+                & $recordInstalled "BepInEx\plugins\NekogiriFix.dll"
                 Write-Host "  [OK] Deployed NekogiriFix.dll plugin" -ForegroundColor Green
             } else {
                 Write-Host "  [WARNING] UniversalPhotonFix.dll not found in $pluginsSrc" -ForegroundColor Yellow
