@@ -1079,30 +1079,63 @@ void DrawGameBadge(const GameEntry& g, ImVec2 pos, float sz, float rounding) {
 
 // ---- Onboarding Wizard (Yuzu-style 4 steps) ----
 void DrawOnboarding(ImVec2 disp) {
-    const float pad = 28.0f * g_dpiScale;
-    ImGui::SetCursorPos(ImVec2(pad, 20.0f * g_dpiScale));
+    const float s = g_dpiScale;
+    const float colW = std::min(740.0f * s, disp.x - 48.0f * s);
+    const float colX = std::max(24.0f * s, (disp.x - colW) * 0.5f);
+    const float topY = 26.0f * s;
+    const float headerH = 44.0f * s;
+    const float footerH = 68.0f * s;
+    const float cardH = std::max(260.0f * s, disp.y - topY - headerH - footerH - 24.0f * s);
+
+    // Centered header bar
+    ImGui::SetCursorPos(ImVec2(colX, topY));
     if (g_fontHeading) ImGui::PushFont(g_fontHeading);
     ImGui::TextColored(U32ToV4(kColAccent), "ReFix Manager");
     if (g_fontHeading) ImGui::PopFont();
     ImGui::SameLine();
+    ImGui::SetCursorPosY(topY + 3.0f * s);
     ImGui::TextColored(U32ToV4(kColMuted), "  |  Step %d / 3", std::min(g_onboardingStep, 3));
 
-    ImGui::Separator();
-    const float footerH = 62.0f * g_dpiScale;
-    const float bodyH = std::max(200.0f, disp.y - ImGui::GetCursorPosY() - footerH - 16.0f * g_dpiScale);
+    // Step indicator dots on the right of the centered header
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 wp = ImGui::GetWindowPos();
+        const float dotY = wp.y + topY + 13.0f * s;
+        for (int step = 1; step <= 3; ++step) {
+            const float dotX = wp.x + colX + colW - (3 - step) * 20.0f * s - 6.0f * s;
+            const bool active = (step == g_onboardingStep);
+            const bool done = (step < g_onboardingStep);
+            dl->AddCircleFilled(ImVec2(dotX, dotY), active ? 5.0f * s : 3.5f * s,
+                                (active || done) ? kColAccent : kColBorderHi, 16);
+        }
+    }
 
-    ImGui::BeginChild("##ob_body", ImVec2(0, bodyH), false);
+    // Centered rounded dark card with generous internal padding
+    ImGui::SetCursorPos(ImVec2(colX, topY + headerH));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColPanel));
+    ImGui::PushStyleColor(ImGuiCol_Border, U32ToV4(kColBorder));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f * s, 24.0f * s));
+    ImGui::BeginChild("##ob_body", ImVec2(colW, cardH),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+
     if (g_onboardingStep == 1) {
-        ImGui::Dummy(ImVec2(0, 36.0f * g_dpiScale));
+        ImGui::Dummy(ImVec2(0, 18.0f * s));
         if (g_fontTitle) ImGui::PushFont(g_fontTitle);
         ImGui::Text("%s", Tr("Welcome to ReFix Manager", "Bienvenido a ReFix Manager", "欢迎使用 ReFix Manager"));
         if (g_fontTitle) ImGui::PopFont();
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 8.0f * s));
+        ImGui::PushStyleColor(ImGuiCol_Text, U32ToV4(kColMuted));
         ImGui::TextWrapped("%s", Tr(
             "Manage all your ReFix-patched games in one native Dear ImGui window: auto-scan game folders, deploy with One-Click Presets or Manual Setup, visually edit ReFix.ini, uninstall cleanly, and launch directly.",
             "Gestiona todos tus juegos con ReFix en una sola ventana nativa: escanea carpetas, despliega con 1 clic o modo manual, edita ReFix.ini visualmente y lanza directamente.",
             "在一个原生 Dear ImGui 窗口内管理所有 ReFix 游戏：自动扫描游戏根目录、支持一键预设或手动部署、可视化修改 ReFix.ini、一键卸载还原并直接启动游戏。"));
-        ImGui::Dummy(ImVec2(0, 20.0f * g_dpiScale));
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(0, 24.0f * s));
+        ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "%s", Tr("Interface Language:", "Idioma de la interfaz:", "界面语言:"));
         ImGui::SameLine();
         std::string curL = (g_uiLang == UiLang::Es) ? "es" : (g_uiLang == UiLang::Zh) ? "zh" : "en";
@@ -1113,10 +1146,13 @@ void DrawOnboarding(ImVec2 disp) {
         if (g_fontHeading) ImGui::PushFont(g_fontHeading);
         ImGui::Text("%s", Tr("Select Your Game Root Directories", "Selecciona tus carpetas raiz de juegos", "选择游戏根目录 (支持多选)"));
         if (g_fontHeading) ImGui::PopFont();
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, U32ToV4(kColMuted));
         ImGui::TextWrapped("%s", Tr("Each subfolder inside these directories is detected as one game.",
                                     "Cada subcarpeta dentro de estos directorios se detecta como un juego.",
                                     "程序将按“一个子文件夹 = 一个游戏”自动扫描所选根目录。"));
-        ImGui::Spacing();
+        ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(0, 12.0f * s));
 
         for (size_t i = 0; i < g_roots.size(); ++i) {
             ImGui::PushID((int)i);
@@ -1124,8 +1160,8 @@ void DrawOnboarding(ImVec2 disp) {
             ImGui::TextColored(U32ToV4(kColAccent), "[DIR]");
             ImGui::SameLine();
             ImGui::TextUnformatted(g_roots[i].c_str());
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 60.0f * g_dpiScale);
-            if (DangerButton("X", ImVec2(32.0f * g_dpiScale, 0))) {
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 36.0f * s);
+            if (DangerButton("X", ImVec2(32.0f * s, 0))) {
                 g_roots.erase(g_roots.begin() + (ptrdiff_t)i);
                 ImGui::PopID();
                 break;
@@ -1133,7 +1169,7 @@ void DrawOnboarding(ImVec2 disp) {
             ImGui::PopID();
         }
         ImGui::Spacing();
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 220.0f * g_dpiScale);
+        ImGui::SetNextItemWidth(std::max(160.0f * s, ImGui::GetContentRegionAvail().x - 180.0f * s));
         ImGui::InputTextWithHint("##ob_root_in", "D:\\Games", g_newRootBuf, sizeof(g_newRootBuf));
         ImGui::SameLine();
         if (ImGui::Button(Tr("Browse...", "Explorar...", "浏览..."))) {
@@ -1156,33 +1192,36 @@ void DrawOnboarding(ImVec2 disp) {
                              "Configurar perfil por defecto (Opcional)",
                              "配置一键自动部署预设 (可选)"));
         if (g_fontHeading) ImGui::PopFont();
+        ImGui::Spacing();
         ImGui::TextColored(U32ToV4(kColMuted), "%s", Tr("You can skip this step and adjust it later in Settings.",
                                                         "Puedes omitir este paso y cambiarlo luego en Ajustes.",
                                                         "可以直接跳过，以后随时在右下角设置中修改。"));
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 12.0f * s));
 
         ImGui::Text("%s", Tr("Connectivity Mode", "Modo de red", "默认联机方式"));
         SegmentedChoice("ob_mode", g_preset.mode, {
             { "lan_mixed", "LAN Mixed" }, { "lan_offline", "LAN Offline" }, { "valve", "Steam Online" }, { "photon", "Photon" }
         });
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 8.0f * s));
 
         ImGui::Text("%s", Tr("Default Game Language", "Idioma por defecto", "默认游戏与成就语言"));
         int langIdx = 0;
         for (int i = 0; i < kSteamLangCount; ++i) if (g_preset.language == kSteamLangs[i]) langIdx = i;
-        ImGui::SetNextItemWidth(260.0f * g_dpiScale);
+        ImGui::SetNextItemWidth(280.0f * s);
         if (ImGui::Combo("##ob_glang", &langIdx, kSteamLangs, kSteamLangCount)) g_preset.language = kSteamLangs[langIdx];
+        ImGui::Spacing();
 
         char nameBuf[128] = {};
         strncpy_s(nameBuf, g_preset.playerName.c_str(), sizeof(nameBuf) - 1);
-        ImGui::SetNextItemWidth(260.0f * g_dpiScale);
+        ImGui::SetNextItemWidth(280.0f * s);
         if (ImGui::InputText(Tr("Player Name", "Nombre de jugador", "玩家名称"), nameBuf, sizeof(nameBuf))) {
             g_preset.playerName = nameBuf;
         }
+        ImGui::Dummy(ImVec2(0, 8.0f * s));
 
         ImGui::Text("%s", Tr("Overlay Mode", "Modo de overlay", "默认浮窗模式"));
         SegmentedChoice("ob_ov", g_preset.overlayMode, { { "refix", "ReFix" }, { "steam", "Steam" }, { "none", "None" } });
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 10.0f * s));
 
         ImGui::AlignTextToFramePadding();
         ImGui::Text("%s", Tr("Auto-configure Windows Firewall", "Configurar Firewall automaticamente", "自动配置防火墙规则"));
@@ -1191,19 +1230,23 @@ void DrawOnboarding(ImVec2 disp) {
     }
     ImGui::EndChild();
 
-    ImGui::Separator();
-    ImGui::Spacing();
+    // Centered footer buttons aligned cleanly with the card
+    const float footY = topY + headerH + cardH + 16.0f * s;
+    const float btnH = 36.0f * s;
     if (g_onboardingStep == 1) {
-        ImGui::SetCursorPosX(disp.x - 180.0f * g_dpiScale);
-        if (AccentButton(Tr("Get Started ->", "Comenzar ->", "开始设置 ->"), ImVec2(150.0f * g_dpiScale, 36.0f * g_dpiScale))) {
+        const float nextW = 156.0f * s;
+        ImGui::SetCursorPos(ImVec2(colX + colW - nextW, footY));
+        if (AccentButton(Tr("Get Started ->", "Comenzar ->", "开始设置 ->"), ImVec2(nextW, btnH))) {
             g_onboardingStep = 2;
         }
     } else if (g_onboardingStep == 2) {
-        if (ImGui::Button(Tr("<- Back", "<- Atras", "<- 上一步"), ImVec2(110.0f * g_dpiScale, 34.0f * g_dpiScale))) {
+        ImGui::SetCursorPos(ImVec2(colX, footY));
+        if (ImGui::Button(Tr("<- Back", "<- Atras", "<- 上一步"), ImVec2(116.0f * s, btnH))) {
             g_onboardingStep = 1;
         }
-        ImGui::SameLine(disp.x - 160.0f * g_dpiScale);
-        if (AccentButton(Tr("Next ->", "Siguiente ->", "下一步 ->"), ImVec2(130.0f * g_dpiScale, 34.0f * g_dpiScale))) {
+        const float nextW = 136.0f * s;
+        ImGui::SetCursorPos(ImVec2(colX + colW - nextW, footY));
+        if (AccentButton(Tr("Next ->", "Siguiente ->", "下一步 ->"), ImVec2(nextW, btnH))) {
             if (g_roots.empty()) {
                 ShowToast(Tr("Please add at least one game folder", "Agrega al menos una carpeta", "请至少添加一个游戏根目录"), kColDanger);
             } else {
@@ -1211,18 +1254,22 @@ void DrawOnboarding(ImVec2 disp) {
             }
         }
     } else if (g_onboardingStep == 3) {
-        if (ImGui::Button(Tr("<- Back", "<- Atras", "<- 上一步"), ImVec2(110.0f * g_dpiScale, 34.0f * g_dpiScale))) {
+        ImGui::SetCursorPos(ImVec2(colX, footY));
+        if (ImGui::Button(Tr("<- Back", "<- Atras", "<- 上一步"), ImVec2(116.0f * s, btnH))) {
             g_onboardingStep = 2;
         }
-        ImGui::SameLine(disp.x - 360.0f * g_dpiScale);
-        if (ImGui::Button(Tr("Skip & Scan", "Omitir y escanear", "跳过并扫描"), ImVec2(150.0f * g_dpiScale, 34.0f * g_dpiScale))) {
+        const float skipW = 148.0f * s;
+        const float saveW = 166.0f * s;
+        const float gap = 10.0f * s;
+        ImGui::SetCursorPos(ImVec2(colX + colW - skipW - gap - saveW, footY));
+        if (ImGui::Button(Tr("Skip & Scan", "Omitir y escanear", "跳过并扫描"), ImVec2(skipW, btnH))) {
             g_onboarding = false;
             SaveManagerConfig();
             ScanAllGames(false);
             g_selectedIdx = -1;
         }
-        ImGui::SameLine();
-        if (AccentButton(Tr("Save & Scan ->", "Guardar y escanear ->", "保存并扫描 ->"), ImVec2(170.0f * g_dpiScale, 34.0f * g_dpiScale))) {
+        ImGui::SameLine(0.0f, gap);
+        if (AccentButton(Tr("Save & Scan ->", "Guardar y escanear ->", "保存并扫描 ->"), ImVec2(saveW, btnH))) {
             g_onboarding = false;
             SaveManagerConfig();
             ScanAllGames(false);
@@ -1786,18 +1833,62 @@ void DrawMainManager(ImVec2 disp) {
     ImGui::Unindent(16.0f * g_dpiScale);
     ImGui::EndChild();
 
-    // Floating Bottom-Right Settings Button ("设")
-    const float btnSz = 44.0f * g_dpiScale;
-    ImGui::SetCursorPos(ImVec2(disp.x - btnSz - 18.0f * g_dpiScale, disp.y - btnSz - 18.0f * g_dpiScale));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, btnSz * 0.5f);
-    ImGui::PushStyleColor(ImGuiCol_Button, U32ToV4(kColRaised));
-    ImGui::PushStyleColor(ImGuiCol_Border, U32ToV4(kColAccentLine));
-    ImGui::PushStyleColor(ImGuiCol_Text, U32ToV4(kColAccent));
-    if (ImGui::Button(Tr("Set", "Cfg", "设"), ImVec2(btnSz, btnSz))) {
-        g_showSettings = true;
+    // Floating Bottom-Right Settings Button in its own overlay window (above ##detail_child)
+    const bool anyModalOpen = g_showSettings || g_showIniModal || g_showManualModal || g_showRemoveConfirm || g_task.visible;
+    if (!anyModalOpen) {
+        const float s = g_dpiScale;
+        const float btnSz = 44.0f * s;
+        const float margin = 22.0f * s;
+        ImGui::SetNextWindowPos(ImVec2(disp.x - btnSz - margin, disp.y - btnSz - margin), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(btnSz + 4.0f * s, btnSz + 4.0f * s), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(2.0f * s, 2.0f * s));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        if (ImGui::Begin("##fab_settings_win", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                         ImGuiWindowFlags_NoFocusOnAppearing)) {
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##fab_settings_btn", ImVec2(btnSz, btnSz))) {
+                g_showSettings = true;
+            }
+            const bool hovered = ImGui::IsItemHovered();
+            const bool active  = ImGui::IsItemActive();
+            if (hovered) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", Tr("Global Settings", "Ajustes globales", "全局设置"));
+            }
+
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImVec2 c(p.x + btnSz * 0.5f, p.y + btnSz * 0.5f);
+            const float r = btnSz * 0.5f - 1.0f * s;
+
+            // Subtle drop shadow + dark elevated pill circle
+            dl->AddCircleFilled(ImVec2(c.x, c.y + 2.0f * s), r, IM_COL32(0, 0, 0, 110), 32);
+            const ImU32 bgCol = active ? kColAccentSoft : (hovered ? kColRowHover : kColRaised);
+            const ImU32 bdCol = (hovered || active) ? kColAccentLine : kColBorderHi;
+            const ImU32 fgCol = (hovered || active) ? kColAccent : kColText;
+            dl->AddCircleFilled(c, r, bgCol, 32);
+            dl->AddCircle(c, r, bdCol, 32, 1.4f * s);
+
+            // Crisp vector 8-tooth gear icon
+            const int teeth = 8;
+            const float rRing = 6.2f * s;
+            const float rToothOut = 9.4f * s;
+            const float toothThick = 2.8f * s;
+            for (int t = 0; t < teeth; ++t) {
+                const float ang = (float)t * (6.2831853f / (float)teeth);
+                const float ca = std::cos(ang), sa = std::sin(ang);
+                ImVec2 a(c.x + ca * (rRing - 0.5f * s), c.y + sa * (rRing - 0.5f * s));
+                ImVec2 b(c.x + ca * rToothOut, c.y + sa * rToothOut);
+                dl->AddLine(a, b, fgCol, toothThick);
+            }
+            dl->AddCircle(c, rRing, fgCol, 24, 2.3f * s);
+            dl->AddCircleFilled(c, 2.4f * s, bgCol, 16);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
-    ImGui::PopStyleColor(3);
-    ImGui::PopStyleVar();
 
     DrawSettingsModal();
     DrawTaskLogModal();
@@ -1868,7 +1959,7 @@ void LoadFonts(float scale) {
             mc.SizePixels = cfg.SizePixels;
             mc.OversampleH = 1;
             mc.OversampleV = 1;
-            io.Fonts->AddFontFromFileTTF(cjkPath.c_str(), mc.SizePixels, &mc, io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+            io.Fonts->AddFontFromFileTTF(cjkPath.c_str(), mc.SizePixels, &mc, io.Fonts->GetGlyphRangesChineseFull());
         }
         return f;
     };
@@ -1944,7 +2035,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
         ImGui::Begin("##root", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::PopStyleVar(2);
 
         if (g_onboarding) DrawOnboarding(disp);
