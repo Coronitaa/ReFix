@@ -167,9 +167,23 @@ struct GlobalPreset {
     std::string overlayMode = "refix";
     std::string dlcMode = "all";
     bool firewall = true;
-    std::string onlineServices = "off";
+    std::string onlineServices = "auto";      // auto / on / off
     std::string customBroadcasts;
-    std::string missingAppIdPolicy = "ask"; // "ask" or "fallback_480"
+    std::string missingAppIdPolicy = "ask";   // ask / fallback_480
+    // Advanced preset options (matching AutoDeploy.preset.example.bat)
+    std::string lanPort = "47584";
+    std::string arbitrationMode = "auto";     // auto / force_p2p / force_relay / force_lan / offline
+    std::string internetAccess = "allow";     // allow / block
+    std::string localIp;
+    std::string networkAdapter;
+    std::string defaultRegion = "sa";         // sa / us / eu / asia / jp / ru
+    bool isolateSaves = true;
+    bool firstRunDialog = true;
+    bool overlaySounds = true;
+    int overlayShortcut = 0;                  // 0=Shift+Tab .. 7=Insert
+    int overlayOpenBehavior = 0;              // 0=Keep running, 1=Mute, 2=Pause
+    bool enableIl2cppBridge = true;
+    bool portableRuntime = true;
 };
 
 struct GameEntry {
@@ -213,6 +227,7 @@ std::vector<std::string> g_roots;
 std::map<std::string, std::string> g_exeOverrides;
 std::map<std::string, std::string> g_appIdOverrides;
 bool g_showAppIdPrompt = false;
+bool g_showAdvancedPreset = false;
 bool g_appIdPromptDeployAfter = false;
 char g_appIdEditBuf[64] = {};
 GlobalPreset g_preset;
@@ -579,6 +594,19 @@ void SaveManagerConfig() {
     f << "OnlineServices=" << g_preset.onlineServices << "\r\n";
     f << "CustomBroadcasts=" << g_preset.customBroadcasts << "\r\n";
     f << "MissingAppIdPolicy=" << g_preset.missingAppIdPolicy << "\r\n";
+    f << "LanPort=" << g_preset.lanPort << "\r\n";
+    f << "ArbitrationMode=" << g_preset.arbitrationMode << "\r\n";
+    f << "InternetAccess=" << g_preset.internetAccess << "\r\n";
+    f << "LocalIP=" << g_preset.localIp << "\r\n";
+    f << "NetworkAdapter=" << g_preset.networkAdapter << "\r\n";
+    f << "DefaultRegion=" << g_preset.defaultRegion << "\r\n";
+    f << "IsolateSaves=" << (g_preset.isolateSaves ? "1" : "0") << "\r\n";
+    f << "FirstRunDialog=" << (g_preset.firstRunDialog ? "1" : "0") << "\r\n";
+    f << "OverlaySounds=" << (g_preset.overlaySounds ? "1" : "0") << "\r\n";
+    f << "OverlayShortcut=" << g_preset.overlayShortcut << "\r\n";
+    f << "OverlayOpenBehavior=" << g_preset.overlayOpenBehavior << "\r\n";
+    f << "EnableIL2CPPBridge=" << (g_preset.enableIl2cppBridge ? "1" : "0") << "\r\n";
+    f << "PortableRuntime=" << (g_preset.portableRuntime ? "1" : "0") << "\r\n";
     if (!g_exeOverrides.empty()) {
         f << "\r\n[ExeOverrides]\r\n";
         for (const auto& kv : g_exeOverrides) f << kv.first << "=" << kv.second << "\r\n";
@@ -637,6 +665,19 @@ void LoadManagerConfig() {
             else if (kl == "onlineservices") g_preset.onlineServices = v;
             else if (kl == "custombroadcasts") g_preset.customBroadcasts = v;
             else if (kl == "missingappidpolicy") g_preset.missingAppIdPolicy = (v == "fallback_480") ? "fallback_480" : "ask";
+            else if (kl == "lanport" && !v.empty()) g_preset.lanPort = v;
+            else if (kl == "arbitrationmode" && !v.empty()) g_preset.arbitrationMode = v;
+            else if (kl == "internetaccess" && !v.empty()) g_preset.internetAccess = v;
+            else if (kl == "localip") g_preset.localIp = v;
+            else if (kl == "networkadapter") g_preset.networkAdapter = v;
+            else if (kl == "defaultregion" && !v.empty()) g_preset.defaultRegion = v;
+            else if (kl == "isolatesaves") g_preset.isolateSaves = (v == "1" || ToLowerAscii(v) == "true");
+            else if (kl == "firstrundialog") g_preset.firstRunDialog = (v == "1" || ToLowerAscii(v) == "true");
+            else if (kl == "overlaysounds") g_preset.overlaySounds = (v == "1" || ToLowerAscii(v) == "true");
+            else if (kl == "overlayshortcut") g_preset.overlayShortcut = std::clamp(atoi(v.c_str()), 0, 7);
+            else if (kl == "overlayopenbehavior") g_preset.overlayOpenBehavior = std::clamp(atoi(v.c_str()), 0, 2);
+            else if (kl == "enableil2cppbridge") g_preset.enableIl2cppBridge = (v == "1" || ToLowerAscii(v) == "true");
+            else if (kl == "portableruntime") g_preset.portableRuntime = (v == "1" || ToLowerAscii(v) == "true" || ToLowerAscii(v) == "y");
         } else if (sec == "exeoverrides") {
             g_exeOverrides[k] = v;
         } else if (sec == "appidoverrides") {
@@ -1054,8 +1095,19 @@ void RunDeployForGame(const GameEntry& game, const std::string& mode, const std:
         + L" -Language \"" + Widen(lang) + L"\""
         + L" -OverlayMode \"" + Widen(overlayMode) + L"\""
         + L" -DLCMode \"" + Widen(dlcMode) + L"\"";
-    if (!g_preset.steamId.empty()) cmd += L" -SteamId \"" + Widen(g_preset.steamId) + L"\"";
-    if (!g_preset.customBroadcasts.empty()) cmd += L" -CustomBroadcasts \"" + Widen(g_preset.customBroadcasts) + L"\"";
+    if (g_preset.identityMode == "fixed" && !g_preset.steamId.empty())
+        cmd += L" -SteamId \"" + Widen(g_preset.steamId) + L"\"";
+    if (!g_preset.customBroadcasts.empty())
+        cmd += L" -CustomBroadcasts \"" + Widen(g_preset.customBroadcasts) + L"\"";
+    if (!g_preset.lanPort.empty())
+        cmd += L" -ListenPort \"" + Widen(g_preset.lanPort) + L"\"";
+    if (!g_preset.arbitrationMode.empty())
+        cmd += L" -ArbitrationMode \"" + Widen(g_preset.arbitrationMode) + L"\"";
+    if (!g_preset.defaultRegion.empty())
+        cmd += L" -DefaultRegion \"" + Widen(g_preset.defaultRegion) + L"\"";
+    cmd += L" -PortableRuntime \"" + std::wstring(g_preset.portableRuntime ? L"Y" : L"N") + L"\"";
+    if (!g_preset.networkAdapter.empty())
+        cmd += L" -NetworkAdapter \"" + Widen(g_preset.networkAdapter) + L"\"";
 
     std::map<std::wstring, std::wstring> env;
     env[L"REFIX_NON_INTERACTIVE"] = L"1";
@@ -1067,8 +1119,26 @@ void RunDeployForGame(const GameEntry& game, const std::string& mode, const std:
     env[L"REFIX_FIREWALL"] = g_preset.firewall ? L"Y" : L"N";
     env[L"REFIX_USERNAME"] = Widen(g_preset.playerName);
     env[L"REFIX_IDENTITY_MODE"] = Widen(g_preset.identityMode);
-    if (!g_preset.steamId.empty()) env[L"REFIX_STEAM_ID"] = Widen(g_preset.steamId);
+    if (g_preset.identityMode == "fixed" && !g_preset.steamId.empty()) {
+        env[L"REFIX_STEAM_ID"] = Widen(g_preset.steamId);
+        env[L"REFIX_STEAMID"] = Widen(g_preset.steamId);
+    }
     if (!g_preset.customBroadcasts.empty()) env[L"REFIX_CUSTOM_BROADCASTS"] = Widen(g_preset.customBroadcasts);
+    env[L"REFIX_LISTEN_PORT"] = Widen(g_preset.lanPort.empty() ? "47584" : g_preset.lanPort);
+    env[L"REFIX_LAN_PORT"] = env[L"REFIX_LISTEN_PORT"];
+    env[L"REFIX_ARBITRATION_MODE"] = Widen(g_preset.arbitrationMode);
+    env[L"REFIX_DEFAULT_REGION"] = Widen(g_preset.defaultRegion);
+    env[L"REFIX_PORTABLE_RUNTIME"] = g_preset.portableRuntime ? L"Y" : L"N";
+    env[L"REFIX_ISOLATE_SAVES"] = g_preset.isolateSaves ? L"true" : L"false";
+    env[L"REFIX_INTERNET_ACCESS"] = Widen(g_preset.internetAccess);
+    if (!g_preset.localIp.empty()) env[L"REFIX_LOCAL_IP"] = Widen(g_preset.localIp);
+    if (!g_preset.networkAdapter.empty()) env[L"REFIX_DEPLOY_NETWORK_ADAPTER"] = Widen(g_preset.networkAdapter);
+    env[L"REFIX_FIRST_RUN_DIALOG"] = g_preset.firstRunDialog ? L"true" : L"false";
+    env[L"REFIX_OVERLAY_SOUNDS"] = g_preset.overlaySounds ? L"true" : L"false";
+    env[L"REFIX_OVERLAY_SHORTCUT"] = std::to_wstring(g_preset.overlayShortcut);
+    env[L"REFIX_OVERLAY_OPEN_BEHAVIOR"] = std::to_wstring(g_preset.overlayOpenBehavior);
+    env[L"REFIX_ENABLE_IL2CPP_BRIDGE"] = g_preset.enableIl2cppBridge ? L"true" : L"false";
+    env[L"REFIX_ONLINE_SERVICES"] = Widen(g_preset.onlineServices);
 
     StartBackgroundCommand(
         std::string(Tr("Deploying ReFix: ", "Instalando ReFix: ", "正在部署 ReFix: ")) + game.name,
@@ -1745,11 +1815,130 @@ void DrawSettingsView(ImVec2 disp) {
         { "fallback_480", Tr("Fallback to 480", "Usar 480", "允许回退 480") }
     });
 
+    if (g_preset.identityMode == "fixed") {
+        char sid[64] = {};
+        strncpy_s(sid, g_preset.steamId.c_str(), sizeof(sid) - 1);
+        ImGui::SetNextItemWidth(280.0f * s);
+        if (ImGui::InputTextWithHint(Tr("Fixed SteamID64", "SteamID64 fijo", "固定 SteamID64"), "7656119...", sid, sizeof(sid), ImGuiInputTextFlags_CharsDecimal)) {
+            g_preset.steamId = sid;
+        }
+    }
+
     ImGui::Spacing();
     ImGui::AlignTextToFramePadding();
     ImGui::Text("%s", Tr("Auto-configure Windows Firewall (REFIX_FIREWALL)", "Configurar Firewall (REFIX_FIREWALL)", "自动配置防火墙规则 (REFIX_FIREWALL)"));
     ImGui::SameLine();
     ToggleSwitch("##set_fw", &g_preset.firewall);
+
+    ImGui::Dummy(ImVec2(0, 10.0f * s));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, 8.0f * s));
+
+    // Collapsible Advanced Preset Configuration Drawer
+    const char* advLabel = g_showAdvancedPreset
+        ? Tr("v  Advanced Configuration (Hide)", "v  Configuracion avanzada (Ocultar)", "v  高级配置 (点击收起)")
+        : Tr(">  Advanced Configuration (Network, Overlay, Saves, DLC, Runtime)", ">  Configuracion avanzada (Red, Overlay, DLC...)", ">  高级配置 (网络、浮窗、存档、DLC、运行库)");
+    ImGui::PushStyleColor(ImGuiCol_Button, U32ToV4(kColRaised));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, U32ToV4(kColRowHover));
+    ImGui::PushStyleColor(ImGuiCol_Text, U32ToV4(kColAccent));
+    if (ImGui::Button(advLabel, ImVec2(-1.0f, 34.0f * s))) {
+        g_showAdvancedPreset = !g_showAdvancedPreset;
+    }
+    ImGui::PopStyleColor(3);
+
+    if (g_showAdvancedPreset) {
+        ImGui::Dummy(ImVec2(0, 10.0f * s));
+
+        // -- Network & Virtual LAN --
+        ImGui::TextColored(U32ToV4(kColMuted), "%s", Tr("Network & Virtual LAN", "Red y LAN virtual", "网络与虚拟局域网"));
+        ImGui::Spacing();
+
+        char portBuf[32] = {}, ipBuf[64] = {}, nicBuf[128] = {};
+        strncpy_s(portBuf, g_preset.lanPort.c_str(), sizeof(portBuf) - 1);
+        strncpy_s(ipBuf, g_preset.localIp.c_str(), sizeof(ipBuf) - 1);
+        strncpy_s(nicBuf, g_preset.networkAdapter.c_str(), sizeof(nicBuf) - 1);
+
+        ImGui::SetNextItemWidth(160.0f * s);
+        if (ImGui::InputText(Tr("LAN UDP Port", "Puerto UDP LAN", "LAN 监听端口"), portBuf, sizeof(portBuf), ImGuiInputTextFlags_CharsDecimal)) {
+            g_preset.lanPort = portBuf;
+        }
+        ImGui::SetNextItemWidth(260.0f * s);
+        if (ImGui::InputTextWithHint(Tr("Local IPv4 (Optional)", "IPv4 local (Opcional)", "指定本机 IPv4 (可选)"), "auto", ipBuf, sizeof(ipBuf))) {
+            g_preset.localIp = ipBuf;
+        }
+        ImGui::SetNextItemWidth(260.0f * s);
+        if (ImGui::InputTextWithHint(Tr("Network Adapter Keyword", "Adaptador de red", "网卡名称关键词 (可选)"), "e.g. Tailscale / ZeroTier", nicBuf, sizeof(nicBuf))) {
+            g_preset.networkAdapter = nicBuf;
+        }
+
+        ImGui::Spacing();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", Tr("Arbitration Mode", "Modo de arbitraje", "网络仲裁模式"));
+        ImGui::SameLine();
+        SegmentedChoice("adv_arb", g_preset.arbitrationMode, {
+            { "auto", "auto" }, { "force_p2p", "force_p2p" }, { "force_relay", "force_relay" }, { "force_lan", "force_lan" }, { "offline", "offline" }
+        });
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", Tr("Internet Access", "Acceso a Internet", "互联网访问策略"));
+        ImGui::SameLine();
+        SegmentedChoice("adv_inet", g_preset.internetAccess, { { "allow", "allow" }, { "block", "block" } });
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", Tr("Steam Online Services (Mixed)", "Servicios online Steam", "Steam 在线服务 (Mixed)"));
+        ImGui::SameLine();
+        SegmentedChoice("adv_osvc", g_preset.onlineServices, { { "auto", "auto" }, { "on", "on" }, { "off", "off" } });
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", Tr("Photon Default Region", "Region Photon", "Photon 默认区域"));
+        ImGui::SameLine();
+        SegmentedChoice("adv_reg", g_preset.defaultRegion, {
+            { "sa", "sa" }, { "us", "us" }, { "eu", "eu" }, { "asia", "asia" }, { "jp", "jp" }, { "ru", "ru" }
+        });
+
+        ImGui::Dummy(ImVec2(0, 10.0f * s));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0, 8.0f * s));
+
+        // -- Overlay, Saves, DLC & Runtime --
+        ImGui::TextColored(U32ToV4(kColMuted), "%s", Tr("Overlay, Saves, DLC & Runtime", "Overlay, guardados, DLC y runtime", "浮窗、存档、DLC 与运行库"));
+        ImGui::Spacing();
+
+        static const char* kShortcuts[] = { "Shift+Tab", "Ctrl+Tab", "Shift+F1", "Shift+F2", "F11", "F12", "Home", "Insert" };
+        ImGui::SetNextItemWidth(220.0f * s);
+        ImGui::Combo(Tr("Overlay Shortcut", "Atajo de overlay", "浮窗呼出快捷键"), &g_preset.overlayShortcut, kShortcuts, 8);
+
+        const char* kOpenBeh[3] = {
+            Tr("Keep running", "Seguir ejecutando", "保持运行"),
+            Tr("Mute game", "Silenciar juego", "游戏静音"),
+            Tr("Pause game", "Pausar juego", "暂停游戏")
+        };
+        ImGui::SetNextItemWidth(220.0f * s);
+        ImGui::Combo(Tr("Overlay Open Behavior", "Al abrir overlay", "打开浮窗时行为"), &g_preset.overlayOpenBehavior, kOpenBeh, 3);
+
+        ImGui::Spacing();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s:", Tr("DLC Unlock Mode", "Modo de DLC", "DLC 解锁模式"));
+        ImGui::SameLine();
+        SegmentedChoice("adv_dlc", g_preset.dlcMode, {
+            { "all", Tr("Unlock All (all)", "Todos (all)", "全部解锁 (all)") },
+            { "none", Tr("None (none)", "Ninguno (none)", "不解锁 (none)") }
+        });
+
+        ImGui::Spacing();
+        auto advToggle = [&](const char* id, const char* label, bool* val) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label);
+            ImGui::SameLine(340.0f * s);
+            ToggleSwitch(id, val);
+        };
+        advToggle("##adv_iso", Tr("Isolate Saves & Registry", "Aislar guardados y registro", "隔离游戏存档与注册表"), &g_preset.isolateSaves);
+        advToggle("##adv_frd", Tr("Show First-Run Profile Dialog", "Mostrar dialogo inicial de perfil", "首次进游戏弹出资料设置框"), &g_preset.firstRunDialog);
+        advToggle("##adv_snd", Tr("Overlay Notification Sounds", "Sonidos de notificacion", "浮窗通知提示音"), &g_preset.overlaySounds);
+        advToggle("##adv_il2", Tr("Enable Unity IL2CPP Bridge", "Activar puente Unity IL2CPP", "启用 Unity IL2CPP 桥接"), &g_preset.enableIl2cppBridge);
+        advToggle("##adv_prt", Tr("Copy Portable DirectX Runtime", "Copiar runtime DirectX portatil", "复制便携 DirectX 运行库"), &g_preset.portableRuntime);
+    }
+
     ImGui::EndChild();
 
     ImGui::Dummy(ImVec2(0, 24.0f * s));
@@ -2305,7 +2494,7 @@ void LoadFonts(float scale) {
     // Prevents DX11 16384px texture atlas overflow at high DPI + XL font scale
     ImFontGlyphRangesBuilder builder;
     builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-    builder.AddText("“”、。一上下与个中为事以件体你使侧保修允入全关内写准击列则删别到制前剪功加动化即卸原取口可右名后启回在填墙复多大失夹套始子字存完官实家导将小少尚就局屏左已常并序库开式引当录志戏成或所手打执扫找择持按接推描搜支改放效数文新方日时显有未本机板查标根桌模次欢正此步流浏浮消添游火点版特玩理生用界略的目直真确示称程窗策简管索纯继续编置署联自至荐蔽行表规视览角言认记许设识询语请败贴跳载辑输过迎返还进退选部配重键闭问防除随面预首默，：");
+    builder.AddText("“”、。一上下不与个中为事互以仲件体你使侧便保修停允入全关内册写准出击列则删别到制前剪功加务动化区卡即卸原取口可右名后听启呼回固在域填墙复多大失夹套始子字存完官定实家导将小少尚就局屏左已常并序库开式引弹当录志快戏成或所手打执扫找拟择持指按捷接推描提搜携支收改放效数文料新方日时显暂有服未本机板查标根框桌档桥模次欢正此步注流浏浮消添游火点版特玩理生用界略的监目直真知确示离称程窗端策简管索级纯线络继续编网置署联自至荐蔽虚行表裁规视览角解言认记许设访识词询语请败贴资起跳载辑输过迎运返还进退选通部配重锁键闭问防除随隔静面音预首高默，：");
     for (const auto& g : g_games) builder.AddText(g.name.c_str());
     g_cjkRanges.clear();
     builder.BuildRanges(&g_cjkRanges);
