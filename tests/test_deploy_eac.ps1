@@ -310,6 +310,42 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     Assert-True (-not (Test-IsSteamStubProtected -ExePath $c8Truncated)) "Case 8 truncated/non-PE file must return false cleanly"
     Write-Output "[PASS] Case 8: SteamStub PE .bind section-header detection"
 
+    # ------------------------------------------------------------------
+    # Case 9: Uninstall preserves user-installed BepInEx mods, removes ReFix-owned BepInEx
+    # ------------------------------------------------------------------
+    $c9User = Join-Path $tmpRoot "user_bepinex_case"
+    New-Item -ItemType Directory -Path (Join-Path $c9User "BepInEx\plugins") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $c9User "BepInEx\config") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $c9User "ReFix.ini"), "[Steam]`r`nRealAppId = 480`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "doorstop_config.ini"), "[General]`r`nenabled=true`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "winhttp.dll"), "USER_DOORSTOP_BINARY")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\plugins\UserMod.dll"), "USER_MOD_BYTES")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\config\UserMod.cfg"), "key=val")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\plugins\UniversalPhotonFix.dll"), "REFIX_PLUGIN")
+
+    $env:REFIX_NON_INTERACTIVE = "1"
+    cmd /c "`"$uninstallBat`" `"$c9User`"" | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9User "ReFix.ini"))) "Case 9a must remove ReFix.ini"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\plugins\UniversalPhotonFix.dll"))) "Case 9a must remove ReFix UniversalPhotonFix.dll"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\plugins\UserMod.dll")) "Case 9a must preserve user BepInEx plugins"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\config\UserMod.cfg")) "Case 9a must preserve user BepInEx config"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "doorstop_config.ini")) "Case 9a must preserve user doorstop_config.ini"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "winhttp.dll")) "Case 9a must preserve user winhttp.dll"
+
+    $c9Owned = Join-Path $tmpRoot "refix_bepinex_case"
+    New-Item -ItemType Directory -Path (Join-Path $c9Owned "BepInEx\plugins") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "ReFix.ini"), "[Steam]`r`nRealAppId = 480`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "doorstop_config.ini"), "[General]`r`nenabled=true`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\.refix_bepinex"), "refix")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\plugins\UniversalPhotonFix.dll"), "REFIX_PLUGIN")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned ".refix_installed"), "doorstop_config.ini`r`nBepInEx\plugins\UniversalPhotonFix.dll`r`n")
+
+    cmd /c "`"$uninstallBat`" `"$c9Owned`"" | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx"))) "Case 9b must remove ReFix-owned BepInEx directory"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "doorstop_config.ini"))) "Case 9b must remove ReFix-owned doorstop_config.ini"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned ".refix_installed"))) "Case 9b must remove .refix_installed manifest"
+    Write-Output "[PASS] Case 9: Uninstall preserves user BepInEx mods and removes ReFix-owned BepInEx"
+
     Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {

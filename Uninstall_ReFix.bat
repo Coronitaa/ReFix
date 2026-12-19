@@ -175,7 +175,7 @@ for /f "delims=" %%X in ('dir /s /b "%TARGET_DIR%\XGameRuntime_o.dll" 2^>nul') d
 for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\winmm.dll" "%TARGET_DIR%\winhttp.dll" "%TARGET_DIR%\steam_api64.dll" "%TARGET_DIR%\steam_api.dll" "%TARGET_DIR%\EOSSDK-Win64-Shipping.dll" 2^>nul') do (
     findstr /m /c:"ReFix" "%%F" >nul 2>&1 && del /f /q "%%F" && echo [OK] Removed ReFix file: %%F
 )
-for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\doorstop_config.ini" "%TARGET_DIR%\Kirigiri.ini" "%TARGET_DIR%\ReFix.ini" "%TARGET_DIR%\ReFix.log" "%TARGET_DIR%\ReFixFusionShared.log" "%TARGET_DIR%\refix_steamlink64.dll" "%TARGET_DIR%\refix_steamlink.dll" "%TARGET_DIR%\refix_steamhost64.exe" "%TARGET_DIR%\refix_steamhost.exe" "%TARGET_DIR%\refixmod.exe" "%TARGET_DIR%\steam_appid.txt" "%TARGET_DIR%\local_save.txt" "%TARGET_DIR%\steam_interfaces.txt" "%TARGET_DIR%\add_steam_shortcut.ps1" "%TARGET_DIR%\add_steam_shortcut.py" "%TARGET_DIR%\Install_ReFix_Steam_Shortcut.bat" "%TARGET_DIR%\Configure_LAN_Firewall.bat" "%TARGET_DIR%\Configurar_Firewall_LAN.bat" "%TARGET_DIR%\cream_api.ini" "%TARGET_DIR%\SmokeAPI.config.json" "%TARGET_DIR%\SmokeAPI.json" "%TARGET_DIR%\SmokeAPI.log" "%TARGET_DIR%\SmokeAPI.cache.json" "%TARGET_DIR%\smoke.config.zon" "%TARGET_DIR%\smoke.log.jsonl" "%TARGET_DIR%\xstore_unlocker.ini" "%TARGET_DIR%\xstore_unlocker.log" "%TARGET_DIR%\ScreamAPI.config.json" "%TARGET_DIR%\ScreamAPI.log" 2^>nul') do (
+for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\Kirigiri.ini" "%TARGET_DIR%\ReFix.ini" "%TARGET_DIR%\ReFix.log" "%TARGET_DIR%\ReFixFusionShared.log" "%TARGET_DIR%\refix_steamlink64.dll" "%TARGET_DIR%\refix_steamlink.dll" "%TARGET_DIR%\refix_steamhost64.exe" "%TARGET_DIR%\refix_steamhost.exe" "%TARGET_DIR%\refixmod.exe" "%TARGET_DIR%\steam_appid.txt" "%TARGET_DIR%\local_save.txt" "%TARGET_DIR%\steam_interfaces.txt" "%TARGET_DIR%\add_steam_shortcut.ps1" "%TARGET_DIR%\add_steam_shortcut.py" "%TARGET_DIR%\Install_ReFix_Steam_Shortcut.bat" "%TARGET_DIR%\Configure_LAN_Firewall.bat" "%TARGET_DIR%\Configurar_Firewall_LAN.bat" "%TARGET_DIR%\cream_api.ini" "%TARGET_DIR%\SmokeAPI.config.json" "%TARGET_DIR%\SmokeAPI.json" "%TARGET_DIR%\SmokeAPI.log" "%TARGET_DIR%\SmokeAPI.cache.json" "%TARGET_DIR%\smoke.config.zon" "%TARGET_DIR%\smoke.log.jsonl" "%TARGET_DIR%\xstore_unlocker.ini" "%TARGET_DIR%\xstore_unlocker.log" "%TARGET_DIR%\ScreamAPI.config.json" "%TARGET_DIR%\ScreamAPI.log" 2^>nul') do (
     del /f /q "%%F"
     echo [OK] Removed ReFix file: %%F
 )
@@ -196,11 +196,32 @@ for /f "delims=" %%O in ('dir /s /b /a-d "%TARGET_DIR%\*.refix_orig" 2^>nul') do
     move /y "%%O" "%%~dpnO" >nul && echo [OK] Restored %%~dpnO
 )
 
-:: 7. Remove ReFix directories recursively (steam_settings, saves, BepInEx, refix_mods)
-for /d /r "%TARGET_DIR%" %%D in (steam_settings saves BepInEx refix_mods) do (
+:: 7. Remove ReFix directories recursively (steam_settings, saves, refix_mods)
+for /d /r "%TARGET_DIR%" %%D in (steam_settings saves refix_mods) do (
     if exist "%%D" (
         rmdir /s /q "%%D"
         echo [OK] Removed directory: %%D
+    )
+)
+:: 7c. Remove BepInEx only when installed by ReFix; preserve user-installed BepInEx mods
+for /d /r "%TARGET_DIR%" %%D in (BepInEx) do (
+    if exist "%%D\.refix_bepinex" (
+        if exist "%%~dpDdoorstop_config.ini" (
+            del /f /q "%%~dpDdoorstop_config.ini"
+            echo [OK] Removed ReFix file: %%~dpDdoorstop_config.ini
+        )
+        rmdir /s /q "%%D"
+        echo [OK] Removed ReFix-installed BepInEx directory: %%D
+    ) else if exist "%%D" (
+        if exist "%%D\plugins\UniversalPhotonFix.dll" (
+            del /f /q "%%D\plugins\UniversalPhotonFix.dll"
+            echo [OK] Removed ReFix plugin: %%D\plugins\UniversalPhotonFix.dll
+        )
+        if exist "%%D\plugins\NekogiriFix.dll" (
+            del /f /q "%%D\plugins\NekogiriFix.dll"
+            echo [OK] Removed ReFix plugin: %%D\plugins\NekogiriFix.dll
+        )
+        echo [SKIP] Preserved user-installed BepInEx directory: %%D
     )
 )
 :: ReFix support tools (Photon Fusion Shared server, ReFix\FusionShared): only a folder that holds ReFix's own
