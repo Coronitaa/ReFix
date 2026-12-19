@@ -1619,9 +1619,9 @@ void DrawDynamicIniEntry(IniEntry& e, float s, const char* displayLabel = nullpt
         ImGui::Text("%s:", label);
         showTip();
         ImGui::SameLine(230.0f * s);
-        std::vector<std::pair<const char*, const char*>> cOpts;
+        std::vector<std::pair<std::string, const char*>> cOpts;
         cOpts.reserve(opts.size());
-        for (const auto& o : opts) cOpts.push_back({ o.first.c_str(), o.second.c_str() });
+        for (const auto& o : opts) cOpts.push_back({ o.first, o.second.c_str() });
         SegmentedChoice("##seg", e.value, cOpts);
         showTip();
     };
