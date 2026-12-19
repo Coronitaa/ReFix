@@ -1,0 +1,43 @@
+name: Build ReFixManager (Cloud)
+
+on:
+  push:
+    branches: [ "feat/refix-manager" ]
+  workflow_dispatch:
+
+jobs:
+  build-manager:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile ReFixManager.exe
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          if not exist bin mkdir bin
+          cl /nologo /MP /O2 /std:c++17 /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /Isrc /Fobuild\ ^
+            tools\refix_manager.cpp ^
+            src\imgui\imgui.cpp ^
+            src\imgui\imgui_draw.cpp ^
+            src\imgui\imgui_widgets.cpp ^
+            src\imgui\imgui_tables.cpp ^
+            src\imgui\imgui_impl_win32.cpp ^
+            src\imgui\imgui_impl_dx11.cpp ^
+            /Febin\ReFixManager.exe ^
+            /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib shell32.lib ole32.lib comdlg32.lib dwmapi.lib imm32.lib d3d11.lib d3dcompiler.lib dxgi.lib
+
+      - name: Run ReFix Preflight Check
+        run: python .agents/skills/refixer/scripts/refix_preflight.py --diff
+
+      - name: Upload ReFixManager.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReFixManager-x64
+          path: bin/ReFixManager.exe
