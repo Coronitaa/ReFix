@@ -1283,7 +1283,7 @@ void DrawIniEditorModal(GameEntry& game) {
     if (!g_showIniModal) return;
     ImGui::OpenPopup("##ini_modal");
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(660.0f * g_dpiScale, 560.0f * g_dpiScale), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("##ini_modal", &g_showIniModal, ImGuiWindowFlags_NoTitleBar)) {
         if (g_fontHeading) ImGui::PushFont(g_fontHeading);
@@ -1406,7 +1406,7 @@ void DrawManualDeployModal(GameEntry& game) {
     if (!g_showManualModal) return;
     ImGui::OpenPopup("##manual_modal");
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(540.0f * g_dpiScale, 390.0f * g_dpiScale), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("##manual_modal", &g_showManualModal, ImGuiWindowFlags_NoTitleBar)) {
         if (g_fontHeading) ImGui::PushFont(g_fontHeading);
@@ -1446,7 +1446,7 @@ void DrawSettingsModal() {
     if (!g_showSettings) return;
     ImGui::OpenPopup("##settings_modal");
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(640.0f * g_dpiScale, 560.0f * g_dpiScale), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("##settings_modal", &g_showSettings, ImGuiWindowFlags_NoTitleBar)) {
         if (g_fontHeading) ImGui::PushFont(g_fontHeading);
@@ -1546,7 +1546,7 @@ void DrawTaskLogModal() {
     if (!g_task.visible) return;
     ImGui::OpenPopup("##task_modal");
     ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(640.0f * g_dpiScale, 420.0f * g_dpiScale), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("##task_modal", nullptr, ImGuiWindowFlags_NoTitleBar)) {
         std::string title, logCopy;
@@ -1809,7 +1809,7 @@ void DrawMainManager(ImVec2 disp) {
         if (g_showRemoveConfirm) {
             ImGui::OpenPopup("##rm_confirm");
             ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-            ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
             if (ImGui::BeginPopupModal("##rm_confirm", &g_showRemoveConfirm, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
                 ImGui::TextColored(U32ToV4(kColDanger), "%s", Tr("Remove ReFix from this game?", "Eliminar ReFix de este juego?", "确认删除 ReFix 并还原原版文件?"));
                 ImGui::TextUnformatted(g.name.c_str());
@@ -1969,15 +1969,96 @@ void LoadFonts(float scale) {
     g_fontTitle   = addWithCjk("seguisb.ttf", 26.0f);
 }
 
+bool g_imguiReady = false;
+bool g_inSizeMove = false;
+bool g_inRender   = false;
+
+void RenderFrame() {
+    if (!g_imguiReady || g_inRender || !g_swap || !g_ctx || !g_rtv) return;
+    if (IsIconic(g_hwnd)) return;
+    g_inRender = true;
+
+    ImGui_ImplDX11_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+
+    ImVec2 disp = ImGui::GetIO().DisplaySize;
+    if (disp.x > 0.0f && disp.y > 0.0f) {
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(disp);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::Begin("##root", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar(2);
+
+        if (g_onboarding) DrawOnboarding(disp);
+        else DrawMainManager(disp);
+
+        ImGui::End();
+        DrawToast(disp);
+    }
+
+    ImGui::Render();
+    const float clear[4] = { 0.031f, 0.043f, 0.063f, 1.0f };
+    g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_ctx->ClearRenderTargetView(g_rtv, clear);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    g_swap->Present(g_inSizeMove ? 0 : 1, 0);
+    g_inRender = false;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
-    if (msg == WM_SIZE && g_swap && wp != SIZE_MINIMIZED) {
-        DropTarget();
-        g_swap->ResizeBuffers(0, LOWORD(lp), HIWORD(lp), DXGI_FORMAT_UNKNOWN, 0);
-        MakeTarget();
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        mmi->ptMinTrackSize.x = 760;
+        mmi->ptMinTrackSize.y = 500;
         return 0;
     }
-    if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    case WM_ENTERSIZEMOVE:
+        g_inSizeMove = true;
+        SetTimer(hwnd, 1, 16, nullptr);
+        return 0;
+    case WM_EXITSIZEMOVE:
+        g_inSizeMove = false;
+        KillTimer(hwnd, 1);
+        RenderFrame();
+        return 0;
+    case WM_TIMER:
+        if (wp == 1 && g_inSizeMove) RenderFrame();
+        return 0;
+    case WM_SIZE:
+        if (g_swap && wp != SIZE_MINIMIZED) {
+            const UINT w = LOWORD(lp);
+            const UINT h = HIWORD(lp);
+            if (w > 0 && h > 0) {
+                DropTarget();
+                g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+                MakeTarget();
+                if (g_imguiReady) RenderFrame();
+            }
+        }
+        return 0;
+    case WM_PAINT:
+        if (g_imguiReady) {
+            ValidateRect(hwnd, nullptr);
+            RenderFrame();
+            return 0;
+        }
+        break;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
@@ -1987,17 +2068,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     ImGui_ImplWin32_EnableDpiAwareness();
 
-    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"ReFixManagerWnd", nullptr };
+    HBRUSH bgBrush = CreateSolidBrush(RGB(8, 11, 16));
+    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), bgBrush, nullptr, L"ReFixManagerWnd", nullptr };
     RegisterClassExW(&wc);
-    g_hwnd = CreateWindowW(wc.lpszClassName, L"ReFix Manager", WS_OVERLAPPEDWINDOW, 120, 80, 1120, 700, nullptr, nullptr, inst, nullptr);
+
+    // 1.5x default size (1680x1050), clamped to monitor work area, centered on screen
+    RECT wa = { 0, 0, 1920, 1080 };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    const int waW = wa.right - wa.left;
+    const int waH = wa.bottom - wa.top;
+    const int winW = std::min(1680, std::max(960, waW - 40));
+    const int winH = std::min(1050, std::max(640, waH - 40));
+    const int winX = wa.left + (waW - winW) / 2;
+    const int winY = wa.top  + (waH - winH) / 2;
+
+    g_hwnd = CreateWindowW(wc.lpszClassName, L"ReFix Manager", WS_OVERLAPPEDWINDOW,
+                           winX, winY, winW, winH, nullptr, nullptr, inst, nullptr);
     if (!g_hwnd || !CreateDevice(g_hwnd)) return 1;
 
     BOOL darkTitle = TRUE;
     constexpr DWORD kDwmDarkMode = 20;
     DwmSetWindowAttribute(g_hwnd, kDwmDarkMode, &darkTitle, sizeof(darkTitle));
-
-    ShowWindow(g_hwnd, SW_SHOWDEFAULT);
-    UpdateWindow(g_hwnd);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -2014,6 +2105,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     InitAppPaths();
     LoadManagerConfig();
     if (!g_onboarding) ScanAllGames(false);
+    g_imguiReady = true;
+
+    ShowWindow(g_hwnd, SW_SHOWDEFAULT);
+    UpdateWindow(g_hwnd);
+    RenderFrame();
 
     MSG msg = {};
     while (msg.message != WM_QUIT) {
@@ -2023,36 +2119,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             continue;
         }
         if (IsIconic(g_hwnd)) { Sleep(50); continue; }
-
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-
-        ImVec2 disp = io.DisplaySize;
-        ImGui::SetNextWindowPos(ImVec2(0, 0));
-        ImGui::SetNextWindowSize(disp);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-        ImGui::Begin("##root", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus |
-                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        ImGui::PopStyleVar(2);
-
-        if (g_onboarding) DrawOnboarding(disp);
-        else DrawMainManager(disp);
-
-        ImGui::End();
-        DrawToast(disp);
-
-        ImGui::Render();
-        const float clear[4] = { 0.031f, 0.043f, 0.063f, 1.0f };
-        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-        g_ctx->ClearRenderTargetView(g_rtv, clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_swap->Present(1, 0);
+        RenderFrame();
     }
 
+    g_imguiReady = false;
     if (g_task.worker.joinable()) g_task.worker.join();
     ReleaseGameIcons();
     ImGui_ImplDX11_Shutdown();
@@ -2062,6 +2132,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (g_swap) g_swap->Release();
     if (g_ctx) g_ctx->Release();
     if (g_dev) g_dev->Release();
+    if (bgBrush) DeleteObject(bgBrush);
     CoUninitialize();
     return 0;
 }
