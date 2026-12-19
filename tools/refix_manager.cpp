@@ -169,13 +169,14 @@ struct GlobalPreset {
     bool firewall = true;
     std::string onlineServices = "off";
     std::string customBroadcasts;
+    std::string missingAppIdPolicy = "ask"; // "ask" or "fallback_480"
 };
 
 struct GameEntry {
     std::string name;
     std::string folder;
     std::string engine;
-    std::string appId = "480";
+    std::string appId;
     std::string exeRel;
     std::vector<std::string> candidateExes;
     bool configured = false;
@@ -208,6 +209,10 @@ bool g_onboarding = true;
 int g_onboardingStep = 1; // 1 Welcome, 2 Roots, 3 Preset, 4 Scan
 std::vector<std::string> g_roots;
 std::map<std::string, std::string> g_exeOverrides;
+std::map<std::string, std::string> g_appIdOverrides;
+bool g_showAppIdPrompt = false;
+bool g_appIdPromptDeployAfter = false;
+char g_appIdEditBuf[64] = {};
 GlobalPreset g_preset;
 std::vector<GameEntry> g_games;
 int g_selectedIdx = -1;
@@ -570,9 +575,14 @@ void SaveManagerConfig() {
     f << "Firewall=" << (g_preset.firewall ? "1" : "0") << "\r\n";
     f << "OnlineServices=" << g_preset.onlineServices << "\r\n";
     f << "CustomBroadcasts=" << g_preset.customBroadcasts << "\r\n";
+    f << "MissingAppIdPolicy=" << g_preset.missingAppIdPolicy << "\r\n";
     if (!g_exeOverrides.empty()) {
         f << "\r\n[ExeOverrides]\r\n";
         for (const auto& kv : g_exeOverrides) f << kv.first << "=" << kv.second << "\r\n";
+    }
+    if (!g_appIdOverrides.empty()) {
+        f << "\r\n[AppIdOverrides]\r\n";
+        for (const auto& kv : g_appIdOverrides) f << kv.first << "=" << kv.second << "\r\n";
     }
 }
 
@@ -619,8 +629,11 @@ void LoadManagerConfig() {
             else if (kl == "firewall") g_preset.firewall = (v == "1" || ToLowerAscii(v) == "true");
             else if (kl == "onlineservices") g_preset.onlineServices = v;
             else if (kl == "custombroadcasts") g_preset.customBroadcasts = v;
+            else if (kl == "missingappidpolicy") g_preset.missingAppIdPolicy = (v == "fallback_480") ? "fallback_480" : "ask";
         } else if (sec == "exeoverrides") {
             g_exeOverrides[k] = v;
+        } else if (sec == "appidoverrides") {
+            g_appIdOverrides[k] = v;
         }
     }
 }
@@ -673,11 +686,83 @@ std::string FindReFixIniInGame(const fs::path& gameDir, const fs::path& exeFull)
     return "";
 }
 
+bool IsAllDigits(const std::string& s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+std::string UrlEncodeQuery(const std::string& s) {
+    std::string out;
+    const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            out.push_back((char)c);
+        } else if (c == ' ') {
+            out.push_back('+');
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+std::string ExtractAcfValue(const std::string& line, const char* keyLower) {
+    // Matches lines like:    "appid"    "268910"
+    size_t q1 = line.find('"');
+    if (q1 == std::string::npos) return "";
+    size_t q2 = line.find('"', q1 + 1);
+    if (q2 == std::string::npos) return "";
+    std::string k = ToLowerAscii(line.substr(q1 + 1, q2 - q1 - 1));
+    if (k != keyLower) return "";
+    size_t q3 = line.find('"', q2 + 1);
+    if (q3 == std::string::npos) return "";
+    size_t q4 = line.find('"', q3 + 1);
+    if (q4 == std::string::npos) return "";
+    return Trim(line.substr(q3 + 1, q4 - q3 - 1));
+}
+
+std::map<std::string, std::string> BuildSteamManifestAppIdMap(const fs::path& rootPath) {
+    std::map<std::string, std::string> out;
+    std::error_code ec;
+    std::vector<fs::path> searchDirs;
+    if (rootPath.has_parent_path()) searchDirs.push_back(rootPath.parent_path());
+    searchDirs.push_back(rootPath);
+
+    for (const auto& dir : searchDirs) {
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) continue;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string fn = ToLowerAscii(Narrow(entry.path().filename().wstring()));
+            if (fn.rfind("appmanifest_", 0) != 0 || fn.size() < 17 || fn.substr(fn.size() - 4) != ".acf") continue;
+            std::ifstream f(entry.path(), std::ios::binary);
+            if (!f) continue;
+            std::string line, appId, installDir;
+            while (std::getline(f, line)) {
+                if (appId.empty()) appId = ExtractAcfValue(line, "appid");
+                if (installDir.empty()) installDir = ExtractAcfValue(line, "installdir");
+                if (!appId.empty() && !installDir.empty()) break;
+            }
+            if (IsAllDigits(appId) && !installDir.empty()) {
+                out[ToLowerAscii(installDir)] = appId;
+            }
+        }
+    }
+    return out;
+}
+
 std::string ReadSteamAppIdTxt(const fs::path& gameDir, const fs::path& exeFull) {
     std::error_code ec;
+    fs::path exeDir = exeFull.empty() ? fs::path() : exeFull.parent_path();
     fs::path cands[] = {
-        exeFull.empty() ? fs::path() : (exeFull.parent_path() / L"steam_appid.txt"),
-        gameDir / L"steam_appid.txt"
+        exeDir.empty() ? fs::path() : (exeDir / L"steam_appid.txt"),
+        gameDir / L"steam_appid.txt",
+        exeDir.empty() ? fs::path() : (exeDir / L"steam_settings" / L"steam_appid.txt"),
+        gameDir / L"steam_settings" / L"steam_appid.txt"
     };
     for (const auto& p : cands) {
         if (p.empty() || !fs::exists(p, ec)) continue;
@@ -685,13 +770,32 @@ std::string ReadSteamAppIdTxt(const fs::path& gameDir, const fs::path& exeFull) 
         std::string s;
         if (std::getline(f, s)) {
             s = Trim(s);
-            if (!s.empty()) return s;
+            if (IsAllDigits(s)) return s;
+        }
+    }
+    // Check steam_emu.ini if present
+    fs::path emuCands[] = {
+        exeDir.empty() ? fs::path() : (exeDir / L"steam_emu.ini"),
+        gameDir / L"steam_emu.ini"
+    };
+    for (const auto& p : emuCands) {
+        if (p.empty() || !fs::exists(p, ec)) continue;
+        std::ifstream f(p);
+        std::string line;
+        while (std::getline(f, line)) {
+            std::string t = Trim(line);
+            size_t eq = t.find('=');
+            if (eq == std::string::npos) continue;
+            if (ToLowerAscii(Trim(t.substr(0, eq))) == "appid") {
+                std::string val = Trim(t.substr(eq + 1));
+                if (IsAllDigits(val)) return val;
+            }
         }
     }
     return "";
 }
 
-GameEntry ScanSingleGameFolder(const fs::path& folder) {
+GameEntry ScanSingleGameFolder(const fs::path& folder, const std::map<std::string, std::string>& manifestMap) {
     GameEntry g;
     g.name = Narrow(folder.filename().wstring());
     g.folder = Narrow(folder.wstring());
@@ -767,8 +871,18 @@ GameEntry ScanSingleGameFolder(const fs::path& folder) {
         else if (g.ini.mode == "photon") g.modeKey = "photon";
         else g.modeKey = (ToLowerAscii(g.ini.onlineServices) == "off" && ToLowerAscii(g.ini.eosMode) == "offline") ? "lan_offline" : "lan_mixed";
     } else {
-        std::string txtId = ReadSteamAppIdTxt(folder, exeFull);
-        if (!txtId.empty()) g.appId = txtId;
+        auto ovId = g_appIdOverrides.find(g.folder);
+        if (ovId != g_appIdOverrides.end() && IsAllDigits(ovId->second)) {
+            g.appId = ovId->second;
+        } else {
+            auto mfIt = manifestMap.find(ToLowerAscii(g.name));
+            if (mfIt != manifestMap.end()) {
+                g.appId = mfIt->second;
+            } else {
+                std::string txtId = ReadSteamAppIdTxt(folder, exeFull);
+                if (!txtId.empty()) g.appId = txtId;
+            }
+        }
     }
 
     return g;
@@ -785,11 +899,12 @@ void ScanAllGames(bool preserveSelection = true) {
     for (const auto& rootStr : g_roots) {
         fs::path rootPath(Widen(rootStr));
         if (!fs::exists(rootPath, ec) || !fs::is_directory(rootPath, ec)) continue;
+        std::map<std::string, std::string> manifestMap = BuildSteamManifestAppIdMap(rootPath);
         for (const auto& entry : fs::directory_iterator(rootPath, ec)) {
             if (!entry.is_directory(ec)) continue;
             std::string fn = Narrow(entry.path().filename().wstring());
             if (fn.empty() || fn[0] == '.') continue;
-            GameEntry g = ScanSingleGameFolder(entry.path());
+            GameEntry g = ScanSingleGameFolder(entry.path(), manifestMap);
             if (!g.candidateExes.empty() || g.configured) {
                 g_games.push_back(std::move(g));
             }
@@ -1442,104 +1557,168 @@ void DrawManualDeployModal(GameEntry& game) {
     }
 }
 
-void DrawSettingsModal() {
-    if (!g_showSettings) return;
-    ImGui::OpenPopup("##settings_modal");
-    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(640.0f * g_dpiScale, 560.0f * g_dpiScale), ImGuiCond_Appearing);
-    if (ImGui::BeginPopupModal("##settings_modal", &g_showSettings, ImGuiWindowFlags_NoTitleBar)) {
-        if (g_fontHeading) ImGui::PushFont(g_fontHeading);
-        ImGui::Text("%s", Tr("Global Settings & Default Preset", "Ajustes globales y perfil", "全局设置与默认预设"));
-        if (g_fontHeading) ImGui::PopFont();
-        ImGui::Separator();
+void DrawSettingsView(ImVec2 disp) {
+    const float s = g_dpiScale;
+    const float topH = 56.0f * s;
 
-        ImGui::BeginChild("##set_scroll", ImVec2(0, -48.0f * g_dpiScale), false);
-        ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Interface Language", "Idioma de la interfaz", "界面显示语言"));
-        std::string curL = (g_uiLang == UiLang::Es) ? "es" : (g_uiLang == UiLang::Zh) ? "zh" : "en";
-        if (SegmentedChoice("set_uilang", curL, { { "en", "English" }, { "es", "Espanol" }, { "zh", "简体中文" } })) {
-            g_uiLang = (curL == "es") ? UiLang::Es : (curL == "zh") ? UiLang::Zh : UiLang::En;
-        }
+    // Top bar matching main library header
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColPanel));
+    ImGui::BeginChild("##settings_topbar", ImVec2(disp.x, topH), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleColor();
 
-        ImGui::Spacing();
-        ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Watched Game Root Directories", "Carpetas raiz de juegos", "游戏根目录列表"));
-        for (size_t i = 0; i < g_roots.size(); ++i) {
-            ImGui::PushID((int)i + 1000);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(g_roots[i].c_str());
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x - 42.0f * g_dpiScale);
-            if (DangerButton("X", ImVec2(32.0f * g_dpiScale, 0))) {
-                g_roots.erase(g_roots.begin() + (ptrdiff_t)i);
-                ImGui::PopID();
-                break;
-            }
-            ImGui::PopID();
-        }
-        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 190.0f * g_dpiScale);
-        ImGui::InputTextWithHint("##set_add_root", "D:\\Games", g_newRootBuf, sizeof(g_newRootBuf));
-        ImGui::SameLine();
-        if (ImGui::Button(Tr("Browse...", "Explorar...", "浏览..."))) {
-            std::string picked = BrowseForFolder(g_hwnd, L"Add Game Root Directory");
-            if (!picked.empty() && std::find(g_roots.begin(), g_roots.end(), picked) == g_roots.end()) g_roots.push_back(picked);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(Tr("Add", "Agregar", "添加"))) {
-            std::string p = Trim(g_newRootBuf);
-            if (!p.empty() && std::find(g_roots.begin(), g_roots.end(), p) == g_roots.end()) {
-                g_roots.push_back(p);
-                g_newRootBuf[0] = '\0';
-            }
-        }
-
-        ImGui::Spacing();
-        ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("One-Click Default Preset", "Perfil por defecto (1 clic)", "一键配置默认预设"));
-        SegmentedChoice("set_mode", g_preset.mode, {
-            { "lan_mixed", "LAN Mixed" }, { "lan_offline", "LAN Offline" }, { "valve", "Steam Online" }, { "photon", "Photon" }
-        });
-        int lidx = 0;
-        for (int i = 0; i < kSteamLangCount; ++i) if (g_preset.language == kSteamLangs[i]) lidx = i;
-        if (ImGui::Combo(Tr("Default Language", "Idioma por defecto", "默认游戏语言"), &lidx, kSteamLangs, kSteamLangCount)) {
-            g_preset.language = kSteamLangs[lidx];
-        }
-        char pn[128] = {}, bc[256] = {};
-        strncpy_s(pn, g_preset.playerName.c_str(), sizeof(pn) - 1);
-        strncpy_s(bc, g_preset.customBroadcasts.c_str(), sizeof(bc) - 1);
-        if (ImGui::InputText(Tr("Player Name", "Nombre", "默认玩家名"), pn, sizeof(pn))) g_preset.playerName = pn;
-        if (ImGui::InputText("CustomBroadcasts", bc, sizeof(bc))) g_preset.customBroadcasts = bc;
-        ImGui::Text("IdentityMode");
-        ImGui::SameLine();
-        SegmentedChoice("set_idmode", g_preset.identityMode, { { "auto", "auto" }, { "fixed", "fixed" } });
-        ImGui::Text("OverlayMode");
-        ImGui::SameLine();
-        SegmentedChoice("set_ov", g_preset.overlayMode, { { "refix", "refix" }, { "steam", "steam" }, { "none", "none" } });
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("REFIX_FIREWALL");
-        ImGui::SameLine();
-        ToggleSwitch("##set_fw", &g_preset.firewall);
-        ImGui::EndChild();
-
-        ImGui::Separator();
-        if (ImGui::Button(Tr("Replay Setup Wizard", "Repetir asistente", "重放首次引导"))) {
-            g_showSettings = false;
-            g_onboarding = true;
-            g_onboardingStep = 1;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f * g_dpiScale);
-        if (ImGui::Button(Tr("Cancel", "Cancelar", "取消"), ImVec2(85.0f * g_dpiScale, 0))) {
-            g_showSettings = false;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (AccentButton(Tr("Save", "Guardar", "保存设置"), ImVec2(100.0f * g_dpiScale, 0))) {
-            SaveManagerConfig();
-            ScanAllGames(true);
-            g_showSettings = false;
-            ImGui::CloseCurrentPopup();
-            ShowToast(Tr("Settings saved", "Ajustes guardados", "全局设置已保存"));
-        }
-        ImGui::EndPopup();
+    ImGui::SetCursorPos(ImVec2(18.0f * s, 11.0f * s));
+    if (ImGui::Button(Tr("<- Back to Library", "<- Volver", "<- 返回游戏库"), ImVec2(148.0f * s, 34.0f * s))) {
+        g_showSettings = false;
     }
+    ImGui::SameLine(0.0f, 16.0f * s);
+    ImGui::SetCursorPosY(16.0f * s);
+    if (g_fontHeading) ImGui::PushFont(g_fontHeading);
+    ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Global Settings & Default Preset", "Ajustes globales y perfil", "全局设置与默认预设"));
+    if (g_fontHeading) ImGui::PopFont();
+
+    const float saveW = 132.0f * s;
+    ImGui::SetCursorPos(ImVec2(disp.x - saveW - 18.0f * s, 11.0f * s));
+    if (AccentButton(Tr("Save Settings", "Guardar", "保存设置"), ImVec2(saveW, 34.0f * s))) {
+        SaveManagerConfig();
+        ScanAllGames(true);
+        g_showSettings = false;
+        ShowToast(Tr("Settings saved", "Ajustes guardados", "全局设置已保存"));
+    }
+    ImGui::EndChild();
+
+    // Scrollable centered content area (scales cleanly to any window size)
+    ImGui::BeginChild("##settings_page_scroll", ImVec2(disp.x, disp.y - topH), false);
+    const float colW = std::min(780.0f * s, disp.x - 40.0f * s);
+    const float colX = std::max(20.0f * s, (disp.x - colW) * 0.5f);
+
+    auto beginCard = [&](const char* id, float h) {
+        ImGui::SetCursorPosX(colX);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColPanel));
+        ImGui::PushStyleColor(ImGuiCol_Border, U32ToV4(kColBorder));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * s);
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * s, 18.0f * s));
+        ImGui::BeginChild(id, ImVec2(colW, h),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY);
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
+    };
+
+    ImGui::Dummy(ImVec2(0, 16.0f * s));
+
+    // Card 1: General & Interface Language
+    beginCard("##set_card_general", 0.0f);
+    ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Interface & General", "Interfaz y general", "界面与常规"));
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("%s:", Tr("Interface Language", "Idioma de la interfaz", "界面显示语言"));
+    ImGui::SameLine();
+    std::string curL = (g_uiLang == UiLang::Es) ? "es" : (g_uiLang == UiLang::Zh) ? "zh" : "en";
+    if (SegmentedChoice("set_uilang", curL, { { "en", "English" }, { "es", "Espanol" }, { "zh", "简体中文" } })) {
+        g_uiLang = (curL == "es") ? UiLang::Es : (curL == "zh") ? UiLang::Zh : UiLang::En;
+    }
+    ImGui::Spacing();
+    if (ImGui::Button(Tr("Replay Setup Wizard", "Repetir asistente inicial", "重放首次引导"))) {
+        g_showSettings = false;
+        g_onboarding = true;
+        g_onboardingStep = 1;
+    }
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0, 14.0f * s));
+
+    // Card 2: Watched Game Root Directories
+    beginCard("##set_card_roots", 0.0f);
+    ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Watched Game Root Directories", "Carpetas raiz de juegos", "游戏根目录列表"));
+    ImGui::Spacing();
+    for (size_t i = 0; i < g_roots.size(); ++i) {
+        ImGui::PushID((int)i + 1000);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(U32ToV4(kColAccent), "[DIR]");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(g_roots[i].c_str());
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - 36.0f * s);
+        if (DangerButton("X", ImVec2(32.0f * s, 0))) {
+            g_roots.erase(g_roots.begin() + (ptrdiff_t)i);
+            ImGui::PopID();
+            break;
+        }
+        ImGui::PopID();
+    }
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(std::max(160.0f * s, ImGui::GetContentRegionAvail().x - 180.0f * s));
+    ImGui::InputTextWithHint("##set_add_root", "D:\\Games", g_newRootBuf, sizeof(g_newRootBuf));
+    ImGui::SameLine();
+    if (ImGui::Button(Tr("Browse...", "Explorar...", "浏览..."))) {
+        std::string picked = BrowseForFolder(g_hwnd, L"Add Game Root Directory");
+        if (!picked.empty() && std::find(g_roots.begin(), g_roots.end(), picked) == g_roots.end()) g_roots.push_back(picked);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(Tr("Add", "Agregar", "添加"))) {
+        std::string p = Trim(g_newRootBuf);
+        if (!p.empty() && std::find(g_roots.begin(), g_roots.end(), p) == g_roots.end()) {
+            g_roots.push_back(p);
+            g_newRootBuf[0] = '\0';
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0, 14.0f * s));
+
+    // Card 3: One-Click Default Preset
+    beginCard("##set_card_preset", 0.0f);
+    ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("One-Click Default Preset", "Perfil por defecto (1 clic)", "一键配置默认预设"));
+    ImGui::Spacing();
+
+    ImGui::Text("%s", Tr("Connectivity Mode", "Modo de red", "默认联机方式"));
+    SegmentedChoice("set_mode", g_preset.mode, {
+        { "lan_mixed", "LAN Mixed" }, { "lan_offline", "LAN Offline" }, { "valve", "Steam Online" }, { "photon", "Photon" }
+    });
+    ImGui::Spacing();
+
+    int lidx = 0;
+    for (int i = 0; i < kSteamLangCount; ++i) if (g_preset.language == kSteamLangs[i]) lidx = i;
+    ImGui::SetNextItemWidth(280.0f * s);
+    if (ImGui::Combo(Tr("Default Language", "Idioma por defecto", "默认游戏语言"), &lidx, kSteamLangs, kSteamLangCount)) {
+        g_preset.language = kSteamLangs[lidx];
+    }
+    char pn[128] = {}, bc[256] = {};
+    strncpy_s(pn, g_preset.playerName.c_str(), sizeof(pn) - 1);
+    strncpy_s(bc, g_preset.customBroadcasts.c_str(), sizeof(bc) - 1);
+    ImGui::SetNextItemWidth(280.0f * s);
+    if (ImGui::InputText(Tr("Player Name", "Nombre", "默认玩家名"), pn, sizeof(pn))) g_preset.playerName = pn;
+    ImGui::SetNextItemWidth(280.0f * s);
+    if (ImGui::InputText("CustomBroadcasts", bc, sizeof(bc))) g_preset.customBroadcasts = bc;
+    ImGui::Spacing();
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("IdentityMode:");
+    ImGui::SameLine();
+    SegmentedChoice("set_idmode", g_preset.identityMode, { { "auto", "auto" }, { "fixed", "fixed" } });
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("OverlayMode:");
+    ImGui::SameLine();
+    SegmentedChoice("set_ov", g_preset.overlayMode, { { "refix", "refix" }, { "steam", "steam" }, { "none", "none" } });
+
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("%s:", Tr("When AppID is missing", "Si falta el AppID", "未识别到 AppID 时"));
+    ImGui::SameLine();
+    SegmentedChoice("set_missing_appid", g_preset.missingAppIdPolicy, {
+        { "ask", Tr("Ask before deploy (Recommended)", "Preguntar antes (Recomendado)", "部署前询问填写 (推荐)") },
+        { "fallback_480", Tr("Fallback to 480", "Usar 480", "允许回退 480") }
+    });
+
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("%s", Tr("Auto-configure Windows Firewall (REFIX_FIREWALL)", "Configurar Firewall (REFIX_FIREWALL)", "自动配置防火墙规则 (REFIX_FIREWALL)"));
+    ImGui::SameLine();
+    ToggleSwitch("##set_fw", &g_preset.firewall);
+    ImGui::EndChild();
+
+    ImGui::Dummy(ImVec2(0, 24.0f * s));
+    ImGui::EndChild();
 }
 
 void DrawTaskLogModal() {
@@ -1605,7 +1784,7 @@ void DrawMainManager(ImVec2 disp) {
     if (ImGui::Button(Tr("+ Add Game", "+ Juego", "+ 添加游戏"), ImVec2(110.0f * g_dpiScale, 28.0f * g_dpiScale))) {
         std::string picked = BrowseForFolder(g_hwnd, L"Select a Game Folder");
         if (!picked.empty()) {
-            GameEntry g = ScanSingleGameFolder(fs::path(Widen(picked)));
+            GameEntry g = ScanSingleGameFolder(fs::path(Widen(picked)), BuildSteamManifestAppIdMap(fs::path(Widen(picked)).parent_path()));
             g_games.insert(g_games.begin(), std::move(g));
             g_selectedIdx = 0;
         }
@@ -1716,9 +1895,29 @@ void DrawMainManager(ImVec2 disp) {
         ImGui::Spacing();
 
         // Metadata fields
+        ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "AppID:");
         ImGui::SameLine(140.0f * g_dpiScale);
-        ImGui::TextColored(U32ToV4(kColStar), "%s", g.appId.c_str());
+        if (g.appId.empty()) {
+            ImGui::TextColored(U32ToV4(kColDanger), "%s", Tr("Not detected", "No detectado", "未识别"));
+        } else {
+            ImGui::TextColored(U32ToV4(kColStar), "%s", g.appId.c_str());
+        }
+        if (!g.configured) {
+            ImGui::SameLine(0.0f, 12.0f * g_dpiScale);
+            if (ImGui::SmallButton(g.appId.empty()
+                                   ? Tr("Set AppID", "Establecer AppID", "填写 AppID")
+                                   : Tr("Edit", "Editar", "修改"))) {
+                strncpy_s(g_appIdEditBuf, g.appId.c_str(), sizeof(g_appIdEditBuf) - 1);
+                g_appIdPromptDeployAfter = false;
+                g_showAppIdPrompt = true;
+            }
+            ImGui::SameLine(0.0f, 8.0f * g_dpiScale);
+            if (ImGui::SmallButton(Tr("Search SteamDB", "Buscar SteamDB", "查 SteamDB"))) {
+                std::string url = "https://steamdb.info/search/?a=all&q=" + UrlEncodeQuery(g.name);
+                ShellExecuteW(g_hwnd, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
 
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "%s:", Tr("Executable", "Ejecutable", "启动文件"));
@@ -1790,7 +1989,14 @@ void DrawMainManager(ImVec2 disp) {
                 "尚未为此游戏部署 ReFix。你可以直接套用全局预设一键配置，或使用官方手动配置："));
             ImGui::Spacing();
             if (AccentButton(Tr("One-Click Deploy (Preset)", "Despliegue 1 clic (Perfil)", "一键配置 (预设模式)"), ImVec2(230.0f * g_dpiScale, 42.0f * g_dpiScale))) {
-                RunDeployForGame(g, g_preset.mode, g.appId, g_preset.language, g_preset.overlayMode, g_preset.dlcMode);
+                if (g.appId.empty() && g_preset.missingAppIdPolicy != "fallback_480") {
+                    g_appIdEditBuf[0] = '\0';
+                    g_appIdPromptDeployAfter = true;
+                    g_showAppIdPrompt = true;
+                } else {
+                    RunDeployForGame(g, g_preset.mode, g.appId.empty() ? "480" : g.appId,
+                                     g_preset.language, g_preset.overlayMode, g_preset.dlcMode);
+                }
             }
             ImGui::SameLine();
             if (ImGui::Button(Tr("Manual Setup (Classic)", "Configuracion manual", "手动配置 (官方流程)"), ImVec2(210.0f * g_dpiScale, 42.0f * g_dpiScale))) {
@@ -1805,6 +2011,60 @@ void DrawMainManager(ImVec2 disp) {
 
         DrawIniEditorModal(g);
         DrawManualDeployModal(g);
+
+        if (g_showAppIdPrompt) {
+            ImGui::OpenPopup("##appid_prompt_modal");
+            ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+            ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(ImVec2(440.0f * g_dpiScale, 0.0f), ImGuiCond_Always);
+            if (ImGui::BeginPopupModal("##appid_prompt_modal", &g_showAppIdPrompt, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+                if (g_fontHeading) ImGui::PushFont(g_fontHeading);
+                ImGui::TextColored(U32ToV4(kColAccent), "%s",
+                                   g_appIdPromptDeployAfter
+                                   ? Tr("Enter Real Steam AppID to Deploy", "Ingresa el AppID real", "请输入真实 Steam AppID")
+                                   : Tr("Edit Game Steam AppID", "Editar Steam AppID", "修改游戏 Steam AppID"));
+                if (g_fontHeading) ImGui::PopFont();
+                ImGui::TextColored(U32ToV4(kColMuted), "%s", g.name.c_str());
+                ImGui::Spacing();
+                ImGui::SetNextItemWidth(220.0f * g_dpiScale);
+                ImGui::InputTextWithHint("##appid_in", "e.g. 268910", g_appIdEditBuf, sizeof(g_appIdEditBuf), ImGuiInputTextFlags_CharsDecimal);
+                ImGui::SameLine();
+                if (ImGui::Button(Tr("Search SteamDB", "Buscar SteamDB", "查 SteamDB"))) {
+                    std::string url = "https://steamdb.info/search/?a=all&q=" + UrlEncodeQuery(g.name);
+                    ShellExecuteW(g_hwnd, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                if (ImGui::Button(Tr("Cancel", "Cancelar", "取消"), ImVec2(90.0f * g_dpiScale, 0))) {
+                    g_showAppIdPrompt = false;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (AccentButton(g_appIdPromptDeployAfter
+                                 ? Tr("Save & Deploy", "Guardar y desplegar", "保存并部署")
+                                 : Tr("Save AppID", "Guardar AppID", "保存 AppID"),
+                                 ImVec2(140.0f * g_dpiScale, 0))) {
+                    std::string val = Trim(g_appIdEditBuf);
+                    if (!IsAllDigits(val)) {
+                        ShowToast(Tr("Please enter a valid numeric AppID", "Ingresa un AppID numerico valido", "请输入有效的纯数字 AppID"), kColDanger);
+                    } else {
+                        g.appId = val;
+                        g_appIdOverrides[g.folder] = val;
+                        SaveManagerConfig();
+                        bool deployNow = g_appIdPromptDeployAfter;
+                        g_showAppIdPrompt = false;
+                        ImGui::CloseCurrentPopup();
+                        if (deployNow) {
+                            RunDeployForGame(g, g_preset.mode, g.appId, g_preset.language, g_preset.overlayMode, g_preset.dlcMode);
+                        } else {
+                            ShowToast(Tr("AppID updated", "AppID actualizado", "AppID 已保存"));
+                        }
+                    }
+                }
+                ImGui::EndPopup();
+            }
+        }
 
         if (g_showRemoveConfirm) {
             ImGui::OpenPopup("##rm_confirm");
@@ -1834,7 +2094,7 @@ void DrawMainManager(ImVec2 disp) {
     ImGui::EndChild();
 
     // Floating Bottom-Right Settings Button in its own overlay window (above ##detail_child)
-    const bool anyModalOpen = g_showSettings || g_showIniModal || g_showManualModal || g_showRemoveConfirm || g_task.visible;
+    const bool anyModalOpen = g_showSettings || g_showIniModal || g_showManualModal || g_showRemoveConfirm || g_showAppIdPrompt || g_task.visible;
     if (!anyModalOpen) {
         const float s = g_dpiScale;
         const float btnSz = 44.0f * s;
@@ -1890,7 +2150,6 @@ void DrawMainManager(ImVec2 disp) {
         ImGui::PopStyleVar(2);
     }
 
-    DrawSettingsModal();
     DrawTaskLogModal();
 }
 
@@ -1995,6 +2254,7 @@ void RenderFrame() {
         ImGui::PopStyleVar(2);
 
         if (g_onboarding) DrawOnboarding(disp);
+        else if (g_showSettings) DrawSettingsView(disp);
         else DrawMainManager(disp);
 
         ImGui::End();
