@@ -197,6 +197,8 @@ IDXGISwapChain* g_swap = nullptr;
 ID3D11RenderTargetView* g_rtv = nullptr;
 HWND g_hwnd = nullptr;
 float g_dpiScale = 1.0f;
+float g_fontScale = 1.0f;
+bool g_fontRebuildNeeded = false;
 ImFont* g_fontBody = nullptr;
 ImFont* g_fontTitle = nullptr;
 ImFont* g_fontHeading = nullptr;
@@ -559,6 +561,7 @@ void SaveManagerConfig() {
     f << "[Manager]\r\n";
     f << "OnboardingDone=" << (g_onboarding ? "0" : "1") << "\r\n";
     f << "UiLang=" << (g_uiLang == UiLang::Es ? "es" : g_uiLang == UiLang::Zh ? "zh" : "en") << "\r\n";
+    f << "FontScale=" << g_fontScale << "\r\n";
     f << "Roots=";
     for (size_t i = 0; i < g_roots.size(); ++i) {
         if (i) f << "|";
@@ -609,6 +612,10 @@ void LoadManagerConfig() {
         if (sec == "manager") {
             if (kl == "onboardingdone") g_onboarding = (v != "1");
             else if (kl == "uilang") g_uiLang = (v == "es") ? UiLang::Es : (v == "zh") ? UiLang::Zh : UiLang::En;
+            else if (kl == "fontscale") {
+                float fsVal = (float)atof(v.c_str());
+                if (fsVal >= 0.8f && fsVal <= 1.5f) g_fontScale = fsVal;
+            }
             else if (kl == "roots") {
                 g_roots.clear();
                 std::stringstream ss(v);
@@ -1209,10 +1216,12 @@ void DrawOnboarding(ImVec2 disp) {
     const float s = g_dpiScale;
     const float colW = std::min(740.0f * s, disp.x - 48.0f * s);
     const float colX = std::max(24.0f * s, (disp.x - colW) * 0.5f);
-    const float topY = 26.0f * s;
     const float headerH = 44.0f * s;
-    const float footerH = 68.0f * s;
-    const float cardH = std::max(260.0f * s, disp.y - topY - headerH - footerH - 24.0f * s);
+    const float footerH = 60.0f * s;
+    const float targetCardH = (g_onboardingStep == 1) ? 340.0f * s : 460.0f * s;
+    const float cardH = std::clamp(targetCardH, 280.0f * s, std::max(280.0f * s, disp.y - headerH - footerH - 72.0f * s));
+    const float totalH = headerH + cardH + footerH;
+    const float topY = std::max(28.0f * s, (disp.y - totalH) * 0.45f);
 
     // Centered header bar
     ImGui::SetCursorPos(ImVec2(colX, topY));
@@ -1259,7 +1268,7 @@ void DrawOnboarding(ImVec2 disp) {
         ImGui::TextWrapped("%s", Tr(
             "Manage all your ReFix-patched games in one native Dear ImGui window: auto-scan game folders, deploy with One-Click Presets or Manual Setup, visually edit ReFix.ini, uninstall cleanly, and launch directly.",
             "Gestiona todos tus juegos con ReFix en una sola ventana nativa: escanea carpetas, despliega con 1 clic o modo manual, edita ReFix.ini visualmente y lanza directamente.",
-            "在一个原生 Dear ImGui 窗口内管理所有 ReFix 游戏：自动扫描游戏根目录、支持一键预设或手动部署、可视化修改 ReFix.ini、一键卸载还原并直接启动游戏。"));
+            "在一个原生桌面窗口内管理所有 ReFix 游戏：自动扫描游戏目录，支持一键预设或手动部署，可视化编辑配置文件，并可一键卸载还原或直接启动游戏。"));
         ImGui::PopStyleColor();
         ImGui::Dummy(ImVec2(0, 24.0f * s));
         ImGui::AlignTextToFramePadding();
@@ -1630,6 +1639,20 @@ void DrawSettingsView(ImVec2 disp) {
         g_uiLang = (curL == "es") ? UiLang::Es : (curL == "zh") ? UiLang::Zh : UiLang::En;
     }
     ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("%s:", Tr("Font Size", "Tamano de fuente", "界面字体大小"));
+    ImGui::SameLine();
+    std::string curFs = (g_fontScale < 0.95f) ? "sm" : (g_fontScale < 1.08f) ? "md" : (g_fontScale < 1.22f) ? "lg" : "xl";
+    if (SegmentedChoice("set_fontscale", curFs, {
+        { "sm", Tr("Small", "Pequena", "小 (90%)") },
+        { "md", Tr("Standard", "Estandar", "标准 (100%)") },
+        { "lg", Tr("Large", "Grande", "大 (115%)") },
+        { "xl", Tr("Extra Large", "Muy grande", "特大 (130%)") }
+    })) {
+        g_fontScale = (curFs == "sm") ? 0.90f : (curFs == "lg") ? 1.15f : (curFs == "xl") ? 1.30f : 1.00f;
+        g_fontRebuildNeeded = true;
+    }
+    ImGui::Spacing();
     if (ImGui::Button(Tr("Replay Setup Wizard", "Repetir asistente inicial", "重放首次引导"))) {
         g_showSettings = false;
         g_onboarding = true;
@@ -1795,7 +1818,7 @@ void DrawTaskLogModal() {
 // ---- Main Window UI ----
 void DrawMainManager(ImVec2 disp) {
     const float headerH = 54.0f * g_dpiScale;
-    const float sideW = 290.0f * g_dpiScale;
+    const float sideW = 330.0f * g_dpiScale;
 
     // Top bar
     ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColBackdrop));
@@ -1851,7 +1874,8 @@ void DrawMainManager(ImVec2 disp) {
         ImGui::PushID(i);
         ImVec2 p = ImGui::GetCursorScreenPos();
         const float cardW = ImGui::GetContentRegionAvail().x;
-        const float cardH = 58.0f * g_dpiScale;
+        const float fs = std::max(1.0f, g_fontScale);
+        const float cardH = 62.0f * g_dpiScale * fs;
         const bool sel = (i == g_selectedIdx);
 
         ImGui::InvisibleButton("##card", ImVec2(cardW, cardH));
@@ -1864,94 +1888,132 @@ void DrawMainManager(ImVec2 disp) {
         dl->AddRect(p, ImVec2(p.x + cardW, p.y + cardH),
                     sel ? kColAccentLine : (hov ? kColBorderHi : kColBorder), 10.0f * g_dpiScale);
 
-        const float iconSz = 38.0f * g_dpiScale;
-        DrawGameBadge(g, ImVec2(p.x + 10.0f * g_dpiScale, p.y + (cardH - iconSz) * 0.5f), iconSz, 8.0f * g_dpiScale);
+        const float iconSz = 40.0f * g_dpiScale;
+        DrawGameBadge(g, ImVec2(p.x + 11.0f * g_dpiScale, p.y + (cardH - iconSz) * 0.5f), iconSz, 8.0f * g_dpiScale);
 
-        const float tx = p.x + 58.0f * g_dpiScale;
-        dl->AddText(ImVec2(tx, p.y + 10.0f * g_dpiScale), kColText, g.name.c_str());
-        dl->AddText(ImVec2(tx, p.y + 32.0f * g_dpiScale), kColMuted, g.engine.c_str());
+        const float tx = p.x + 62.0f * g_dpiScale;
+        const float titleY = p.y + cardH * 0.16f;
+        const float subY   = p.y + cardH * 0.54f;
+        dl->PushClipRect(ImVec2(tx, p.y), ImVec2(p.x + cardW - 12.0f * g_dpiScale, p.y + cardH), true);
+        dl->AddText(ImVec2(tx, titleY), kColText, g.name.c_str());
+        dl->PopClipRect();
+        dl->AddText(ImVec2(tx, subY), kColMuted, g.engine.c_str());
 
         const char* statusTxt = g.configured ? Tr("Configured", "Configurado", "已配置") : Tr("Unconfigured", "Sin configurar", "未配置");
         ImVec2 stSz = ImGui::CalcTextSize(statusTxt);
-        dl->AddText(ImVec2(p.x + cardW - stSz.x - 10.0f * g_dpiScale, p.y + 32.0f * g_dpiScale),
+        dl->AddText(ImVec2(p.x + cardW - stSz.x - 12.0f * g_dpiScale, subY),
                     g.configured ? kColAccent : kColMuted, statusTxt);
         ImGui::PopID();
     }
     ImGui::EndChild();
     ImGui::EndChild();
 
-    // Right Scrollable Detail Panel
+    // Right Scrollable Detail Panel (scrollbar only appears when content overflows)
     ImGui::SetCursorPos(ImVec2(sideW, headerH));
-    ImGui::BeginChild("##detail_outer", ImVec2(disp.x - sideW, bodyH), false, ImGuiWindowFlags_AlwaysVerticalScrollbar);
-    ImGui::Indent(16.0f * g_dpiScale);
-    ImGui::Dummy(ImVec2(0, 12.0f * g_dpiScale));
+    ImGui::BeginChild("##detail_outer", ImVec2(disp.x - sideW, bodyH), false);
+    const float s = g_dpiScale;
+    const float paneW = disp.x - sideW;
 
     if (g_selectedIdx < 0 || g_selectedIdx >= (int)g_games.size()) {
-        ImGui::Dummy(ImVec2(0, bodyH * 0.32f));
-        if (g_fontHeading) ImGui::PushFont(g_fontHeading);
-        ImGui::Text("%s", Tr("Select a game to continue", "Selecciona un juego para continuar", "选择一个游戏以继续"));
-        if (g_fontHeading) ImGui::PopFont();
-        ImGui::TextColored(U32ToV4(kColMuted), "%s", Tr(
+        const char* emptyTitle = Tr("Select a game to continue", "Selecciona un juego para continuar", "选择一个游戏以继续");
+        const char* emptySub   = Tr(
             "Choose a game on the left to deploy ReFix, edit ReFix.ini visually, or launch.",
             "Elige un juego a la izquierda para desplegar ReFix, editar ReFix.ini o iniciar.",
-            "点击左侧游戏列表即可进行一键配置、手动配置、可视化修改 ini 或启动游戏。"));
+            "点击左侧游戏列表即可进行一键配置、手动配置、可视化修改 ini 或启动游戏。");
+        if (g_fontHeading) ImGui::PushFont(g_fontHeading);
+        ImVec2 tSz = ImGui::CalcTextSize(emptyTitle);
+        if (g_fontHeading) ImGui::PopFont();
+        ImVec2 sSz = ImGui::CalcTextSize(emptySub);
+
+        const float blockH = tSz.y + 12.0f * s + sSz.y;
+        const float startY = std::max(40.0f * s, (bodyH - blockH) * 0.44f);
+        ImGui::SetCursorPos(ImVec2(std::max(24.0f * s, (paneW - tSz.x) * 0.5f), startY));
+        if (g_fontHeading) ImGui::PushFont(g_fontHeading);
+        ImGui::Text("%s", emptyTitle);
+        if (g_fontHeading) ImGui::PopFont();
+
+        ImGui::SetCursorPos(ImVec2(std::max(24.0f * s, (paneW - sSz.x) * 0.5f), startY + tSz.y + 12.0f * s));
+        ImGui::TextColored(U32ToV4(kColMuted), "%s", emptySub);
     } else {
         GameEntry& g = g_games[g_selectedIdx];
+        const float colW = std::min(880.0f * s, paneW - 48.0f * s);
+        const float colX = std::max(24.0f * s, (paneW - colW) * 0.42f);
 
-        // Header row: large icon + title + folder link
+        auto beginDetailCard = [&](const char* id) {
+            ImGui::SetCursorPosX(colX);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, U32ToV4(kColPanel));
+            ImGui::PushStyleColor(ImGuiCol_Border, U32ToV4(kColBorder));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * s);
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * s, 18.0f * s));
+            ImGui::BeginChild(id, ImVec2(colW, 0.0f),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY);
+            ImGui::PopStyleVar(3);
+            ImGui::PopStyleColor(2);
+        };
+
+        ImGui::Dummy(ImVec2(0, 22.0f * s));
+        ImGui::SetCursorPosX(colX);
+
+        // Header row: large icon + title + status + folder link
         ImVec2 hp = ImGui::GetCursorScreenPos();
-        const float bigIcon = 68.0f * g_dpiScale;
-        DrawGameBadge(g, hp, bigIcon, 14.0f * g_dpiScale);
-        ImGui::Dummy(ImVec2(bigIcon + 14.0f * g_dpiScale, bigIcon));
+        const float bigIcon = 74.0f * s;
+        DrawGameBadge(g, hp, bigIcon, 14.0f * s);
+        ImGui::Dummy(ImVec2(bigIcon + 18.0f * s, bigIcon));
         ImGui::SameLine();
         ImGui::BeginGroup();
         if (g_fontTitle) ImGui::PushFont(g_fontTitle);
         ImGui::TextUnformatted(g.name.c_str());
         if (g_fontTitle) ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, 2.0f * s));
         ImGui::TextColored(g.configured ? U32ToV4(kColAccent) : U32ToV4(kColMuted),
                            "%s  |  %s",
                            g.configured ? Tr("Configured", "Configurado", "已配置") : Tr("Unconfigured", "Sin configurar", "未配置"),
                            g.engine.c_str());
+        ImGui::Dummy(ImVec2(0, 2.0f * s));
+        ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "%s", g.folder.c_str());
-        ImGui::SameLine();
-        if (ImGui::SmallButton(Tr("Open Folder", "Abrir carpeta", "打开目录"))) {
+        ImGui::SameLine(0.0f, 10.0f * s);
+        if (ImGui::Button(Tr("Open Folder", "Abrir carpeta", "打开目录"))) {
             ShellExecuteW(g_hwnd, L"open", Widen(g.folder).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         ImGui::EndGroup();
 
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 18.0f * s));
 
-        // Metadata fields
+        // Card 1: Game Metadata (AppID, Executable, Patch Mode)
+        beginDetailCard("##det_card_meta");
+        const float labelCol = 132.0f * s * std::max(1.0f, g_fontScale);
+
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "AppID:");
-        ImGui::SameLine(140.0f * g_dpiScale);
+        ImGui::SameLine(labelCol);
         if (g.appId.empty()) {
             ImGui::TextColored(U32ToV4(kColDanger), "%s", Tr("Not detected", "No detectado", "未识别"));
         } else {
             ImGui::TextColored(U32ToV4(kColStar), "%s", g.appId.c_str());
         }
         if (!g.configured) {
-            ImGui::SameLine(0.0f, 12.0f * g_dpiScale);
-            if (ImGui::SmallButton(g.appId.empty()
-                                   ? Tr("Set AppID", "Establecer AppID", "填写 AppID")
-                                   : Tr("Edit", "Editar", "修改"))) {
+            ImGui::SameLine(0.0f, 14.0f * s);
+            if (ImGui::Button(g.appId.empty()
+                              ? Tr("Set AppID", "Establecer AppID", "填写 AppID")
+                              : Tr("Edit", "Editar", "修改"))) {
                 strncpy_s(g_appIdEditBuf, g.appId.c_str(), sizeof(g_appIdEditBuf) - 1);
                 g_appIdPromptDeployAfter = false;
                 g_showAppIdPrompt = true;
             }
-            ImGui::SameLine(0.0f, 8.0f * g_dpiScale);
-            if (ImGui::SmallButton(Tr("Search SteamDB", "Buscar SteamDB", "查 SteamDB"))) {
+            ImGui::SameLine(0.0f, 8.0f * s);
+            if (ImGui::Button(Tr("Search SteamDB", "Buscar SteamDB", "查 SteamDB"))) {
                 std::string url = "https://steamdb.info/search/?a=all&q=" + UrlEncodeQuery(g.name);
                 ShellExecuteW(g_hwnd, L"open", Widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
         }
 
+        ImGui::Dummy(ImVec2(0, 6.0f * s));
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "%s:", Tr("Executable", "Ejecutable", "启动文件"));
-        ImGui::SameLine(140.0f * g_dpiScale);
-        ImGui::SetNextItemWidth(std::max(220.0f * g_dpiScale, ImGui::GetContentRegionAvail().x - 120.0f * g_dpiScale));
+        ImGui::SameLine(labelCol);
+        ImGui::SetNextItemWidth(std::max(220.0f * s, ImGui::GetContentRegionAvail().x - 108.0f * s));
         if (ImGui::BeginCombo("##exe_combo", g.exeRel.empty() ? "(none)" : g.exeRel.c_str())) {
             for (const auto& cand : g.candidateExes) {
                 bool isSel = (cand == g.exeRel);
@@ -1978,37 +2040,41 @@ void DrawMainManager(ImVec2 disp) {
             }
         }
 
+        ImGui::Dummy(ImVec2(0, 6.0f * s));
+        ImGui::AlignTextToFramePadding();
         ImGui::TextColored(U32ToV4(kColMuted), "%s:", Tr("Patch Mode", "Modo", "修改方式"));
-        ImGui::SameLine(140.0f * g_dpiScale);
+        ImGui::SameLine(labelCol);
         ImGui::TextColored(g.configured ? U32ToV4(kColAccent) : U32ToV4(kColMuted), "%s", ModeDisplay(g.modeKey));
+        ImGui::EndChild();
 
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
+        ImGui::Dummy(ImVec2(0, 14.0f * s));
 
+        // Card 2: Actions
+        beginDetailCard("##det_card_actions");
         if (g.configured) {
-            if (AccentButton(Tr("Launch Game", "Iniciar juego", "启动游戏"), ImVec2(145.0f * g_dpiScale, 38.0f * g_dpiScale))) {
+            const float bh = 40.0f * s;
+            if (AccentButton(Tr("Launch Game", "Iniciar juego", "启动游戏"), ImVec2(150.0f * s, bh))) {
                 fs::path full = fs::path(Widen(g.folder)) / Widen(g.exeRel);
                 ShellExecuteW(g_hwnd, L"open", full.wstring().c_str(), nullptr, full.parent_path().wstring().c_str(), SW_SHOWNORMAL);
                 ShowToast(std::string(Tr("Launching ", "Iniciando ", "正在启动 ")) + g.name);
             }
-            ImGui::SameLine();
-            if (ImGui::Button(Tr("Edit ReFix.ini", "Editar ReFix.ini", "修改 ini"), ImVec2(130.0f * g_dpiScale, 38.0f * g_dpiScale))) {
+            ImGui::SameLine(0.0f, 10.0f * s);
+            if (ImGui::Button(Tr("Edit ReFix.ini", "Editar ReFix.ini", "修改 ini"), ImVec2(134.0f * s, bh))) {
                 g_iniDraft = g.ini;
                 g_iniTab = 0;
                 g_showIniModal = true;
             }
-            ImGui::SameLine();
-            if (ImGui::Button(Tr("Redeploy", "Redesplegar", "重新部署"), ImVec2(115.0f * g_dpiScale, 38.0f * g_dpiScale))) {
+            ImGui::SameLine(0.0f, 10.0f * s);
+            if (ImGui::Button(Tr("Redeploy", "Redesplegar", "重新部署"), ImVec2(118.0f * s, bh))) {
                 strncpy_s(g_manualAppId, g.appId.c_str(), sizeof(g_manualAppId) - 1);
                 g_showManualModal = true;
             }
-            ImGui::SameLine();
-            if (DangerButton(Tr("Remove ReFix", "Eliminar ReFix", "删除 ReFix"), ImVec2(130.0f * g_dpiScale, 38.0f * g_dpiScale))) {
+            ImGui::SameLine(0.0f, 10.0f * s);
+            if (DangerButton(Tr("Remove ReFix", "Eliminar ReFix", "删除 ReFix"), ImVec2(134.0f * s, bh))) {
                 g_showRemoveConfirm = true;
             }
 
-            ImGui::Spacing();
+            ImGui::Dummy(ImVec2(0, 10.0f * s));
             ImGui::TextColored(U32ToV4(kColMuted), "Language: %s   |   Player: %s   |   Identity: %s   |   DLC: %s",
                                g.ini.language.c_str(), g.ini.playerName.c_str(), g.ini.identityMode.c_str(), g.ini.dlcMode.c_str());
         } else {
@@ -2016,8 +2082,9 @@ void DrawMainManager(ImVec2 disp) {
                 "ReFix is not deployed for this game. Choose One-Click Deploy (uses your Global Preset) or Classic Manual Setup:",
                 "ReFix no esta desplegado en este juego. Elige despliegue en 1 clic o configuracion manual:",
                 "尚未为此游戏部署 ReFix。你可以直接套用全局预设一键配置，或使用官方手动配置："));
-            ImGui::Spacing();
-            if (AccentButton(Tr("One-Click Deploy (Preset)", "Despliegue 1 clic (Perfil)", "一键配置 (预设模式)"), ImVec2(230.0f * g_dpiScale, 42.0f * g_dpiScale))) {
+            ImGui::Dummy(ImVec2(0, 12.0f * s));
+            const float bh = 42.0f * s;
+            if (AccentButton(Tr("One-Click Deploy (Preset)", "Despliegue 1 clic (Perfil)", "一键配置 (预设模式)"), ImVec2(236.0f * s, bh))) {
                 if (g.appId.empty() && g_preset.missingAppIdPolicy != "fallback_480") {
                     g_appIdEditBuf[0] = '\0';
                     g_appIdPromptDeployAfter = true;
@@ -2027,16 +2094,17 @@ void DrawMainManager(ImVec2 disp) {
                                      g_preset.language, g_preset.overlayMode, g_preset.dlcMode);
                 }
             }
-            ImGui::SameLine();
-            if (ImGui::Button(Tr("Manual Setup (Classic)", "Configuracion manual", "手动配置 (官方流程)"), ImVec2(210.0f * g_dpiScale, 42.0f * g_dpiScale))) {
+            ImGui::SameLine(0.0f, 12.0f * s);
+            if (ImGui::Button(Tr("Manual Setup (Classic)", "Configuracion manual", "手动配置 (官方流程)"), ImVec2(216.0f * s, bh))) {
                 strncpy_s(g_manualAppId, g.appId.c_str(), sizeof(g_manualAppId) - 1);
                 g_showManualModal = true;
             }
-            ImGui::Spacing();
-            ImGui::TextColored(U32ToV4(kColMuted), "%s: %s | %s | %s",
+            ImGui::Dummy(ImVec2(0, 10.0f * s));
+            ImGui::TextColored(U32ToV4(kColMuted), "%s: %s  |  %s  |  %s",
                                Tr("Active Preset", "Perfil activo", "当前全局预设"),
                                ModeDisplay(g_preset.mode), g_preset.language.c_str(), g_preset.identityMode.c_str());
         }
+        ImGui::EndChild();
 
         DrawIniEditorModal(g);
         DrawManualDeployModal(g);
@@ -2118,8 +2186,7 @@ void DrawMainManager(ImVec2 disp) {
         }
     }
 
-    ImGui::Dummy(ImVec2(0, 64.0f * g_dpiScale));
-    ImGui::Unindent(16.0f * g_dpiScale);
+    ImGui::Dummy(ImVec2(0, 28.0f * g_dpiScale));
     ImGui::EndChild();
 
     // Floating Bottom-Right Settings Button in its own overlay window (above ##detail_child)
@@ -2252,9 +2319,9 @@ void LoadFonts(float scale) {
         return f;
     };
 
-    g_fontBody    = addWithCjk("segoeui.ttf", 16.0f);
-    g_fontHeading = addWithCjk("seguisb.ttf", 20.0f);
-    g_fontTitle   = addWithCjk("seguisb.ttf", 26.0f);
+    g_fontBody    = addWithCjk("segoeui.ttf", 17.5f);
+    g_fontHeading = addWithCjk("seguisb.ttf", 21.5f);
+    g_fontTitle   = addWithCjk("seguisb.ttf", 28.0f);
 }
 
 bool g_imguiReady = false;
@@ -2265,6 +2332,13 @@ void RenderFrame() {
     if (!g_imguiReady || g_inRender || !g_swap || !g_ctx || !g_rtv) return;
     if (IsIconic(g_hwnd)) return;
     g_inRender = true;
+
+    if (g_fontRebuildNeeded) {
+        g_fontRebuildNeeded = false;
+        LoadFonts(g_dpiScale * g_fontScale);
+        ImGui_ImplDX11_InvalidateDeviceObjects();
+        ImGui_ImplDX11_CreateDeviceObjects();
+    }
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -2387,12 +2461,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_dev, g_ctx);
 
-    g_dpiScale = ImGui_ImplWin32_GetDpiScaleForHwnd(g_hwnd);
-    LoadFonts(g_dpiScale);
-    ApplyReFixImGuiStyle(g_dpiScale);
-
     InitAppPaths();
     LoadManagerConfig();
+
+    g_dpiScale = ImGui_ImplWin32_GetDpiScaleForHwnd(g_hwnd);
+    LoadFonts(g_dpiScale * g_fontScale);
+    ApplyReFixImGuiStyle(g_dpiScale);
     if (!g_onboarding) ScanAllGames(false);
     g_imguiReady = true;
 
