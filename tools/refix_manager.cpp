@@ -2293,16 +2293,30 @@ bool CreateDevice(HWND hwnd) {
     return true;
 }
 
+static ImVector<ImWchar> g_cjkRanges;
+
 void LoadFonts(float scale) {
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
+    io.Fonts->TexDesiredWidth = 4096;
+    const float safeScale = std::clamp(scale, 0.75f, 2.25f);
+
+    // Build compact CJK range (Common Simplified + every UI glyph + scanned game names)
+    // Prevents DX11 16384px texture atlas overflow at high DPI + XL font scale
+    ImFontGlyphRangesBuilder builder;
+    builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    builder.AddText("“”、。一上下与个中为事以件体你使侧保修允入全关内写准击列则删别到制前剪功加动化即卸原取口可右名后启回在填墙复多大失夹套始子字存完官实家导将小少尚就局屏左已常并序库开式引当录志戏成或所手打执扫找择持按接推描搜支改放效数文新方日时显有未本机板查标根桌模次欢正此步流浏浮消添游火点版特玩理生用界略的目直真确示称程窗策简管索纯继续编置署联自至荐蔽行表规视览角言认记许设识询语请败贴跳载辑输过迎返还进退选部配重键闭问防除随面预首默，：");
+    for (const auto& g : g_games) builder.AddText(g.name.c_str());
+    g_cjkRanges.clear();
+    builder.BuildRanges(&g_cjkRanges);
+
     char winDir[MAX_PATH] = {};
     GetWindowsDirectoryA(winDir, MAX_PATH);
     std::string fontsDir = std::string(winDir) + "\\Fonts\\";
 
     auto addWithCjk = [&](const char* latinFile, float px) -> ImFont* {
         ImFontConfig cfg;
-        cfg.SizePixels = std::round(px * scale);
+        cfg.SizePixels = std::round(px * safeScale);
         std::string latinPath = fontsDir + latinFile;
         ImFont* f = fs::exists(latinPath)
             ? io.Fonts->AddFontFromFileTTF(latinPath.c_str(), cfg.SizePixels, &cfg, io.Fonts->GetGlyphRangesDefault())
@@ -2314,7 +2328,7 @@ void LoadFonts(float scale) {
             mc.SizePixels = cfg.SizePixels;
             mc.OversampleH = 1;
             mc.OversampleV = 1;
-            io.Fonts->AddFontFromFileTTF(cjkPath.c_str(), mc.SizePixels, &mc, io.Fonts->GetGlyphRangesChineseFull());
+            io.Fonts->AddFontFromFileTTF(cjkPath.c_str(), mc.SizePixels, &mc, g_cjkRanges.Data);
         }
         return f;
     };
@@ -2432,7 +2446,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     ImGui_ImplWin32_EnableDpiAwareness();
 
     HBRUSH bgBrush = CreateSolidBrush(RGB(8, 11, 16));
-    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), bgBrush, nullptr, L"ReFixManagerWnd", nullptr };
+    HICON appIcon = LoadIconW(inst, MAKEINTRESOURCEW(101));
+    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, appIcon, LoadCursor(nullptr, IDC_ARROW), bgBrush, nullptr, L"ReFixManagerWnd", appIcon };
     RegisterClassExW(&wc);
 
     // 1.5x default size (1680x1050), clamped to monitor work area, centered on screen

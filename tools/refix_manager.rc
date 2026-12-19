@@ -1,5 +1,7 @@
 #include <winver.h>
 
+101 ICON "refix_manager.ico"
+
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION 1,0,0,0
  PRODUCTVERSION 1,0,0,0
