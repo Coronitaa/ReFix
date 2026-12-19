@@ -1025,6 +1025,14 @@ void RunDeployForGame(const GameEntry& game, const std::string& mode, const std:
         return;
     }
 
+    // Map UI mode key to canonical deploy_helper.ps1 -OnlineMode value
+    std::string helperMode = "goldberg";
+    if (mode == "lan_offline" || mode == "lanoffline") helperMode = "lanoffline";
+    else if (mode == "valve") helperMode = "valve";
+    else if (mode == "photon") helperMode = "photon";
+    else helperMode = "goldberg"; // lan_mixed / goldberg / mixed
+
+    std::string finalAppId = appId.empty() ? "480" : appId;
     fs::path exeFull = game.exeRel.empty() ? fs::path(Widen(game.folder)) : (fs::path(Widen(game.folder)) / Widen(game.exeRel));
     std::wstring exeDir = game.exeRel.empty() ? Widen(game.folder) : exeFull.parent_path().wstring();
 
@@ -1032,21 +1040,25 @@ void RunDeployForGame(const GameEntry& game, const std::string& mode, const std:
         + L" -TargetDir \"" + Widen(game.folder) + L"\""
         + L" -BinDir \"" + (fs::path(g_refixRoot) / L"bin").wstring() + L"\""
         + L" -ExeDir \"" + exeDir + L"\""
-        + L" -OnlineMode \"" + Widen(mode) + L"\""
-        + L" -RealAppId \"" + Widen(appId.empty() ? "480" : appId) + L"\""
+        + L" -OnlineMode \"" + Widen(helperMode) + L"\""
+        + L" -GameName \"" + Widen(game.name) + L"\""
+        + L" -UserName \"" + Widen(g_preset.playerName) + L"\""
+        + L" -RealAppId \"" + Widen(finalAppId) + L"\""
         + L" -Language \"" + Widen(lang) + L"\""
         + L" -OverlayMode \"" + Widen(overlayMode) + L"\""
         + L" -DLCMode \"" + Widen(dlcMode) + L"\"";
+    if (!g_preset.steamId.empty()) cmd += L" -SteamId \"" + Widen(g_preset.steamId) + L"\"";
+    if (!g_preset.customBroadcasts.empty()) cmd += L" -CustomBroadcasts \"" + Widen(g_preset.customBroadcasts) + L"\"";
 
     std::map<std::wstring, std::wstring> env;
     env[L"REFIX_NON_INTERACTIVE"] = L"1";
-    env[L"REFIX_ONLINE_MODE"] = Widen(mode);
+    env[L"REFIX_ONLINE_MODE"] = Widen(helperMode);
     env[L"REFIX_LANGUAGE"] = Widen(lang);
-    env[L"REFIX_REAL_APPID"] = Widen(appId.empty() ? "480" : appId);
+    env[L"REFIX_REAL_APPID"] = Widen(finalAppId);
     env[L"REFIX_OVERLAY_MODE"] = Widen(overlayMode);
     env[L"REFIX_DLC_MODE"] = Widen(dlcMode);
     env[L"REFIX_FIREWALL"] = g_preset.firewall ? L"Y" : L"N";
-    env[L"REFIX_PLAYER_NAME"] = Widen(g_preset.playerName);
+    env[L"REFIX_USERNAME"] = Widen(g_preset.playerName);
     env[L"REFIX_IDENTITY_MODE"] = Widen(g_preset.identityMode);
     if (!g_preset.steamId.empty()) env[L"REFIX_STEAM_ID"] = Widen(g_preset.steamId);
     if (!g_preset.customBroadcasts.empty()) env[L"REFIX_CUSTOM_BROADCASTS"] = Widen(g_preset.customBroadcasts);
@@ -1750,10 +1762,27 @@ void DrawTaskLogModal() {
         if (g_task.running.load()) {
             ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Running...", "Ejecutando...", "执行中..."));
         } else {
+            ImGui::AlignTextToFramePadding();
             if (code == 0) ImGui::TextColored(U32ToV4(kColAccent), "%s", Tr("Completed successfully.", "Completado con exito.", "执行成功。"));
             else ImGui::TextColored(U32ToV4(kColDanger), "Exited with code %d", code);
-            ImGui::SameLine(ImGui::GetWindowWidth() - 120.0f * g_dpiScale);
-            if (AccentButton(Tr("Close", "Cerrar", "关闭"), ImVec2(96.0f * g_dpiScale, 0))) {
+
+            const float copyW = 132.0f * g_dpiScale;
+            const float closeW = 96.0f * g_dpiScale;
+            const float gap = 8.0f * g_dpiScale;
+            ImGui::SameLine(ImGui::GetWindowWidth() - copyW - closeW - gap - 22.0f * g_dpiScale);
+            if (code != 0) {
+                if (DangerButton(Tr("Copy Log", "Copiar log", "复制日志"), ImVec2(copyW, 0))) {
+                    ImGui::SetClipboardText(logCopy.c_str());
+                    ShowToast(Tr("Log copied to clipboard", "Log copiado", "日志已复制到剪贴板"));
+                }
+            } else {
+                if (ImGui::Button(Tr("Copy Log", "Copiar log", "复制日志"), ImVec2(copyW, 0))) {
+                    ImGui::SetClipboardText(logCopy.c_str());
+                    ShowToast(Tr("Log copied to clipboard", "Log copiado", "日志已复制到剪贴板"));
+                }
+            }
+            ImGui::SameLine(0.0f, gap);
+            if (AccentButton(Tr("Close", "Cerrar", "关闭"), ImVec2(closeW, 0))) {
                 g_task.visible = false;
                 ImGui::CloseCurrentPopup();
                 ScanAllGames(true);
