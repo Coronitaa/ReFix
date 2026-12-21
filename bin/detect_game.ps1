@@ -25,8 +25,8 @@ $ignorePatterns = @(
     "*EasyAntiCheat*", "*eac_server*", "*BEService*", "*BattlEye*", "*cefprocess*",
     "*CefSharp*", "*QtWebEngineProcess*", "*createdump*",
     "*EOSBootstrapper*", "*gamelaunchhelper*", "*.refix_orig*",
-    # ReFix's own helpers (Steam host, Fusion Shared server, mods tool) are never the game
-    "*refix_steamhost*", "*ReFixFusionShared*", "*refixmod*", "*refix_eac_bypass*"
+    # ReFix's own helpers (Steam/EOS hosts, Fusion Shared server, mods tool) are never the game
+    "*refix_steamhost*", "*refix_eoshost*", "*ReFixFusionShared*", "*refixmod*", "*refix_eac_bypass*"
 )
 
 $deprioritizePatterns = @(

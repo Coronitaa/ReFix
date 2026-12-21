@@ -201,6 +201,7 @@ void LobbyDirectory::EnsureSteam() {
     }
     if (shouldInstall) {
         InstallSteamEvents();
+        SteamBackend::Get().SetEosScope(m_scope);
         SteamBackend::Get().SetLocalIdentity(puid, name);
         RFLOG(Net, "Steam backend attached: WAN discovery, invites and relay are available");
     }

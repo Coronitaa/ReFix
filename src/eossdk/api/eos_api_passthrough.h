@@ -8,8 +8,9 @@ namespace refix {
 // Checks whether genuine EOSSDK_original.dll (or equivalent) is present on disk.
 bool HasOriginalSdk();
 
-// Initializes passthrough mode: loads genuine SDK, populates g_eosProcs for all exports,
-// and registers the DeviceIdAuth and External Account synthesis hooks.
-bool InitialisePassthrough(Registrar& reg);
+// Initializes passthrough mode: loads genuine SDK, populates g_eosProcs for all exports.
+// When officialOnly is true, forwards directly to the genuine SDK with zero Connect/IdToken/
+// ExternalAccount/AntiCheatClient interception.
+bool InitialisePassthrough(Registrar& reg, bool officialOnly = false);
 
 } // namespace refix

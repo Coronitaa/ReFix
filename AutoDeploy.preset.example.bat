@@ -73,7 +73,7 @@ set "PRESET_OVERLAY_SHORTCUT="
 ::    Overlay open behavior: 0=Keep running, 1=Mute, 2=Pause game
 set "PRESET_OVERLAY_OPEN_BEHAVIOR="
 
-::    Steam Online Services toggle (Mixed mode): auto / on / off
+::    ReFix Online toggle (Mixed mode): auto / on / off
 set "PRESET_ONLINE_SERVICES="
 
 ::    Unity IL2CPP bridge toggle: true / false (empty = default true)

@@ -260,6 +260,9 @@ public:
     virtual bool Initialize(std::string_view appScope, uint16_t discoveryPort = 47584) = 0;
     // Changes the game scope used to filter discovery/lobby traffic (e.g. AppID learned after init)
     virtual void SetAppScope(std::string_view appScope) = 0;
+    // Optional normalized crossplay title key (lowercase alphanumeric). Allows Steam_0/Steam_480
+    // builds (Epic / Microsoft Store) to discover matching Steam_<AppId> peers without leaking other games.
+    virtual void SetCrossplayKey(std::string_view) {}
     virtual void Shutdown() = 0;
     virtual void Tick() = 0; // Pumps socket IO, TTL checks, and CallbackDispatcher
 

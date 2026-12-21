@@ -165,6 +165,8 @@ struct AvatarRef {
 void DrawAvatar(ImDrawList* dl, ImVec2 center, float radius, const AvatarRef& a);
 // Steam's mark (disc with the piston) drawn with ImGui shapes, `fg` on a `bg` disc.
 void DrawSteamLogo(ImDrawList* dl, ImVec2 center, float radius, ImU32 fg, ImU32 bg);
+// ReFix Online emblem: geometric "RF" monogram inside a circular network ring with 3 nodes.
+void DrawRefixOnlineLogo(ImDrawList* dl, ImVec2 center, float radius, ImU32 fg, ImU32 bg);
 int StockCount();
 
 // Widgets. Ids are taken from the label/icon unless `id` is given.

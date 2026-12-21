@@ -535,25 +535,25 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     }
 
     // Sidebar.
+    const settings::PlatformCapabilities& caps = settings::DetectPlatforms();
+#if REFIX_STEAM_LINK
+    const bool showEmulationTab = true;
+#else
+    const bool showEmulationTab = caps.hasEos || caps.hasMicrosoftStore;
+#endif
+    (void)caps; // caps only gates the tab in non-Steam-link builds
     static const NavGroup kGroups[] = {
         { "OVERLAY", "OVERLAY", { { kSettingsGeneral, ui::icon::Settings, "General", "General" },
                                   { kSettingsNotifications, ui::icon::Bell, "Notifications", "Notificaciones" } }, 2 },
         { "PERSONALIZATION", "PERSONALIZACIÓN", { { kSettingsAppearance, ui::icon::Edit, "Appearance", "Aspecto" },
                                                   { kSettingsSound, ui::icon::Volume, "Sound", "Sonido" },
                                                   { kSettingsBlu, ui::icon::StarFill, "BLU membership", "Membresía BLU" } }, 3 },
-#if REFIX_STEAM_LINK
         { "GAME", "JUEGO", { { kSettingsEmulation, ui::icon::Switch, "Emulation", "Emulación" },
                              { kSettingsGameConfig, ui::icon::Edit, "Configuration", "Configuración" } }, 2 },
-#else
-        { "GAME", "JUEGO", { { kSettingsGameConfig, ui::icon::Edit, "Configuration", "Configuración" } }, 1 },
-#endif
         { "PROFILES", "PERFILES", { { kSettingsSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
     };
-    if (settingsSection_ < kSettingsGeneral || settingsSection_ > kSettingsSync
-#if !REFIX_STEAM_LINK
-        || settingsSection_ == kSettingsEmulation
-#endif
-    ) {
+    if (settingsSection_ < kSettingsGeneral || settingsSection_ > kSettingsSync ||
+        (!showEmulationTab && settingsSection_ == kSettingsEmulation)) {
         settingsSection_ = kSettingsGeneral;
     }
     ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + headerH));
@@ -568,6 +568,9 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, ui::S(2)));
         for (int i = 0; i < g.count; ++i) {
+            // Emulation is runtime-gated (ReFix Online / EOS / MS Store caps);
+            // Configuration (ReFix.ini editor) is always available.
+            if (g.items[i].id == kSettingsEmulation && !showEmulationTab) continue;
             if (NavItem(g.items[i], settingsSection_ == g.items[i].id, navW)) {
                 const int target = g.items[i].id;
                 if (target != settingsSection_ && settingsSection_ == kSettingsGameConfig && ini_editor::IniEditor_IsDirty()) {
@@ -1642,9 +1645,7 @@ void App::DrawLangRestartModal(ImVec2 viewport) {
     const ui::Fonts& f = ui::F();
     DrawModalHeading(restartIsEmulation_ ? ui::icon::Switch : ui::icon::Globe, ui::color::Accent,
                      restartIsEmulation_
-                         ? (restartToOfficial_
-                             ? i18n::T("Restart to use official servers?", "¿Reiniciar para usar servidores oficiales?")
-                             : i18n::T("Restart to switch back to ReFix LAN?", "¿Reiniciar para volver a ReFix LAN?"))
+                         ? i18n::T("Restart to apply emulation mode?", "¿Reiniciar para aplicar el modo de emulación?")
                          : i18n::T("Restart game to apply language?", "¿Reiniciar el juego para aplicar el idioma?"));
 
     ImGui::Dummy(ImVec2(0, ui::S(6)));
@@ -1658,11 +1659,8 @@ void App::DrawLangRestartModal(ImVec2 viewport) {
     ImGui::PushTextWrapPos(0.0f);
     ui::TextColored(ui::color::Muted,
                     restartIsEmulation_
-                        ? (restartToOfficial_
-                            ? i18n::T("Official server authentication and routing take effect when the game starts. Save your progress first.",
-                                      "La autenticación y el enrutamiento de servidores oficiales se aplican al iniciar el juego. Guarda tu progreso primero.")
-                            : i18n::T("Local LAN emulation takes effect when the game starts. Save your progress first.",
-                                      "La emulación LAN local se aplica al iniciar el juego. Guarda tu progreso primero."))
+                        ? i18n::T("Platform emulation, authentication, and network routing changes take effect when the game starts. Save your progress first.",
+                                  "Los cambios de emulación de plataforma, autenticación y red se aplican al iniciar el juego. Guarda tu progreso primero.")
                         : i18n::T("Most games only read the Steam language at startup. Save your game before restarting.",
                                   "La mayoría de los juegos solo leen el idioma de Steam al iniciar. Guarda tu partida antes de reiniciar."));
     ImGui::PopTextWrapPos();
@@ -2042,177 +2040,53 @@ void App::DrawEmulationSettings() {
     const ui::Fonts& f = ui::F();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     SectionHeader(i18n::T("Emulation", "Emulación"),
-                  i18n::T("Configure which Steam AppID acts as the bridge for Steam Online Services.",
-                          "Configura qué AppID de Steam funciona como puente para los servicios online de Steam."));
+                  i18n::T("Configure ReFix Online tunnels and platform emulation modes while keeping crossplay active.",
+                          "Configura los túneles de ReFix Online y los modos de emulación por plataforma manteniendo el crossplay."));
 
+    const settings::PlatformCapabilities& caps = settings::DetectPlatforms();
 #if !REFIX_STEAM_LINK
-    ImGui::PushFont(f.body);
-    ui::TextColored(ui::color::Muted, i18n::T("Steam Online Services are not enabled in this build.",
-                                            "Los servicios online de Steam no están habilitados en esta compilación."));
-    ImGui::PopFont();
-    return;
+    if (!caps.hasEos && !caps.hasMicrosoftStore) {
+        ImGui::PushFont(f.body);
+        ui::TextColored(ui::color::Muted,
+                        i18n::T("No configurable platform emulation was detected for this game.",
+                                "No se detectó emulación de plataforma configurable para este juego."));
+        ImGui::PopFont();
+        return;
+    }
 #else
-    settings::BridgeSettings bs = settings::GetBridgeSettings();
-    static bool s_customModeOpen = false;
-    static char s_customInput[16] = {};
-    static uint32_t s_customCheckTarget = 0;
-    static std::wstring s_initForGame;
-    if (s_initForGame != profiles::GameKey()) {
-        s_initForGame = profiles::GameKey();
-        s_customModeOpen = (bs.mode == settings::BridgeMode::Custom);
-        s_customCheckTarget = 0;
-        if (bs.customAppId != 0) snprintf(s_customInput, sizeof(s_customInput), "%u", bs.customAppId);
-        else s_customInput[0] = '\0';
-        steamlink::ProbeLicenses(appId_, bs.customAppId);
+    if (!caps.hasSteam && !caps.hasEos && !caps.hasMicrosoftStore) {
+        ImGui::PushFont(f.body);
+        ui::TextColored(ui::color::Muted,
+                        i18n::T("No configurable platform emulation was detected for this game.",
+                                "No se detectó emulación de plataforma configurable para este juego."));
+        ImGui::PopFont();
+        return;
     }
+#endif
 
-    steamlink::LicenseProbe probe = steamlink::GetLicenseProbe();
-    if (!probe.done && !probe.probing) {
-        steamlink::ProbeLicenses(appId_, bs.customAppId);
-        probe = steamlink::GetLicenseProbe();
-    }
-
-    // Active Steam account & license check banner
-    SyncSection(ui::icon::People, i18n::T("Active Steam Account", "Cuenta de Steam activa"));
-    {
-        const float w = ImGui::GetContentRegionAvail().x;
-        const float pad = ui::S(kRowPad);
-
-        std::string accTitle;
-        std::string accDesc;
-        ImU32 accCol = ui::color::Text;
-        if (probe.probing) {
-            accTitle = i18n::T("Checking Steam account and licenses...", "Comprobando cuenta de Steam y licencias...");
-            accDesc = i18n::T("Querying your signed-in Steam client.", "Consultando tu cliente de Steam iniciado.");
-            accCol = ui::color::Accent;
-        } else if (probe.steamSignedIn) {
-            std::string displayName = probe.steamName;
-            if (displayName.empty() && probe.steamId != 0) {
-                static uint64_t s_cachedSid = 0;
-                static std::string s_cachedName;
-                if (s_cachedSid != probe.steamId) {
-                    s_cachedSid = probe.steamId;
-                    s_cachedName.clear();
-                    std::wstring dummyErr;
-                    if (auto sess = profiles::ReadSteamSession(dummyErr); sess && sess->steamId == probe.steamId && !sess->name.empty()) {
-                        s_cachedName = ToUtf8(sess->name);
-                    } else {
-                        for (const auto& acc : profiles::ReadSteamAccounts()) {
-                            if (acc.steamId == probe.steamId && !acc.name.empty()) {
-                                s_cachedName = ToUtf8(acc.name);
-                                break;
-                            }
-                        }
-                    }
-                }
-                displayName = s_cachedName;
-            }
-            const std::string accLabel = displayName.empty()
-                ? std::to_string(probe.steamId)
-                : (displayName + " (" + std::to_string(probe.steamId) + ")");
-            accTitle = std::string(i18n::T("Signed in to Steam: ", "Sesión activa en Steam: ")) + accLabel;
-            accDesc = i18n::T("ReFix verifies licenses against this Steam account before connecting.",
-                              "ReFix verifica las licencias con esta cuenta de Steam antes de conectar.");
-            accCol = ui::color::SteamOnline;
-        } else {
-            accTitle = i18n::T("No active Steam account detected", "No se detectó sesión activa de Steam");
-            accDesc = i18n::T("Open Steam and sign in to verify game licenses. Spacewar (480) works anytime.",
-                              "Abre Steam e inicia sesión para verificar licencias. Spacewar (480) funciona siempre.");
-            accCol = ui::color::Muted;
-        }
-
-        const char* refreshLbl = i18n::T("Refresh", "Actualizar");
-        const float btnW = std::max(ui::S(104), f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, refreshLbl).x + ui::S(28));
-        const float btnH = ui::S(34);
-        const float textW = std::max(ui::S(80), w - pad * 3 - btnW);
-        const ImVec2 titleSize = f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, textW, accTitle.c_str());
-        const ImVec2 descSize = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, accDesc.c_str());
-        const float h = std::max(pad * 2 + titleSize.y + ui::S(4) + descSize.y, pad * 2 + btnH);
-        const ImVec2 p0 = ImGui::GetCursorScreenPos();
-        const ImVec2 p1(p0.x + w, p0.y + h);
-        ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
-
-        dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, p0.y + pad), accCol, accTitle.c_str(), nullptr, textW);
-        dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, p0.y + pad + titleSize.y + ui::S(4)),
-                    ui::color::Muted, accDesc.c_str(), nullptr, textW);
-
-        ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - btnW, p0.y + (h - btnH) * 0.5f));
-        if (ui::SecondaryButton(refreshLbl, ImVec2(btnW, btnH), !probe.probing)) {
-            const uint32_t customQ = (uint32_t)strtoul(s_customInput, nullptr, 10);
-            steamlink::ProbeLicenses(appId_, customQ ? customQ : bs.customAppId);
-        }
-        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
-        ImGui::Dummy(ImVec2(w, ui::S(kRowGap)));
-    }
-
-    // Bridge selection dropdown
-    SyncSection(ui::icon::Switch, i18n::T("Steam Online Bridge", "Puente de Steam Online"));
-    const bool bridgeOwner = settings::IsBridgeOwner();
-    const bool officialAllowed = settings::IsOfficialServersAllowedForInstance();
-    const bool hasCurrentGameOption = (appId_ != 0 && appId_ != 480);
-    const bool curGameLicensed = hasCurrentGameOption && probe.done && probe.steamSignedIn &&
-                                 probe.currentGameAppId == appId_ && probe.currentGameOwned;
-
-    std::string curGameName = gameTitle_.empty() ? i18n::T("Current game", "Juego actual") : ToUtf8(gameTitle_);
-    const std::string curGameLabel = curGameName + " (" + std::to_string(appId_) + ")";
-    const std::string spacewarLabel = "Spacewar (480)";
-    const std::string customMenuLabel = i18n::T("Custom AppID...", "AppID personalizado...");
-
-    std::string activeComboLabel;
-    if (!bridgeOwner) {
-        activeComboLabel = spacewarLabel;
-    } else if (s_customModeOpen || bs.mode == settings::BridgeMode::Custom) {
-        if (bs.mode == settings::BridgeMode::Custom && bs.customAppId != 0) {
-            activeComboLabel = std::string(i18n::T("Custom: ", "Personalizado: ")) + std::to_string(bs.customAppId);
-        } else {
-            activeComboLabel = customMenuLabel;
-        }
-    } else if (bs.mode == settings::BridgeMode::CurrentGame && hasCurrentGameOption) {
-        activeComboLabel = curGameLabel;
-    } else {
-        activeComboLabel = spacewarLabel;
-    }
-
-    auto applyBridge = [&](settings::BridgeSettings nextBs) {
-        if (!bridgeOwner) return;
-        if (!officialAllowed) nextBs.officialServers = false;
-        settings::SetBridgeSettings(nextBs);
-        const uint32_t nextSelected = settings::EffectiveBridgeAppId(appId_);
-        const bool wantOfficial = officialAllowed && hasCurrentGameOption &&
-                                  nextBs.mode == settings::BridgeMode::CurrentGame &&
-                                  nextBs.officialServers;
-        if (wantOfficial != settings::IsOfficialServersActive()) {
-            langRestartPending_ = true;
-            restartIsEmulation_ = true;
-            restartToOfficial_ = wantOfficial;
-            langRestartLabel_ = wantOfficial
-                ? i18n::T("Official servers selected", "Servidores oficiales seleccionados")
-                : i18n::T("ReFix LAN emulation selected", "Emulación LAN de ReFix seleccionada");
-            return;
-        }
-        // Spacewar (480) remains the base network while the selected AppID acts as Steam mask + achievement target.
-        const uint32_t prevMask = steamlink::MaskAppId();
-        const uint32_t nextMask = (nextSelected != 0 && nextSelected != 480) ? nextSelected : 0;
-        steamlink::SetBridgeAppId(settings::IsOfficialServersActive() && appId_ != 0 && appId_ != 480 ? appId_ : 480);
-        steamlink::SetMaskAppId(nextMask);
-        if (nextMask != prevMask && steamlink::GetState() != steamlink::State::Off) {
-            ShowInfo(i18n::T("Steam mask updated", "Máscara de Steam actualizada"),
-                     nextMask != 0
-                         ? i18n::T("Spacewar remains active for networking while your selected game syncs achievements and presence.",
-                                   "Spacewar sigue activo para la red mientras el juego seleccionado sincroniza logros y presencia.")
-                         : i18n::T("Running on Spacewar (480) only.",
-                                   "Ejecutando únicamente en Spacewar (480)."));
-        }
+    auto pushComboStyle = [&]() {
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui::color::AccentSoft);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
+        ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
+        ImGui::PushStyleColor(ImGuiCol_Header, ui::color::AccentSoft);
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::color::RowHover);
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::color::Text);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(12), ui::S(7)));
+    };
+    auto popComboStyle = [&]() {
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(8);
     };
 
-    {
+    auto drawComboRow = [&](const char* id, const char* title, const char* desc, const char* preview,
+                            float comboW, bool enabled, auto&& drawItems) {
         const float width = ImGui::GetContentRegionAvail().x;
         const float pad = ui::S(kRowPad);
-        const float comboW = ui::S(240);
-        const float textW = width - comboW - pad * 3;
-        const char* title = i18n::T("Bridge game", "Juego puente");
-        const char* desc = i18n::T("AppID shown to Steam while using Steam Online Services. Spacewar (480) works for everyone.",
-                                   "AppID que ve Steam al usar servicios online. Spacewar (480) funciona para todos.");
+        const float textW = std::max(ui::S(80), width - comboW - pad * 3);
         const ImVec2 descSize = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, desc);
         const float comboH = ui::S(36);
         const float h = std::max(pad * 2 + f.strong->FontSize + ui::S(4) + descSize.y, pad * 2 + comboH);
@@ -2225,72 +2099,136 @@ void App::DrawEmulationSettings() {
 
         ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - comboW, p0.y + (h - comboH) * 0.5f));
         ImGui::SetNextItemWidth(comboW);
-        if (!bridgeOwner) ImGui::BeginDisabled(true);
-        ImGui::PushID("bridge_combo");
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui::color::AccentSoft);
-        ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
-        ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
-        ImGui::PushStyleColor(ImGuiCol_Header, ui::color::AccentSoft);
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::color::RowHover);
-        ImGui::PushStyleColor(ImGuiCol_Text, ui::color::Text);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
-        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(12), ui::S(7)));
-
-        if (ImGui::BeginCombo("##combo", activeComboLabel.c_str())) {
-            // Option 0: Spacewar (480)
-            const bool selSpacewar = (!s_customModeOpen && bs.mode == settings::BridgeMode::Spacewar);
-            if (ImGui::Selectable(spacewarLabel.c_str(), selSpacewar)) {
-                s_customModeOpen = false;
-                s_customCheckTarget = 0;
-                bs.mode = settings::BridgeMode::Spacewar;
-                applyBridge(bs);
-            }
-            if (selSpacewar) ImGui::SetItemDefaultFocus();
-
-            // Option 1: Current Game (disabled + warning icon when no license)
-            if (hasCurrentGameOption) {
-                const bool selCur = (!s_customModeOpen && bs.mode == settings::BridgeMode::CurrentGame);
-                if (!curGameLicensed) ImGui::BeginDisabled(true);
-                const std::string itemText = curGameLicensed ? curGameLabel : (std::string(ui::icon::Warning) + "  " + curGameLabel);
-                if (ImGui::Selectable(itemText.c_str(), selCur) && curGameLicensed) {
-                    s_customModeOpen = false;
-                    s_customCheckTarget = 0;
-                    bs.mode = settings::BridgeMode::CurrentGame;
-                    applyBridge(bs);
-                }
-                if (!curGameLicensed) {
-                    ImGui::EndDisabled();
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                        ui::Tooltip(!probe.steamSignedIn
-                            ? i18n::T("No active Steam session detected to verify license.",
-                                      "No hay sesión activa en Steam para verificar la licencia.")
-                            : i18n::T("No license detected on the active Steam account for this game.",
-                                      "No se detectó licencia para este juego en la cuenta activa de Steam."));
-                    }
-                }
-            }
-
-            // Option 2: Custom AppID...
-            const bool selCustom = (s_customModeOpen || bs.mode == settings::BridgeMode::Custom);
-            if (ImGui::Selectable(customMenuLabel.c_str(), selCustom)) {
-                s_customModeOpen = true;
-            }
+        if (!enabled) ImGui::BeginDisabled(true);
+        ImGui::PushID(id);
+        pushComboStyle();
+        if (ImGui::BeginCombo("##combo", preview)) {
+            drawItems();
             ImGui::EndCombo();
         }
-        ImGui::PopStyleVar(3);
-        ImGui::PopStyleColor(8);
+        popComboStyle();
         ImGui::PopID();
-        if (!bridgeOwner) ImGui::EndDisabled();
+        if (!enabled) ImGui::EndDisabled();
 
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
         ImGui::Dummy(ImVec2(width, ui::S(kRowGap)));
+    };
+
+#if REFIX_STEAM_LINK
+    // --- Section 1: ReFix Online Tunnel (Steam Bridge / BYO EOS / Hybrid) ---
+    static std::wstring s_tunnelInitForGame;
+    static settings::EosTunnelConfig s_eosTunnelDraft;
+    static char s_eosProductId[128] = {};
+    static char s_eosSandboxId[128] = {};
+    static char s_eosDeploymentId[128] = {};
+    static char s_eosClientId[128] = {};
+    static char s_eosClientSecret[256] = {};
+    static char s_eosSdkPath[512] = {};
+    static char s_eosRoomCode[128] = {};
+    static bool s_eosShowSecret = false;
+    static bool s_eosTunnelDirty = false;
+    static std::string s_eosSaveFeedback;
+    static bool s_eosSaveError = false;
+
+    auto wipeSecretDraft = [&]() {
+        if (!s_eosTunnelDraft.clientSecret.empty()) {
+            SecureZeroMemory(s_eosTunnelDraft.clientSecret.data(), s_eosTunnelDraft.clientSecret.size());
+            s_eosTunnelDraft.clientSecret.clear();
+        }
+        SecureZeroMemory(s_eosClientSecret, sizeof(s_eosClientSecret));
+    };
+
+    auto loadTunnelBuffers = [&](settings::EosTunnelConfig cfg) {
+        wipeSecretDraft();
+        strncpy_s(s_eosProductId, sizeof(s_eosProductId), cfg.productId.c_str(), _TRUNCATE);
+        strncpy_s(s_eosSandboxId, sizeof(s_eosSandboxId), cfg.sandboxId.c_str(), _TRUNCATE);
+        strncpy_s(s_eosDeploymentId, sizeof(s_eosDeploymentId), cfg.deploymentId.c_str(), _TRUNCATE);
+        strncpy_s(s_eosClientId, sizeof(s_eosClientId), cfg.clientId.c_str(), _TRUNCATE);
+        strncpy_s(s_eosClientSecret, sizeof(s_eosClientSecret), cfg.clientSecret.c_str(), _TRUNCATE);
+        strncpy_s(s_eosSdkPath, sizeof(s_eosSdkPath), cfg.sdkPath.c_str(), _TRUNCATE);
+        strncpy_s(s_eosRoomCode, sizeof(s_eosRoomCode), cfg.roomCode.c_str(), _TRUNCATE);
+        if (!cfg.clientSecret.empty()) {
+            SecureZeroMemory(cfg.clientSecret.data(), cfg.clientSecret.size());
+            cfg.clientSecret.clear();
+        }
+        s_eosTunnelDraft = std::move(cfg);
+        s_eosTunnelDirty = false;
+    };
+
+    if (s_tunnelInitForGame != profiles::GameKey()) {
+        s_tunnelInitForGame = profiles::GameKey();
+        loadTunnelBuffers(settings::GetEosTunnelConfig());
+        s_eosSaveFeedback.clear();
+        s_eosSaveError = false;
     }
 
-    // Custom AppID box (shown when Custom AppID... is selected)
-    if (s_customModeOpen || bs.mode == settings::BridgeMode::Custom) {
+    auto restartRefixOnline = [&]() {
+        if (steamlink::GetState() != steamlink::State::Off) {
+            const std::string utf8Title = ToUtf8(gameTitle_);
+            steamlink::Disable();
+            const uint32_t selected = settings::EffectiveBridgeAppId(appId_);
+            if (settings::IsOfficialServersActive() && appId_ != 0 && appId_ != 480) {
+                steamlink::SetBridgeAppId(appId_);
+                steamlink::SetMaskAppId(0);
+            } else {
+                steamlink::SetBridgeAppId(480);
+                steamlink::SetMaskAppId((selected != 0 && selected != 480) ? selected : 0);
+            }
+            steamlink::SetLocalGame(appId_);
+            if (!utf8Title.empty()) {
+                steamlink::SetLocalGameName(utf8Title);
+                steamlink::SetCrossplayBucket(settings::NormalizeCrossplayKey(utf8Title));
+            }
+            steamlink::Enable();
+        }
+    };
+
+    SyncSection(ui::icon::Globe, i18n::T("ReFix Online Tunnel", "Túnel de ReFix Online"));
+
+    const char* tunnelLabelSteam = i18n::T("Steam Bridge (Default)", "Puente de Steam (Predeterminado)");
+    const char* tunnelLabelEos = i18n::T("BYO EOS Tunnel (No Steam required)", "Túnel BYO EOS (Sin Steam)");
+    const char* tunnelLabelBoth = i18n::T("Hybrid (Steam + BYO EOS Crossplay)", "Híbrido (Steam + BYO EOS Crossplay)");
+    const char* activeTunnelLabel = tunnelLabelSteam;
+    if (s_eosTunnelDraft.tunnelMode == settings::OnlineTunnelMode::EosByo) activeTunnelLabel = tunnelLabelEos;
+    else if (s_eosTunnelDraft.tunnelMode == settings::OnlineTunnelMode::Both) activeTunnelLabel = tunnelLabelBoth;
+
+    drawComboRow("online_tunnel_combo",
+                 i18n::T("Transport mode", "Modo de transporte"),
+                 i18n::T("Choose how ReFix Online connects players over the internet. Turning ReFix Online off keeps the game in LAN mode.",
+                         "Elige cómo ReFix Online conecta jugadores por internet. Al desactivar ReFix Online el juego queda en modo LAN."),
+                 activeTunnelLabel, ui::S(270), true, [&]() {
+                     auto pickTunnel = [&](settings::OnlineTunnelMode mode, const char* label) {
+                         const bool sel = (s_eosTunnelDraft.tunnelMode == mode);
+                         if (ImGui::Selectable(label, sel)) {
+                             if (mode == settings::OnlineTunnelMode::Steam) {
+                                 // Persist only tunnelMode on the saved config; never flush unsaved draft edits.
+                                 settings::EosTunnelConfig saved = settings::GetEosTunnelConfig();
+                                 saved.tunnelMode = settings::OnlineTunnelMode::Steam;
+                                 settings::SetEosTunnelConfig(saved);
+                                 if (!saved.clientSecret.empty()) {
+                                     SecureZeroMemory(saved.clientSecret.data(), saved.clientSecret.size());
+                                     saved.clientSecret.clear();
+                                 }
+                                 wipeSecretDraft();
+                                 s_eosTunnelDraft.tunnelMode = mode;
+                                 s_eosTunnelDirty = false;
+                                 s_eosSaveError = false;
+                                 s_eosSaveFeedback = i18n::T("Switched to Steam Bridge.", "Cambiado al puente de Steam.");
+                                 restartRefixOnline();
+                             } else {
+                                 s_eosTunnelDraft.tunnelMode = mode;
+                                 s_eosTunnelDirty = true;
+                             }
+                         }
+                         if (sel) ImGui::SetItemDefaultFocus();
+                     };
+                     pickTunnel(settings::OnlineTunnelMode::Steam, tunnelLabelSteam);
+                     pickTunnel(settings::OnlineTunnelMode::EosByo, tunnelLabelEos);
+                     pickTunnel(settings::OnlineTunnelMode::Both, tunnelLabelBoth);
+                 });
+
+    if (s_eosTunnelDraft.tunnelMode == settings::OnlineTunnelMode::EosByo ||
+        s_eosTunnelDraft.tunnelMode == settings::OnlineTunnelMode::Both) {
         const float w = ImGui::GetContentRegionAvail().x;
         const float pad = ui::S(kRowPad);
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -2300,79 +2238,154 @@ void App::DrawEmulationSettings() {
         ImGui::BeginGroup();
 
         ImGui::PushFont(f.strong);
-        ui::TextColored(ui::color::Text, i18n::T("Custom Bridge AppID", "AppID puente personalizado"));
+        ui::TextColored(ui::color::Text, i18n::T("BYO EOS Tunnel credentials", "Credenciales del túnel BYO EOS"));
         ImGui::PopFont();
-        ImGui::PushFont(f.caption);
-        ui::TextColored(ui::color::Muted, i18n::T("Enter a Steam AppID owned by your active Steam account (e.g. 550 for Left 4 Dead 2).",
-                                                  "Ingresa un AppID de Steam que posea tu cuenta activa (ej. 550 para Left 4 Dead 2)."));
-        ImGui::PopFont();
-        ImGui::Dummy(ImVec2(0, ui::S(6)));
-
-        const float btnW = ui::S(170);
-        const float ctrlH = f.body->FontSize + ui::S(14);
-        const float inputW = std::min(ui::S(220), w - pad * 2 - btnW - ui::S(10));
-        ImGui::SetNextItemWidth(inputW);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
-        ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(10), ui::S(7)));
-        const bool enterPressed = ImGui::InputText("##custom_appid", s_customInput, sizeof(s_customInput),
-                                                   ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
-        ImGui::PopStyleVar(2);
-        ImGui::PopStyleColor(2);
-
-        const uint32_t typedId = (uint32_t)strtoul(s_customInput, nullptr, 10);
-        ImGui::SameLine(0, ui::S(10));
-        if ((ui::PrimaryButton(i18n::T("Verify & Apply", "Verificar y aplicar"), ImVec2(btnW, ctrlH), typedId != 0 && !probe.probing) || enterPressed) && typedId != 0) {
-            s_customCheckTarget = typedId;
-            steamlink::ProbeLicenses(appId_, typedId);
-        }
-
-        // React once custom AppID verification finishes
-        if (s_customCheckTarget != 0 && probe.done && !probe.probing && probe.customAppId == s_customCheckTarget) {
-            if (probe.steamSignedIn && probe.customAppOwned) {
-                if (bs.mode != settings::BridgeMode::Custom || bs.customAppId != s_customCheckTarget) {
-                    bs.mode = settings::BridgeMode::Custom;
-                    bs.customAppId = s_customCheckTarget;
-                    applyBridge(bs);
-                }
-            }
-        }
-
         ImGui::PushFont(f.caption);
         ImGui::PushTextWrapPos(p0.x + w - pad);
-        if (s_customCheckTarget != 0 && probe.probing && probe.customAppId == s_customCheckTarget) {
-            ui::TextColored(ui::color::Accent, i18n::T("Verifying license on active Steam account...",
-                                                       "Verificando licencia en la cuenta activa de Steam..."));
-        } else if (s_customCheckTarget != 0 && probe.done && probe.customAppId == s_customCheckTarget) {
-            if (!probe.steamSignedIn) {
-                ui::TextColored(ui::color::Danger,
-                                i18n::T("Steam is not signed in. Open Steam and sign in to verify whether your account owns this AppID.",
-                                        "No hay sesión iniciada en Steam. Abre Steam e inicia sesión para verificar si tu cuenta posee este AppID."));
-            } else if (!probe.customAppOwned) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         i18n::T("The active Steam account does not own a license for AppID %u. Spacewar (480) remains in use.",
-                                 "La cuenta activa de Steam no tiene licencia para el AppID %u. Se mantiene Spacewar (480)."),
-                         s_customCheckTarget);
-                ui::TextColored(ui::color::Danger, msg);
-            } else {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         i18n::T("License verified! Bridge configured to AppID %u.",
-                                 "¡Licencia verificada! Puente configurado al AppID %u."),
-                         s_customCheckTarget);
-                ui::TextColored(ui::color::Accent, msg);
-            }
-        } else if (bs.mode == settings::BridgeMode::Custom && bs.customAppId != 0) {
-            char msg[256];
-            snprintf(msg, sizeof(msg),
-                     i18n::T("Currently configured: Custom AppID %u.", "Configurado actualmente: AppID personalizado %u."),
-                     bs.customAppId);
-            ui::TextColored(ui::color::Accent, msg);
+        ui::TextColored(ui::color::Muted,
+                        i18n::T("ReFix does not ship EOS credentials. Enter your own Epic Dev Portal credentials. ClientSecret is encrypted with Windows DPAPI and never saved in the game folder.",
+                                "ReFix no incluye credenciales de EOS. Ingresa tus propias credenciales de Epic Dev Portal. ClientSecret se cifra con Windows DPAPI y nunca se guarda en la carpeta del juego."));
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+        ImGui::Dummy(ImVec2(0, ui::S(8)));
+
+        const float innerW = w - pad * 2;
+        const float halfGap = ui::S(10);
+        const float colW = (innerW - halfGap) * 0.5f;
+        const float labelGap = ui::S(2);
+
+        auto inputField = [&](const char* fieldId, const char* label, char* buf, size_t bufSize, float widthPx,
+                              const char* hint = nullptr, ImGuiInputTextFlags flags = 0) {
+            ImGui::BeginGroup();
+            ImGui::PushFont(f.caption);
+            ui::TextColored(ui::color::Muted, label);
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, labelGap));
+            ImGui::SetNextItemWidth(widthPx);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
+            ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(10), ui::S(6)));
+            const bool edited = hint
+                ? ImGui::InputTextWithHint(fieldId, hint, buf, bufSize, flags)
+                : ImGui::InputText(fieldId, buf, bufSize, flags);
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+            if (edited) s_eosTunnelDirty = true;
+            ImGui::EndGroup();
+        };
+
+        inputField("##eos_product_id", "ProductId", s_eosProductId, sizeof(s_eosProductId), colW);
+        ImGui::SameLine(0, halfGap);
+        inputField("##eos_sandbox_id", "SandboxId", s_eosSandboxId, sizeof(s_eosSandboxId), colW);
+        ImGui::Dummy(ImVec2(0, ui::S(6)));
+
+        inputField("##eos_deployment_id", "DeploymentId", s_eosDeploymentId, sizeof(s_eosDeploymentId), colW);
+        ImGui::SameLine(0, halfGap);
+        inputField("##eos_client_id", "ClientId", s_eosClientId, sizeof(s_eosClientId), colW);
+        ImGui::Dummy(ImVec2(0, ui::S(6)));
+
+        const float toggleBtnW = ui::S(88);
+        const float secretW = std::max(ui::S(120), innerW - toggleBtnW - ui::S(8));
+        inputField("##eos_client_secret", "ClientSecret (DPAPI)", s_eosClientSecret, sizeof(s_eosClientSecret),
+                   secretW, nullptr, s_eosShowSecret ? 0 : ImGuiInputTextFlags_Password);
+        ImGui::SameLine(0, ui::S(8));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + f.caption->FontSize + labelGap + ui::S(4));
+        if (ui::SecondaryButton(s_eosShowSecret ? i18n::T("Hide", "Ocultar") : i18n::T("Show", "Mostrar"),
+                                ImVec2(toggleBtnW, f.body->FontSize + ui::S(12)))) {
+            s_eosShowSecret = !s_eosShowSecret;
+        }
+        ImGui::Dummy(ImVec2(0, ui::S(6)));
+
+        const std::string sdkHint = caps.detectedEosSdkPath.empty()
+            ? std::string(i18n::T("Optional path to genuine EOSSDK-Win64-Shipping.dll", "Ruta opcional al EOSSDK-Win64-Shipping.dll original"))
+            : caps.detectedEosSdkPath;
+        inputField("##eos_sdk_path", i18n::T("EOSSDK path (optional)", "Ruta de EOSSDK (opcional)"),
+                   s_eosSdkPath, sizeof(s_eosSdkPath), innerW, sdkHint.c_str());
+        ImGui::Dummy(ImVec2(0, ui::S(6)));
+
+        inputField("##eos_room_code", i18n::T("Room code (optional)", "Código de sala (opcional)"),
+                   s_eosRoomCode, sizeof(s_eosRoomCode), colW,
+                   i18n::T("Defaults to game crossplay bucket", "Por defecto usa el grupo crossplay del juego"));
+        ImGui::Dummy(ImVec2(0, ui::S(10)));
+
+        // Live EOS tunnel status line
+        const steamlink::State eosSt = steamlink::EosTunnelState();
+        std::string stLine;
+        ImU32 stCol = ui::color::Muted;
+        switch (eosSt) {
+        case steamlink::State::Online: {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                     i18n::T("EOS Tunnel: Connected (%u peers)", "Túnel EOS: Conectado (%u pares)"),
+                     steamlink::EosTunnelPeerCount());
+            stLine = buf;
+            stCol = ui::color::Online;
+            break;
+        }
+        case steamlink::State::Starting:
+            stLine = i18n::T("EOS Tunnel: Connecting...", "Túnel EOS: Conectando...");
+            stCol = ui::color::Accent;
+            break;
+        case steamlink::State::Failed: {
+            const std::string err = steamlink::EosTunnelLastError();
+            stLine = std::string(i18n::T("EOS Tunnel error: ", "Error del túnel EOS: ")) + (err.empty() ? "unknown" : err);
+            stCol = ui::color::Danger;
+            break;
+        }
+        default:
+            stLine = i18n::T("EOS Tunnel: Inactive (turn on ReFix Online to connect)",
+                             "Túnel EOS: Inactivo (activa ReFix Online para conectar)");
+            break;
+        }
+
+        const float saveBtnW = ui::S(170);
+        const float saveBtnH = ui::S(36);
+        const float statusTop = ImGui::GetCursorScreenPos().y;
+        ImGui::PushFont(f.caption);
+        ImGui::PushTextWrapPos(p0.x + w - pad - saveBtnW - ui::S(12));
+        ui::TextColored(stCol, stLine.c_str());
+        if (!s_eosSaveFeedback.empty()) {
+            ui::TextColored(s_eosSaveError ? ui::color::Danger : ui::color::Accent, s_eosSaveFeedback.c_str());
         }
         ImGui::PopTextWrapPos();
         ImGui::PopFont();
+        const float textBottom = ImGui::GetItemRectMax().y;
+
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + w - pad - saveBtnW, statusTop));
+        if (ui::PrimaryButton(i18n::T("Save & Apply", "Guardar y aplicar"), ImVec2(saveBtnW, saveBtnH))) {
+            s_eosTunnelDraft.productId = s_eosProductId;
+            s_eosTunnelDraft.sandboxId = s_eosSandboxId;
+            s_eosTunnelDraft.deploymentId = s_eosDeploymentId;
+            s_eosTunnelDraft.clientId = s_eosClientId;
+            s_eosTunnelDraft.clientSecret = s_eosClientSecret;
+            s_eosTunnelDraft.sdkPath = s_eosSdkPath;
+            s_eosTunnelDraft.roomCode = s_eosRoomCode;
+
+            const bool complete = !s_eosTunnelDraft.productId.empty() &&
+                                  !s_eosTunnelDraft.sandboxId.empty() &&
+                                  !s_eosTunnelDraft.deploymentId.empty() &&
+                                  !s_eosTunnelDraft.clientId.empty() &&
+                                  !s_eosTunnelDraft.clientSecret.empty();
+            settings::SetEosTunnelConfig(s_eosTunnelDraft);
+            if (!s_eosTunnelDraft.clientSecret.empty()) {
+                SecureZeroMemory(s_eosTunnelDraft.clientSecret.data(), s_eosTunnelDraft.clientSecret.size());
+                s_eosTunnelDraft.clientSecret.clear();
+            }
+            s_eosTunnelDirty = false;
+            if (!complete) {
+                s_eosSaveError = true;
+                s_eosSaveFeedback = i18n::T("Saved, but fill all 5 required credentials before connecting.",
+                                            "Guardado, pero completa las 5 credenciales requeridas antes de conectar.");
+            } else {
+                s_eosSaveError = false;
+                s_eosSaveFeedback = i18n::T("Credentials saved securely (DPAPI).", "Credenciales guardadas de forma segura (DPAPI).");
+                restartRefixOnline();
+            }
+        }
+        const float footerBottom = std::max(textBottom, statusTop + saveBtnH);
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + pad, footerBottom));
+        ImGui::Dummy(ImVec2(innerW, 0.0f));
 
         ImGui::EndGroup();
         const ImVec2 p1(p0.x + w, ImGui::GetItemRectMax().y + pad);
@@ -2383,32 +2396,443 @@ void App::DrawEmulationSettings() {
         ImGui::Dummy(ImVec2(w, ui::S(kRowGap)));
     }
 
-    if (!bridgeOwner) {
-        ui::TextColored(ui::color::Muted,
-                        i18n::T("Another ReFix instance holds the bridge game slot; using Spacewar (480).",
-                                "Otra instancia de ReFix tiene el control del juego puente; usando Spacewar (480)."));
-        ImGui::Dummy(ImVec2(0, ui::S(kRowGap)));
-    }
+    // --- Section 2: Steam Bridge (shown when Steam is detected) ---
+    if (caps.hasSteam) {
+        const settings::EosTunnelConfig savedTunnel = settings::GetEosTunnelConfig();
+        const bool canProbeSteam = steamlink::SteamInstalled() &&
+                                   savedTunnel.tunnelMode != settings::OnlineTunnelMode::EosByo;
+        settings::BridgeSettings bs = settings::GetBridgeSettings();
+        static bool s_customModeOpen = false;
+        static char s_customInput[16] = {};
+        static uint32_t s_customCheckTarget = 0;
+        static std::wstring s_initForGame;
+        if (s_initForGame != profiles::GameKey()) {
+            s_initForGame = profiles::GameKey();
+            s_customModeOpen = (bs.mode == settings::BridgeMode::Custom);
+            s_customCheckTarget = 0;
+            if (bs.customAppId != 0) snprintf(s_customInput, sizeof(s_customInput), "%u", bs.customAppId);
+            else s_customInput[0] = '\0';
+            if (canProbeSteam) steamlink::ProbeLicenses(appId_, bs.customAppId);
+        }
 
-    if (bridgeOwner && hasCurrentGameOption && bs.mode == settings::BridgeMode::CurrentGame) {
-        bool official = officialAllowed ? bs.officialServers : false;
-        if (SettingRow("official_servers",
-                       i18n::T("Play on official servers", "Jugar en servidores oficiales"),
-                       officialAllowed
-                           ? i18n::T("Allows connecting to the game's official servers with your active Steam account.",
-                                     "Permite conectarse a los servidores oficiales del juego con tu cuenta activa de Steam.")
-                           : i18n::T("Disabled for promoted secondary instances (keeps Spacewar + selected game mask).",
-                                     "Desactivado en instancias secundarias promovidas (mantiene Spacewar + máscara del juego)."),
-                       &official, officialAllowed)) {
-            if (official && !bs.officialServers) {
-                g_officialWarnOpen = true;
+        steamlink::LicenseProbe probe = steamlink::GetLicenseProbe();
+        if (canProbeSteam && !probe.done && !probe.probing) {
+            steamlink::ProbeLicenses(appId_, bs.customAppId);
+            probe = steamlink::GetLicenseProbe();
+        }
+
+        // Active Steam account & license check banner
+        SyncSection(ui::icon::People, i18n::T("Active Steam Account", "Cuenta de Steam activa"));
+        {
+            const float w = ImGui::GetContentRegionAvail().x;
+            const float pad = ui::S(kRowPad);
+
+            std::string accTitle;
+            std::string accDesc;
+            ImU32 accCol = ui::color::Text;
+            if (!canProbeSteam) {
+                accTitle = i18n::T("Steam probe paused in BYO EOS-only mode", "Comprobación de Steam pausada en modo solo BYO EOS");
+                accDesc = i18n::T("Switch to Steam Bridge or Hybrid to verify Steam licenses and use Steam Friends.",
+                                  "Cambia a puente de Steam o híbrido para verificar licencias y usar amigos de Steam.");
+                accCol = ui::color::Muted;
+            } else if (probe.probing) {
+                accTitle = i18n::T("Checking Steam account and licenses...", "Comprobando cuenta de Steam y licencias...");
+                accDesc = i18n::T("Querying your signed-in Steam client.", "Consultando tu cliente de Steam iniciado.");
+                accCol = ui::color::Accent;
+            } else if (probe.steamSignedIn) {
+                std::string displayName = probe.steamName;
+                if (displayName.empty() && probe.steamId != 0) {
+                    static uint64_t s_cachedSid = 0;
+                    static std::string s_cachedName;
+                    if (s_cachedSid != probe.steamId) {
+                        s_cachedSid = probe.steamId;
+                        s_cachedName.clear();
+                        std::wstring dummyErr;
+                        if (auto sess = profiles::ReadSteamSession(dummyErr); sess && sess->steamId == probe.steamId && !sess->name.empty()) {
+                            s_cachedName = ToUtf8(sess->name);
+                        } else {
+                            for (const auto& acc : profiles::ReadSteamAccounts()) {
+                                if (acc.steamId == probe.steamId && !acc.name.empty()) {
+                                    s_cachedName = ToUtf8(acc.name);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    displayName = s_cachedName;
+                }
+                const std::string accLabel = displayName.empty()
+                    ? std::to_string(probe.steamId)
+                    : (displayName + " (" + std::to_string(probe.steamId) + ")");
+                accTitle = std::string(i18n::T("Signed in to Steam: ", "Sesión activa en Steam: ")) + accLabel;
+                accDesc = i18n::T("ReFix verifies licenses against this Steam account before connecting.",
+                                  "ReFix verifica las licencias con esta cuenta de Steam antes de conectar.");
+                accCol = ui::color::SteamOnline;
             } else {
-                bs.officialServers = official;
-                applyBridge(bs);
+                accTitle = i18n::T("No active Steam account detected", "No se detectó sesión activa de Steam");
+                accDesc = i18n::T("Open Steam and sign in to verify game licenses. Spacewar (480) works anytime.",
+                                  "Abre Steam e inicia sesión para verificar licencias. Spacewar (480) funciona siempre.");
+                accCol = ui::color::Muted;
+            }
+
+            const char* refreshLbl = i18n::T("Refresh", "Actualizar");
+            const float btnW = std::max(ui::S(104), f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, refreshLbl).x + ui::S(28));
+            const float btnH = ui::S(34);
+            const float textW = std::max(ui::S(80), w - pad * 3 - btnW);
+            const ImVec2 titleSize = f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, textW, accTitle.c_str());
+            const ImVec2 descSize = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, accDesc.c_str());
+            const float h = std::max(pad * 2 + titleSize.y + ui::S(4) + descSize.y, pad * 2 + btnH);
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            const ImVec2 p1(p0.x + w, p0.y + h);
+            ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
+
+            dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, p0.y + pad), accCol, accTitle.c_str(), nullptr, textW);
+            dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, p0.y + pad + titleSize.y + ui::S(4)),
+                        ui::color::Muted, accDesc.c_str(), nullptr, textW);
+
+            ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - btnW, p0.y + (h - btnH) * 0.5f));
+            if (ui::SecondaryButton(refreshLbl, ImVec2(btnW, btnH), canProbeSteam && !probe.probing)) {
+                const uint32_t customQ = (uint32_t)strtoul(s_customInput, nullptr, 10);
+                steamlink::ProbeLicenses(appId_, customQ ? customQ : bs.customAppId);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
+            ImGui::Dummy(ImVec2(w, ui::S(kRowGap)));
+        }
+
+        // Bridge selection dropdown
+        SyncSection(ui::icon::Switch, i18n::T("Steam Bridge", "Puente de Steam"));
+        const bool bridgeOwner = settings::IsBridgeOwner();
+        const bool officialAllowed = settings::IsOfficialServersAllowedForInstance();
+        const bool hasCurrentGameOption = (appId_ != 0 && appId_ != 480);
+        const bool curGameLicensed = hasCurrentGameOption && probe.done && probe.steamSignedIn &&
+                                     probe.currentGameAppId == appId_ && probe.currentGameOwned;
+
+        std::string curGameName = gameTitle_.empty() ? i18n::T("Current game", "Juego actual") : ToUtf8(gameTitle_);
+        const std::string curGameLabel = curGameName + " (" + std::to_string(appId_) + ")";
+        const std::string spacewarLabel = "Spacewar (480)";
+        const std::string customMenuLabel = i18n::T("Custom AppID...", "AppID personalizado...");
+
+        std::string activeComboLabel;
+        if (!bridgeOwner) {
+            activeComboLabel = spacewarLabel;
+        } else if (s_customModeOpen || bs.mode == settings::BridgeMode::Custom) {
+            if (bs.mode == settings::BridgeMode::Custom && bs.customAppId != 0) {
+                activeComboLabel = std::string(i18n::T("Custom: ", "Personalizado: ")) + std::to_string(bs.customAppId);
+            } else {
+                activeComboLabel = customMenuLabel;
+            }
+        } else if (bs.mode == settings::BridgeMode::CurrentGame && hasCurrentGameOption) {
+            activeComboLabel = curGameLabel;
+        } else {
+            activeComboLabel = spacewarLabel;
+        }
+
+        auto applyBridge = [&](settings::BridgeSettings nextBs) {
+            if (!bridgeOwner) return;
+            if (!officialAllowed) nextBs.officialServers = false;
+            settings::SetBridgeSettings(nextBs);
+            const uint32_t nextSelected = settings::EffectiveBridgeAppId(appId_);
+            const bool wantOfficial = officialAllowed && hasCurrentGameOption &&
+                                      nextBs.mode == settings::BridgeMode::CurrentGame &&
+                                      nextBs.officialServers;
+            if (wantOfficial != settings::IsOfficialServersActive()) {
+                langRestartPending_ = true;
+                restartIsEmulation_ = true;
+                restartToOfficial_ = wantOfficial;
+                langRestartLabel_ = wantOfficial
+                    ? i18n::T("Official servers selected", "Servidores oficiales seleccionados")
+                    : i18n::T("ReFix LAN emulation selected", "Emulación LAN de ReFix seleccionada");
+                return;
+            }
+            const uint32_t prevMask = steamlink::MaskAppId();
+            const uint32_t nextMask = (nextSelected != 0 && nextSelected != 480) ? nextSelected : 0;
+            steamlink::SetBridgeAppId(settings::IsOfficialServersActive() && appId_ != 0 && appId_ != 480 ? appId_ : 480);
+            steamlink::SetMaskAppId(nextMask);
+            if (nextMask != prevMask && steamlink::GetState() != steamlink::State::Off) {
+                ShowInfo(i18n::T("Steam mask updated", "Máscara de Steam actualizada"),
+                         nextMask != 0
+                             ? i18n::T("Spacewar remains active for networking while your selected game syncs achievements and presence.",
+                                       "Spacewar sigue activo para la red mientras el juego seleccionado sincroniza logros y presencia.")
+                             : i18n::T("Running on Spacewar (480) only.",
+                                       "Ejecutando únicamente en Spacewar (480)."));
+            }
+        };
+
+        drawComboRow("bridge_combo",
+                     i18n::T("Bridge game", "Juego puente"),
+                     i18n::T("AppID shown to Steam while ReFix Online uses Steam. Spacewar (480) works for everyone.",
+                             "AppID que ve Steam cuando ReFix Online usa Steam. Spacewar (480) funciona para todos."),
+                     activeComboLabel.c_str(), ui::S(240), bridgeOwner, [&]() {
+                         const bool selSpacewar = (!s_customModeOpen && bs.mode == settings::BridgeMode::Spacewar);
+                         if (ImGui::Selectable(spacewarLabel.c_str(), selSpacewar)) {
+                             s_customModeOpen = false;
+                             s_customCheckTarget = 0;
+                             bs.mode = settings::BridgeMode::Spacewar;
+                             applyBridge(bs);
+                         }
+                         if (selSpacewar) ImGui::SetItemDefaultFocus();
+
+                         if (hasCurrentGameOption) {
+                             const bool selCur = (!s_customModeOpen && bs.mode == settings::BridgeMode::CurrentGame);
+                             if (!curGameLicensed) ImGui::BeginDisabled(true);
+                             const std::string itemText = curGameLicensed ? curGameLabel : (std::string(ui::icon::Warning) + "  " + curGameLabel);
+                             if (ImGui::Selectable(itemText.c_str(), selCur) && curGameLicensed) {
+                                 s_customModeOpen = false;
+                                 s_customCheckTarget = 0;
+                                 bs.mode = settings::BridgeMode::CurrentGame;
+                                 applyBridge(bs);
+                             }
+                             if (!curGameLicensed) {
+                                 ImGui::EndDisabled();
+                                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                     ui::Tooltip(!probe.steamSignedIn
+                                         ? i18n::T("No active Steam session detected to verify license.",
+                                                   "No hay sesión activa en Steam para verificar la licencia.")
+                                         : i18n::T("No license detected on the active Steam account for this game.",
+                                                   "No se detectó licencia para este juego en la cuenta activa de Steam."));
+                                 }
+                             }
+                         }
+
+                         const bool selCustom = (s_customModeOpen || bs.mode == settings::BridgeMode::Custom);
+                         if (ImGui::Selectable(customMenuLabel.c_str(), selCustom)) {
+                             s_customModeOpen = true;
+                         }
+                     });
+
+        if (s_customModeOpen || bs.mode == settings::BridgeMode::Custom) {
+            const float w = ImGui::GetContentRegionAvail().x;
+            const float pad = ui::S(kRowPad);
+            const ImVec2 p0 = ImGui::GetCursorScreenPos();
+            dl->ChannelsSplit(2);
+            dl->ChannelsSetCurrent(1);
+            ImGui::SetCursorScreenPos(ImVec2(p0.x + pad, p0.y + pad));
+            ImGui::BeginGroup();
+
+            ImGui::PushFont(f.strong);
+            ui::TextColored(ui::color::Text, i18n::T("Custom Bridge AppID", "AppID puente personalizado"));
+            ImGui::PopFont();
+            ImGui::PushFont(f.caption);
+            ui::TextColored(ui::color::Muted, i18n::T("Enter a Steam AppID owned by your active Steam account (e.g. 550 for Left 4 Dead 2).",
+                                                      "Ingresa un AppID de Steam que posea tu cuenta activa (ej. 550 para Left 4 Dead 2)."));
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, ui::S(6)));
+
+            const float btnW = ui::S(170);
+            const float ctrlH = f.body->FontSize + ui::S(14);
+            const float inputW = std::min(ui::S(220), w - pad * 2 - btnW - ui::S(10));
+            ImGui::SetNextItemWidth(inputW);
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
+            ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(10), ui::S(7)));
+            const bool enterPressed = ImGui::InputText("##custom_appid", s_customInput, sizeof(s_customInput),
+                                                       ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor(2);
+
+            const uint32_t typedId = (uint32_t)strtoul(s_customInput, nullptr, 10);
+            ImGui::SameLine(0, ui::S(10));
+            if ((ui::PrimaryButton(i18n::T("Verify & Apply", "Verificar y aplicar"), ImVec2(btnW, ctrlH), canProbeSteam && typedId != 0 && !probe.probing) || enterPressed) && canProbeSteam && typedId != 0) {
+                s_customCheckTarget = typedId;
+                steamlink::ProbeLicenses(appId_, typedId);
+            }
+
+            if (s_customCheckTarget != 0 && probe.done && !probe.probing && probe.customAppId == s_customCheckTarget) {
+                if (probe.steamSignedIn && probe.customAppOwned) {
+                    if (bs.mode != settings::BridgeMode::Custom || bs.customAppId != s_customCheckTarget) {
+                        bs.mode = settings::BridgeMode::Custom;
+                        bs.customAppId = s_customCheckTarget;
+                        applyBridge(bs);
+                    }
+                }
+            }
+
+            ImGui::PushFont(f.caption);
+            ImGui::PushTextWrapPos(p0.x + w - pad);
+            if (s_customCheckTarget != 0 && probe.probing && probe.customAppId == s_customCheckTarget) {
+                ui::TextColored(ui::color::Accent, i18n::T("Verifying license on active Steam account...",
+                                                           "Verificando licencia en la cuenta activa de Steam..."));
+            } else if (s_customCheckTarget != 0 && probe.done && probe.customAppId == s_customCheckTarget) {
+                if (!probe.steamSignedIn) {
+                    ui::TextColored(ui::color::Danger,
+                                    i18n::T("Steam is not signed in. Open Steam and sign in to verify whether your account owns this AppID.",
+                                            "No hay sesión iniciada en Steam. Abre Steam e inicia sesión para verificar si tu cuenta posee este AppID."));
+                } else if (!probe.customAppOwned) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             i18n::T("The active Steam account does not own a license for AppID %u. Spacewar (480) remains in use.",
+                                     "La cuenta activa de Steam no tiene licencia para el AppID %u. Se mantiene Spacewar (480)."),
+                             s_customCheckTarget);
+                    ui::TextColored(ui::color::Danger, msg);
+                } else {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             i18n::T("License verified! Bridge configured to AppID %u.",
+                                     "¡Licencia verificada! Puente configurado al AppID %u."),
+                             s_customCheckTarget);
+                    ui::TextColored(ui::color::Accent, msg);
+                }
+            } else if (bs.mode == settings::BridgeMode::Custom && bs.customAppId != 0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         i18n::T("Currently configured: Custom AppID %u.", "Configurado actualmente: AppID personalizado %u."),
+                         bs.customAppId);
+                ui::TextColored(ui::color::Accent, msg);
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+
+            ImGui::EndGroup();
+            const ImVec2 p1(p0.x + w, ImGui::GetItemRectMax().y + pad);
+            dl->ChannelsSetCurrent(0);
+            ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
+            dl->ChannelsMerge();
+            ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y));
+            ImGui::Dummy(ImVec2(w, ui::S(kRowGap)));
+        }
+
+        if (!bridgeOwner) {
+            ui::TextColored(ui::color::Muted,
+                            i18n::T("Another ReFix instance holds the bridge game slot; using Spacewar (480).",
+                                    "Otra instancia de ReFix tiene el control del juego puente; usando Spacewar (480)."));
+            ImGui::Dummy(ImVec2(0, ui::S(kRowGap)));
+        }
+
+        if (bridgeOwner && hasCurrentGameOption && bs.mode == settings::BridgeMode::CurrentGame) {
+            bool official = officialAllowed ? bs.officialServers : false;
+            if (SettingRow("official_servers",
+                           i18n::T("Play on official servers", "Jugar en servidores oficiales"),
+                           officialAllowed
+                               ? i18n::T("Allows connecting to the game's official servers with your active Steam account.",
+                                         "Permite conectarse a los servidores oficiales del juego con tu cuenta activa de Steam.")
+                               : i18n::T("Disabled for promoted secondary instances (keeps Spacewar + selected game mask).",
+                                         "Desactivado en instancias secundarias promovidas (mantiene Spacewar + máscara del juego)."),
+                           &official, officialAllowed)) {
+                if (official && !bs.officialServers) {
+                    g_officialWarnOpen = true;
+                } else {
+                    bs.officialServers = official;
+                    applyBridge(bs);
+                }
             }
         }
     }
 #endif
+
+    // --- Section 3: Epic Online Services (EOS) ---
+    if (caps.hasEos) {
+        SyncSection(ui::icon::Cloud, i18n::T("Epic Online Services (EOS)", "Epic Online Services (EOS)"));
+        settings::EosSettings eos = settings::GetEosSettings();
+        const char* eosEmuLabel = i18n::T("ReFix Emulated (LAN / ReFix Online)", "Emulado por ReFix (LAN / ReFix Online)");
+        const char* eosPassLabel = i18n::T("EOS Cloud (DeviceId - Crossplay)", "EOS Cloud (DeviceId - Crossplay)");
+        const char* eosOffLabel = i18n::T("EOS Official (Epic Account)", "EOS Oficial (Cuenta Epic)");
+        const char* curEosLabel = eosEmuLabel;
+        if (eos.mode == settings::EosEmulationMode::PassthroughDeviceId) curEosLabel = eosPassLabel;
+        else if (eos.mode == settings::EosEmulationMode::Official) curEosLabel = eosOffLabel;
+
+        auto applyEos = [&](settings::EosSettings next, const char* label) {
+            settings::SetEosSettings(next);
+            langRestartPending_ = true;
+            restartIsEmulation_ = true;
+            langRestartLabel_ = label;
+        };
+
+        drawComboRow("eos_mode_combo",
+                     i18n::T("EOS mode", "Modo EOS"),
+                     i18n::T("Select whether the game's EOSSDK runs on ReFix emulation, DeviceId passthrough, or your official Epic account.",
+                             "Elige si el EOSSDK del juego usa la emulación de ReFix, passthrough DeviceId o tu cuenta oficial de Epic."),
+                     curEosLabel, ui::S(270), true, [&]() {
+                         const bool selEmu = (eos.mode == settings::EosEmulationMode::Emulated);
+                         if (ImGui::Selectable(eosEmuLabel, selEmu)) {
+                             eos.mode = settings::EosEmulationMode::Emulated;
+                             applyEos(eos, eosEmuLabel);
+                         }
+                         if (selEmu) ImGui::SetItemDefaultFocus();
+
+                         const bool canPass = caps.hasGenuineEosSdk;
+                         const bool selPass = (eos.mode == settings::EosEmulationMode::PassthroughDeviceId);
+                         if (!canPass) ImGui::BeginDisabled(true);
+                         if (ImGui::Selectable(eosPassLabel, selPass) && canPass) {
+                             eos.mode = settings::EosEmulationMode::PassthroughDeviceId;
+                             applyEos(eos, eosPassLabel);
+                         }
+                         if (!canPass) {
+                             ImGui::EndDisabled();
+                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                 ui::Tooltip(i18n::T("Genuine EOSSDK_original.dll was not detected in the game folder.",
+                                                     "No se detectó el EOSSDK_original.dll original en la carpeta del juego."));
+                             }
+                         }
+
+                         const bool selOff = (eos.mode == settings::EosEmulationMode::Official);
+                         if (!canPass) ImGui::BeginDisabled(true);
+                         if (ImGui::Selectable(eosOffLabel, selOff) && canPass) {
+                             eos.mode = settings::EosEmulationMode::Official;
+                             applyEos(eos, eosOffLabel);
+                         }
+                         if (!canPass) {
+                             ImGui::EndDisabled();
+                             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                                 ui::Tooltip(i18n::T("Genuine EOSSDK_original.dll was not detected in the game folder.",
+                                                     "No se detectó el EOSSDK_original.dll original en la carpeta del juego."));
+                             }
+                         }
+                     });
+
+        if (eos.mode == settings::EosEmulationMode::PassthroughDeviceId) {
+            bool cleanJwt = !eos.embedSteamIdInIdToken;
+            if (SettingRow("eos_clean_jwt",
+                           i18n::T("Clean RFC 7519 JWT", "JWT RFC 7519 limpio"),
+                           i18n::T("Omits the synthetic SteamID claim from EOS ID tokens when a backend expects a standard JWT.",
+                                   "Omite el claim sintético de SteamID en los tokens ID de EOS cuando un servidor exige un JWT estándar."),
+                           &cleanJwt)) {
+                eos.embedSteamIdInIdToken = !cleanJwt;
+                applyEos(eos, i18n::T("EOS JWT setting updated", "Opción JWT de EOS actualizada"));
+            }
+            bool acFallback = eos.fallbackAntiCheatClient;
+            if (SettingRow("eos_ac_fallback",
+                           i18n::T("AntiCheatClient fallback", "Alternativa AntiCheatClient"),
+                           i18n::T("Returns a safe local stub if the genuine EOS SDK rejects AntiCheatClient initialization without EAC.",
+                                   "Devuelve un stub local seguro si el SDK original de EOS rechaza AntiCheatClient sin EAC."),
+                           &acFallback)) {
+                eos.fallbackAntiCheatClient = acFallback;
+                applyEos(eos, i18n::T("EOS AntiCheat fallback updated", "Alternativa AntiCheat de EOS actualizada"));
+            }
+        }
+    }
+
+    // --- Section 4: Microsoft Store / GDK ---
+    if (caps.hasMicrosoftStore) {
+        SyncSection(ui::icon::Store, i18n::T("Microsoft Store / GDK", "Microsoft Store / GDK"));
+        settings::MsStoreMode msMode = settings::GetMsStoreMode();
+        const char* msEmuLabel = i18n::T("ReFix Emulated (DLC/License + ReFix Online)", "Emulado por ReFix (DLC/Licencia + ReFix Online)");
+        const char* msOffLabel = i18n::T("Microsoft Store Official", "Microsoft Store Oficial");
+        const char* curMsLabel = (msMode == settings::MsStoreMode::Official) ? msOffLabel : msEmuLabel;
+
+        drawComboRow("msstore_mode_combo",
+                     i18n::T("Microsoft Store mode", "Modo de Microsoft Store"),
+                     i18n::T("Choose between ReFix Store emulation or untouched official Microsoft Store licensing.",
+                             "Elige entre emulación de ReFix o licencias oficiales de Microsoft Store sin ganchos."),
+                     curMsLabel, ui::S(270), true, [&]() {
+                         const bool selEmu = (msMode == settings::MsStoreMode::Emulated);
+                         if (ImGui::Selectable(msEmuLabel, selEmu)) {
+                             settings::SetMsStoreMode(settings::MsStoreMode::Emulated);
+                             langRestartPending_ = true;
+                             restartIsEmulation_ = true;
+                             langRestartLabel_ = msEmuLabel;
+                         }
+                         if (selEmu) ImGui::SetItemDefaultFocus();
+
+                         const bool selOff = (msMode == settings::MsStoreMode::Official);
+                         if (ImGui::Selectable(msOffLabel, selOff)) {
+                             settings::SetMsStoreMode(settings::MsStoreMode::Official);
+                             langRestartPending_ = true;
+                             restartIsEmulation_ = true;
+                             langRestartLabel_ = msOffLabel;
+                         }
+                     });
+    }
 }
 
 } // namespace refix::overlay

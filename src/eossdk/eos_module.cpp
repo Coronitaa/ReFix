@@ -212,7 +212,11 @@ void InitialiseModule() {
     std::string onlineMode = ToLower(Config::Get().GetString("Online", "Mode", "valve"));
 
     bool usePassthrough = false;
-    if (mode == "passthrough") {
+    bool officialOnly = false;
+    if (mode == "official") {
+        usePassthrough = true;
+        officialOnly = true;
+    } else if (mode == "passthrough") {
         usePassthrough = true;
     } else if (mode == "emulated") {
         usePassthrough = false;
@@ -227,9 +231,11 @@ void InitialiseModule() {
     Registrar reg;
 
     if (usePassthrough) {
-        RFLOG(Core, "ReFix EOS SDK Mode: Passthrough (Cloud WAN via genuine EOSSDK_original.dll)");
-        if (InitialisePassthrough(reg)) {
-            RFLOG(Core, "ReFix EOS v3 Passthrough online: %d exports forwarded, %d hooks registered",
+        RFLOG(Core, "ReFix EOS SDK Mode: %s (via genuine EOSSDK_original.dll)",
+              officialOnly ? "Official" : "Passthrough");
+        if (InitialisePassthrough(reg, officialOnly)) {
+            RFLOG(Core, "ReFix EOS v3 %s online: %d exports forwarded, %d hooks registered",
+                  officialOnly ? "Official" : "Passthrough",
                   kExportCount - reg.Missing(), reg.Bound());
             return;
         }

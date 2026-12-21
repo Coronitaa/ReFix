@@ -245,8 +245,8 @@ echo        to the same rooms over the Internet.
 echo      - Automatic per-PC identity: copy the patched game to other PCs as-is.
 echo      - Profile sync to Google Drive, OneDrive or a USB drive (overlay settings).
 echo:
-echo  [2] ReFix LAN ^(No Steam Online Services^)
-echo      - Latest LAN emulator, overlay, protocols ^& Cloud Sync, without Steam online services.
+echo  [2] ReFix LAN ^(No ReFix Online^)
+echo      - Latest LAN emulator, overlay, protocols ^& Cloud Sync, without ReFix Online.
 echo:
 echo  [3] ReFix Online Legacy via Steam
 echo      - The Online version of the previous release: uses the Steam client and Spacewar (AppID 480).

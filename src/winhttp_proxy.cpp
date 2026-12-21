@@ -205,6 +205,7 @@ static bool IsHelperOrToolProcess(const std::string& exePath) {
     for (char& c : name) c = (char)::tolower((unsigned char)c);
 
     return name.find("refix_steamhost") != std::string::npos ||
+           name.find("refix_eoshost") != std::string::npos ||
            name == "refixfusionshared.exe" ||
            name == "refixmod.exe" ||
            name == "gamelaunchhelper.exe" ||

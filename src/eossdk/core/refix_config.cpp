@@ -9,13 +9,28 @@ Config::Config() { Load(); }
 
 void Config::Load() {
     std::string base = GameDirectory();
-    std::string candidates[] = {
+    std::vector<std::string> candidates = {
         base + "ReFix.ini",
         base + "..\\ReFix.ini",
         base + "..\\..\\ReFix.ini",
         base + "..\\..\\..\\ReFix.ini",
         base + "..\\..\\..\\..\\ReFix.ini"
     };
+    HMODULE selfMod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&Config::Get), &selfMod) && selfMod) {
+        char dllBuf[MAX_PATH] = {};
+        if (GetModuleFileNameA(selfMod, dllBuf, MAX_PATH) > 0) {
+            std::string dllDir = dllBuf;
+            size_t dpos = dllDir.find_last_of("\\/");
+            if (dpos != std::string::npos) {
+                dllDir = dllDir.substr(0, dpos + 1);
+                candidates.push_back(dllDir + "ReFix.ini");
+                candidates.push_back(dllDir + "..\\ReFix.ini");
+            }
+        }
+    }
+    candidates.push_back(".\\ReFix.ini");
 
     for (const auto& path : candidates) {
         std::ifstream f(path);

@@ -77,16 +77,20 @@ set "OVERLAY_LIBS=d3d11.lib dcomp.lib d3dcompiler.lib shell32.lib ole32.lib dwma
 set "OVERLAY_DELAYLOAD=/DELAYLOAD:d3d11.dll /DELAYLOAD:dcomp.dll /DELAYLOAD:d3dcompiler_47.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll /DELAYLOAD:dwmapi.dll /DELAYLOAD:gdi32.dll /DELAYLOAD:imm32.dll /DELAYLOAD:hid.dll /DELAYLOAD:setupapi.dll /DELAYLOAD:winmm.dll /DELAYLOAD:winhttp.dll /DELAYLOAD:bcrypt.dll"
 
 echo [*] Building steam_api64.dll proxy (production)...
-cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /Zc:preprocessor /DREFIX_LAN_EDITION=1 /DREFIX_STEAM_LINK=1 /LD /Fobuild\ /Ithird_party /Isrc /Isrc\lan_core /Isrc\include /Isrc\include\steam /Isrc\mods /Isrc\mods\crypto /Isrc\mods\miniz /Isrc\mods\wasm3 src\steam_proxy.cpp src\steam_link\steam_link.cpp src\refix_module_dedupe.cpp src\refix_multi_instance.cpp src\refix_crash_log.cpp src\refix_portable_com.cpp src\steam_sockets_flat.cpp !UNREAL_SRC! !OVERLAY_SRC! !MODS_SRC! !IL2CPP_SRC! !PLAYFAB_SRC! src\photon\pn_proto18.cpp src\photon\pn_enet.cpp src\photon\pn_server.cpp src\photon\pn_fusion.cpp src\photon\pn_quantum.cpp src\photon\pn_shared.cpp src\photon\pn_crypto.cpp src\photon\pn_dns.cpp src\photon\pn_p2p.cpp src\photon\pn_lan_backend.cpp src\steam_p2p_hook.cpp src\upnp_firewall.cpp src\network\network_mode.cpp src\providers\provider_factory.cpp src\steam_network_compat.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde64.c build\steam_fwd.obj /Febuild\steam_api64.dll /Fdbuild\steam_api64.pdb user32.lib kernel32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib advapi32.lib !OVERLAY_LIBS! /link /DEF:src\steam_api64.def /DEBUG /MAP:build\steam_api64.map !OVERLAY_DELAYLOAD!
+cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /Zc:preprocessor /DREFIX_LAN_EDITION=1 /DREFIX_STEAM_LINK=1 /LD /Fobuild\ /Ithird_party /Isrc /Isrc\lan_core /Isrc\include /Isrc\include\steam /Isrc\mods /Isrc\mods\crypto /Isrc\mods\miniz /Isrc\mods\wasm3 src\steam_proxy.cpp src\steam_link\steam_link.cpp src\steam_link\eos_tunnel.cpp src\refix_module_dedupe.cpp src\refix_multi_instance.cpp src\refix_crash_log.cpp src\refix_portable_com.cpp src\steam_sockets_flat.cpp !UNREAL_SRC! !OVERLAY_SRC! !MODS_SRC! !IL2CPP_SRC! !PLAYFAB_SRC! src\photon\pn_proto18.cpp src\photon\pn_enet.cpp src\photon\pn_server.cpp src\photon\pn_fusion.cpp src\photon\pn_quantum.cpp src\photon\pn_shared.cpp src\photon\pn_crypto.cpp src\photon\pn_dns.cpp src\photon\pn_p2p.cpp src\photon\pn_lan_backend.cpp src\steam_p2p_hook.cpp src\upnp_firewall.cpp src\network\network_mode.cpp src\providers\provider_factory.cpp src\steam_network_compat.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde64.c build\steam_fwd.obj /Febuild\steam_api64.dll /Fdbuild\steam_api64.pdb user32.lib kernel32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib advapi32.lib !OVERLAY_LIBS! /link /DEF:src\steam_api64.def /DEBUG /MAP:build\steam_api64.map !OVERLAY_DELAYLOAD!
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling steam_api64.dll & exit /b 1 )
 
-echo [*] Building pure ReFix LAN steam_api64.dll (no Steam Online Services)...
+echo [*] Building pure ReFix LAN steam_api64.dll (no ReFix Online)...
 if not exist build_lan_pure mkdir build_lan_pure
 cl /nologo /O2 /Zi /FS /EHsc /std:c++17 /utf-8 /Zc:preprocessor /DREFIX_LAN_EDITION=1 /DREFIX_STEAM_LINK=0 /LD /Fobuild_lan_pure\ /Ithird_party /Isrc /Isrc\lan_core /Isrc\include /Isrc\include\steam /Isrc\mods /Isrc\mods\crypto /Isrc\mods\miniz /Isrc\mods\wasm3 src\steam_proxy.cpp src\refix_module_dedupe.cpp src\refix_multi_instance.cpp src\refix_crash_log.cpp src\refix_portable_com.cpp src\steam_sockets_flat.cpp !UNREAL_SRC! !OVERLAY_SRC! !MODS_SRC! !IL2CPP_SRC! !PLAYFAB_SRC! src\photon\pn_proto18.cpp src\photon\pn_enet.cpp src\photon\pn_server.cpp src\photon\pn_fusion.cpp src\photon\pn_quantum.cpp src\photon\pn_shared.cpp src\photon\pn_crypto.cpp src\photon\pn_dns.cpp src\photon\pn_p2p.cpp src\photon\pn_lan_backend.cpp src\steam_p2p_hook.cpp src\upnp_firewall.cpp src\network\network_mode.cpp src\providers\provider_factory.cpp src\steam_network_compat.cpp src\minhook\buffer.c src\minhook\hook.c src\minhook\trampoline.c src\minhook\hde\hde64.c build\steam_fwd.obj /Febuild_lan_pure\steam_api64.dll /Fdbuild_lan_pure\steam_api64.pdb user32.lib kernel32.lib ws2_32.lib iphlpapi.lib ole32.lib oleaut32.lib advapi32.lib !OVERLAY_LIBS! /link /DEF:src\steam_api64.def /DEBUG /MAP:build_lan_pure\steam_api64.map !OVERLAY_DELAYLOAD!
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling pure ReFix LAN steam_api64.dll & exit /b 1 )
-echo [*] Building refix_steamhost64.exe (Steam online services helper)...
+echo [*] Building refix_steamhost64.exe (ReFix Online Steam bridge helper)...
 cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fobuild\ src\steam_link\steam_host.cpp /Febuild\refix_steamhost64.exe /link /SUBSYSTEM:WINDOWS
 if %ERRORLEVEL% neq 0 ( echo [!] Error compiling refix_steamhost64.exe & exit /b 1 )
+
+echo [*] Building refix_eoshost64.exe (ReFix Online BYO EOS tunnel helper)...
+cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Isrc /Isrc\eossdk\sdk /Fobuild\ src\steam_link\eos_host.cpp /Febuild\refix_eoshost64.exe ws2_32.lib shell32.lib /link /SUBSYSTEM:WINDOWS
+if %ERRORLEVEL% neq 0 ( echo [!] Error compiling refix_eoshost64.exe & exit /b 1 )
 
 echo [*] Building refix_eac_bypass.exe (EAC launcher shim)...
 cl /nologo /O2 /EHsc /std:c++17 /utf-8 /Fobuild\ tools\eac_bypass\main.cpp /Febuild\refix_eac_bypass.exe user32.lib /link /SUBSYSTEM:WINDOWS
@@ -125,10 +129,12 @@ if exist bin\ (
     )
     copy /Y build\steam_api64.dll bin\lan\steam_api64.dll >nul
     copy /Y build\refix_steamhost64.exe bin\lan\refix_steamhost64.exe >nul
+    copy /Y build\refix_eoshost64.exe bin\lan\refix_eoshost64.exe >nul
     if not exist bin\lan_offline mkdir bin\lan_offline
     copy /Y build_lan_pure\steam_api64.dll bin\lan_offline\steam_api64.dll >nul
     if exist bin\lan_offline\refix_steamhost64.exe del /F /Q bin\lan_offline\refix_steamhost64.exe >nul
     if exist bin\lan_offline\refix_steamlink64.dll del /F /Q bin\lan_offline\refix_steamlink64.dll >nul
+    if exist bin\lan_offline\refix_eoshost64.exe del /F /Q bin\lan_offline\refix_eoshost64.exe >nul
     copy /Y build\refix_eac_bypass.exe bin\refix_eac_bypass.exe >nul
     copy /Y build\refix_eac_bypass.exe bin\lan\refix_eac_bypass.exe >nul
     if exist bin\lan_offline copy /Y build\refix_eac_bypass.exe bin\lan_offline\refix_eac_bypass.exe >nul
@@ -237,8 +243,8 @@ cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tests\test_eos_kws.cpp /F
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_eos_kws.exe & exit /b 1 )
 bin\test_eos_kws.exe build\EOSSDK-Win64-Shipping.dll
 if %ERRORLEVEL% neq 0 ( echo [!] test_eos_kws failed & exit /b 1 )
-echo [*] Verifying pure ReFix LAN binaries have zero Steam Online helpers or references...
-powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; if ((Get-ChildItem -Path 'bin\lan_offline' -Recurse -File | Where-Object { $_.Name -like 'refix_steamhost*' -or $_.Name -like 'refix_steamlink*' })) { throw 'Found Steam helper files in bin\lan_offline' }; foreach ($dll in 'bin\lan_offline\steam_api64.dll','bin\lan_offline\x86\steam_api.dll') { $txt = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($dll)); if ($txt -match 'refix_steamhost|refix_steamlink') { throw \"Found forbidden Steam link string in $dll\" } }; Write-Host '[PASS] Pure ReFix LAN binaries clean (no refix_steamhost/refix_steamlink)'"
+echo [*] Verifying pure ReFix LAN binaries have zero ReFix Online helpers or references...
+powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; if ((Get-ChildItem -Path 'bin\lan_offline' -Recurse -File | Where-Object { $_.Name -like 'refix_steamhost*' -or $_.Name -like 'refix_steamlink*' -or $_.Name -like 'refix_eoshost*' })) { throw 'Found ReFix Online helper files in bin\lan_offline' }; foreach ($dll in 'bin\lan_offline\steam_api64.dll','bin\lan_offline\x86\steam_api.dll') { $txt = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($dll)); if ($txt -match 'refix_steamhost|refix_steamlink|refix_eoshost') { throw \"Found forbidden ReFix Online string in $dll\" } }; Write-Host '[PASS] Pure ReFix LAN binaries clean (no refix_steamhost/refix_steamlink/refix_eoshost)'"
 if %ERRORLEVEL% neq 0 ( echo [!] Pure ReFix LAN hygiene check failed & exit /b 1 )
 echo [*] Running test_deploy_eac.ps1 ^(Engine detection, EAC shim, deploy/uninstall^)...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\test_deploy_eac.ps1

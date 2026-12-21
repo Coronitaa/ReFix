@@ -5,6 +5,7 @@
 #include "../core/eos_dispatch.h"
 #include "../eos_module.h"
 #include "../net/steam_backend.h"
+#include "../../pe_export_probe.h"
 #include "eos_api_passthrough.h"
 
 #include <atomic>
@@ -92,23 +93,12 @@ std::string FindOriginalSdkCandidate() {
     for (const auto& path : candidates) {
         if (!FileExists(path)) continue;
 
-        // Verify the candidate is not ReFix itself
-        HMODULE hTest = LoadLibraryExA(path.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
-        if (hTest) {
-            // Check exported name table without executing DllMain
-            FreeLibrary(hTest);
+        // Loader-lock-safe PE export check (never calls LoadLibraryA/DllMain).
+        if (!pe::IsGenuineEosSdkA(path.c_str())) {
+            RFLOG(Core, "[Passthrough] Skipping '%s' (ReFix module or invalid EOS SDK PE)", path.c_str());
+            continue;
         }
-
-        HMODULE hCheck = LoadLibraryA(path.c_str());
-        if (hCheck) {
-            if (GetProcAddress(hCheck, "ReFix") != nullptr) {
-                RFLOG(Core, "[Passthrough] Found '%s', but it contains ReFix signature; skipping", path.c_str());
-                FreeLibrary(hCheck);
-                continue;
-            }
-            FreeLibrary(hCheck);
-            return path;
-        }
+        return path;
     }
     return "";
 }
@@ -778,7 +768,7 @@ bool HasOriginalSdk() {
     return !FindOriginalSdkCandidate().empty();
 }
 
-bool InitialisePassthrough(Registrar& reg) {
+bool InitialisePassthrough(Registrar& reg, bool officialOnly) {
     std::string sdkPath = FindOriginalSdkCandidate();
     if (sdkPath.empty()) {
         RFLOG(Core, "[Passthrough] Genuine EOSSDK_original.dll could not be found");
@@ -802,8 +792,12 @@ bool InitialisePassthrough(Registrar& reg) {
         }
     }
 
-    RFLOG(Core, "[Passthrough] Genuine EOS SDK loaded from '%s': %d / %d exports forwarded",
-          sdkPath.c_str(), resolved, ExportCount());
+    RFLOG(Core, "[Passthrough] Genuine EOS SDK loaded from '%s': %d / %d exports forwarded (officialOnly=%d)",
+          sdkPath.c_str(), resolved, ExportCount(), officialOnly ? 1 : 0);
+
+    if (officialOnly) {
+        return true;
+    }
 
     g_orig_EOS_Connect_Login = (EOS_Connect_Login_Fn)GetProcAddress(g_hGenuineSdk, "EOS_Connect_Login");
     g_orig_EOS_Connect_CreateDeviceId = (EOS_Connect_CreateDeviceId_Fn)GetProcAddress(g_hGenuineSdk, "EOS_Connect_CreateDeviceId");

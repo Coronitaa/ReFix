@@ -40,6 +40,8 @@ public:
     // Who we are, as the EOS layer resolved it. Published as lobby member data
     // so the host can tie a Steam member to its EOS ProductUserId.
     void SetLocalIdentity(const std::string& puid, const std::string& name);
+    // EOS ProductId/scope shared across Steam, Epic, and Microsoft Store builds of the same title.
+    void SetEosScope(const std::string& eosScope);
 
     // --- hosting ----------------------------------------------------------
     // Creates (once) and keeps a Steam lobby in step with an EOS lobby we own.
@@ -108,6 +110,7 @@ private:
 
     bool         m_available = false;
     std::string  m_gameAppId;
+    std::string  m_eosScope;
     // Which spelling of the AppID key the next lobby-list request filters on.
     mutable int  m_listSweep = 0;
     uint64_t     m_lastListMs = 0;

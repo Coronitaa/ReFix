@@ -1011,12 +1011,24 @@ private:
 class DiscoveryServiceImpl : public IDiscoveryService, public ILanTransportListener {
     // App scope can change at runtime (late AppID adoption) while the reactor thread reads it
     std::string Scope() const { std::lock_guard<std::mutex> lk(m_scopeMutex); return m_appScope; }
+    std::string CrossplayKey() const { std::lock_guard<std::mutex> lk(m_scopeMutex); return m_crossplayKey; }
 public:
     DiscoveryServiceImpl(LanTransport& transport, ILocalIdentityService& identity,
                          IPeerRegistry& peers, LobbyServiceImpl& lobby, ICallbackDispatcher& callbacks)
         : m_transport(transport), m_identity(identity), m_peers(peers), m_lobby(lobby), m_callbacks(callbacks) {}
 
     void SetAppScope(std::string_view scope) { std::lock_guard<std::mutex> lk(m_scopeMutex); m_appScope = std::string(scope); }
+    void SetCrossplayKey(std::string_view key) { std::lock_guard<std::mutex> lk(m_scopeMutex); m_crossplayKey = std::string(key); }
+
+    static int EndpointPriority(uint32_t ipv4HostOrder) {
+#if REFIX_STEAM_LINK
+        if (steamlink::IsEosVirtual(ipv4HostOrder)) return 1;
+        if (steamlink::IsSteamVirtual(ipv4HostOrder)) return 2;
+#else
+        (void)ipv4HostOrder;
+#endif
+        return 3; // Physical LAN / loopback / VPN
+    }
 
     bool Start(std::string_view appScope, uint16_t discoveryPort) override {
         { std::lock_guard<std::mutex> lk(m_scopeMutex); m_appScope = std::string(appScope); }
@@ -1040,6 +1052,8 @@ public:
             extSteamId = myPeer->externalId.numericId;
         }
         w.WriteU64(extSteamId);
+        const std::string cpk = CrossplayKey();
+        if (!cpk.empty()) w.WriteString(cpk);
         m_transport.BroadcastDiscoveryQuery(w.Data(), w.Size());
     }
 
@@ -1055,6 +1069,8 @@ public:
             extSteamId = myPeer->externalId.numericId;
         }
         w.WriteU64(extSteamId);
+        const std::string cpk = CrossplayKey();
+        if (!cpk.empty()) w.WriteString(cpk);
         m_transport.BroadcastDiscovery(w.Data(), w.Size());
     }
 
@@ -1063,9 +1079,8 @@ public:
     }
 
     // ILanTransportListener Implementation
-    // A packet from a Steam friend (ReFix Online tunnel) advertises the friend's own LAN address, which is not
-    // reachable from here: keep the advertised port but address it through the friend's tunnel IP. Same for a
-    // multi-adapter peer (ZeroTier, VPN): see ReachableFrom.
+    // A packet from a ReFix Online peer advertises its own LAN address, which is not reachable from here:
+    // keep the advertised port but address it through the tunnel IP. Same for a multi-adapter peer (ZeroTier, VPN).
     static LanEndpoint ViaTunnel(const LanEndpoint& sender, LanEndpoint advertised) {
 #if REFIX_STEAM_LINK
         if (steamlink::IsVirtual(sender.ipv4) && advertised.IsValid())
@@ -1074,7 +1089,8 @@ public:
         return ReachableFrom(sender, advertised);
     }
 
-    static bool IsCompatibleScope(const std::string& rxScope, const std::string& localScope) {
+    static bool IsCompatibleScope(const std::string& rxScope, const std::string& localScope,
+                                  const std::string& rxCrossplay = "", const std::string& localCrossplay = "") {
         if (rxScope == localScope) return true;
         if (rxScope.rfind("Steam_", 0) == 0 && localScope.rfind("Steam_", 0) == 0) {
             uint32_t rxApp = (uint32_t)atoi(rxScope.c_str() + 6);
@@ -1086,18 +1102,22 @@ public:
                 if (hasRx && hasLoc) return true;
             }
         }
+        // Cross-store discovery (e.g. Steam_0 / Steam_480 <-> Steam_<AppId>) requires a matching normalized game key.
+        if (!rxCrossplay.empty() && !localCrossplay.empty() && rxCrossplay == localCrossplay) {
+            const bool rxGeneric = (rxScope == "Steam_0" || rxScope == "Steam_480" || rxScope.rfind("Steam_", 0) != 0);
+            const bool locGeneric = (localScope == "Steam_0" || localScope == "Steam_480" || localScope.rfind("Steam_", 0) != 0);
+            if (rxGeneric || locGeneric) return true;
+        }
         return false;
     }
 
     void OnDiscoveryPacket(const LanEndpoint& sender, MsgType type, const uint8_t* data, size_t len) override {
         ByteReader r(data, len);
         std::string scope = r.ReadString();
-        if (!IsCompatibleScope(scope, Scope())) { LanTrace("disc scope mismatch rx='%s' local='%s' type=%u", scope.c_str(), Scope().c_str(), (unsigned)type); return; }
-
-        PeerId pid = r.ReadPeerId();
-        if (pid == m_identity.GetLocalPeerId()) return;
 
         if (type == MsgType::DiscoveryBeacon || type == MsgType::DiscoveryResponse || type == MsgType::DiscoveryQuery) {
+            PeerId pid = r.ReadPeerId();
+            if (pid == m_identity.GetLocalPeerId()) return;
             std::string name = r.ReadString();
             LanEndpoint ep = ViaTunnel(sender, r.ReadEndpoint());
             if (!ep.IsValid()) ep = sender;
@@ -1107,8 +1127,17 @@ public:
             if (r.Remaining() >= 8) {
                 extSteamId = r.ReadU64();
             }
-
+            std::string rxCrossplay;
+            if (r.Remaining() >= 2) {
+                rxCrossplay = r.ReadString();
+            }
             if (r.HasError()) return;
+
+            if (!IsCompatibleScope(scope, Scope(), rxCrossplay, CrossplayKey())) {
+                LanTrace("disc scope mismatch rx='%s' local='%s' cpk='%s'/'%s' type=%u",
+                         scope.c_str(), Scope().c_str(), rxCrossplay.c_str(), CrossplayKey().c_str(), (unsigned)type);
+                return;
+            }
 
             auto existing = m_peers.FindByPeerId(pid);
             bool isNewPeer = !existing.has_value();
@@ -1126,7 +1155,11 @@ public:
                 info.state = PeerTransportState::Discovered;
             }
             info.displayName = name;
-            info.endpoint = ep;
+            // Hybrid mode deterministic route priority: Physical LAN > Steam Virtual > EOS Virtual.
+            if (!existing || !existing->endpoint.IsValid() ||
+                EndpointPriority(ep.ipv4) >= EndpointPriority(existing->endpoint.ipv4)) {
+                info.endpoint = ep;
+            }
             if (extSteamId != 0) {
                 info.externalId.platform = ExternalPlatform::Steam;
                 info.externalId.numericId = extSteamId;
@@ -1162,13 +1195,23 @@ public:
                     mySteamId = myPeer->externalId.numericId;
                 }
                 resp.WriteU64(mySteamId);
+                const std::string cpk = CrossplayKey();
+                if (!cpk.empty()) resp.WriteString(cpk);
                 m_transport.SendDiscoveryResponse(ep.IsValid() ? ep : sender, resp.Data(), resp.Size());
-
-                if (isNewPeer || type == MsgType::DiscoveryQuery) {
-                    m_lobby.BroadcastHostedLobbies();
-                }
             }
-        } else if (type == MsgType::LobbyAnnouncement) {
+            if (isNewPeer || type == MsgType::DiscoveryQuery) {
+                m_lobby.BroadcastHostedLobbies();
+            }
+            return;
+        }
+
+        PeerId pid = r.ReadPeerId();
+        if (pid == m_identity.GetLocalPeerId()) return;
+        const bool scopeOk = IsCompatibleScope(scope, Scope()) ||
+                             (pid.IsValid() && m_peers.FindByPeerId(pid).has_value());
+        if (!scopeOk) { LanTrace("disc scope mismatch rx='%s' local='%s' type=%u", scope.c_str(), Scope().c_str(), (unsigned)type); return; }
+
+        if (type == MsgType::LobbyAnnouncement) {
             LobbyRecord rec;
             rec.lobbyId = r.ReadString();
             rec.ownerPeerId = r.ReadPeerId();
@@ -1516,6 +1559,7 @@ private:
     LobbyServiceImpl& m_lobby;
     ICallbackDispatcher& m_callbacks;
     std::string m_appScope;
+    std::string m_crossplayKey;
     mutable std::mutex m_scopeMutex;
     std::mutex m_announcedMutex;
     std::set<PeerId> m_announced;   // peers announced (PeerDiscovered posted) with a known external ID
@@ -1543,6 +1587,10 @@ public:
         m_lobby.SetAppScope(appScope);
         m_matchmaking.SetAppScope(appScope);
         m_discovery.SetAppScope(appScope);
+    }
+
+    void SetCrossplayKey(std::string_view key) override {
+        m_discovery.SetCrossplayKey(key);
     }
 
     bool Initialize(std::string_view appScope, uint16_t discoveryPort) override {

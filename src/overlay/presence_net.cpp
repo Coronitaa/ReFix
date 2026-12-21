@@ -341,9 +341,14 @@ void OnPresence(Reader& r, uint32_t fromIp, const uint8_t* rawBuf, size_t rawLen
         p.steamId = playerKey;
     }
 #if REFIX_STEAM_LINK
+    auto routePriority = [](uint32_t ip) -> int {
+        if (steamlink::IsEosVirtual(ip)) return 1;
+        if (steamlink::IsSteamVirtual(ip)) return 2;
+        return 3; // Physical LAN / VPN
+    };
     auto it = g_players.find(playerKey);
     if (it != g_players.end()) {
-        if (!steamlink::IsVirtual(it->second.ip) && steamlink::IsVirtual(p.ip)) {
+        if (routePriority(p.ip) < routePriority(it->second.ip)) {
             p.ip = it->second.ip;
             p.port = it->second.port;
         }
@@ -412,6 +417,9 @@ void OnInvite(Reader& r, uint32_t fromIp) {
     inv.lobbyId = r.U64();
     inv.connect = r.Str16();
     const uint16_t replyPort = r.U16();
+    if (r.Remaining() >= 2) {
+        inv.gameName = r.Str16();
+    }
     if (!r.Ok()) return;
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -542,6 +550,7 @@ void Housekeeping(ULONGLONG now, ULONGLONG& lastAnnounce, ULONGLONG& lastAdapter
             w.U64(p.invite.lobbyId);
             w.Str16(p.invite.connect);
             w.U16(g_ucastPort);
+            if (!p.invite.gameName.empty()) w.Str16(p.invite.gameName);
             resend.push_back({ target->second, w.Data() });
             ++p.tries;
             p.next = now + kInviteRetryMs;
@@ -767,6 +776,7 @@ bool SendInvite(uint64_t to, uint64_t lobbyId, const std::string& connect) {
     p.invite.appId = g_local.appId;
     p.invite.lobbyId = lobbyId;
     p.invite.connect = connect.substr(0, kMaxConnect);
+    p.invite.gameName = g_local.game;
     p.to = to;
     g_outbox.push_back(std::move(p));
     return true;

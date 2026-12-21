@@ -374,6 +374,40 @@ void DrawSteamLogo(ImDrawList* dl, ImVec2 c, float r, ImU32 fg, ImU32 bg) {
     dl->AddCircleFilled(knob, r * 0.10f, bg, 12);
 }
 
+void DrawRefixOnlineLogo(ImDrawList* dl, ImVec2 c, float r, ImU32 fg, ImU32 bg) {
+    dl->AddCircleFilled(c, r, bg, 32);
+    const float ringR = r * 0.80f;
+    const float stroke = (std::max)(1.0f, r * 0.11f);
+    dl->AddCircle(c, ringR, Alpha(fg, 0.45f), 28, stroke);
+    // 3 evenly spaced network nodes on the outer ring (-90, 30, 150 degrees).
+    const float nodeR = (std::max)(1.2f, r * 0.14f);
+    constexpr float kAngles[3] = { -1.5707963f, 0.5235988f, 2.6179939f };
+    for (float a : kAngles) {
+        const ImVec2 np(c.x + std::cos(a) * ringR, c.y + std::sin(a) * ringR);
+        dl->AddCircleFilled(np, nodeR, fg, 12);
+    }
+    // Crisp geometric "RF" monogram centered inside the ring.
+    const float lw = (std::max)(1.1f, r * 0.14f);
+    const float top = c.y - r * 0.32f;
+    const float bot = c.y + r * 0.34f;
+    const float mid = c.y + r * 0.02f;
+    // 'R'
+    const float rL = c.x - r * 0.42f;
+    const float rR = c.x - r * 0.08f;
+    dl->AddLine(ImVec2(rL, top), ImVec2(rL, bot), fg, lw);
+    dl->AddLine(ImVec2(rL, top), ImVec2(rR - r * 0.04f, top), fg, lw);
+    dl->AddLine(ImVec2(rR - r * 0.04f, top), ImVec2(rR, (top + mid) * 0.5f), fg, lw);
+    dl->AddLine(ImVec2(rR, (top + mid) * 0.5f), ImVec2(rR - r * 0.04f, mid), fg, lw);
+    dl->AddLine(ImVec2(rL, mid), ImVec2(rR - r * 0.04f, mid), fg, lw);
+    dl->AddLine(ImVec2(rL + r * 0.16f, mid), ImVec2(rR + r * 0.01f, bot), fg, lw);
+    // 'F'
+    const float fL = c.x + r * 0.10f;
+    const float fR = c.x + r * 0.42f;
+    dl->AddLine(ImVec2(fL, top), ImVec2(fL, bot), fg, lw);
+    dl->AddLine(ImVec2(fL, top), ImVec2(fR, top), fg, lw);
+    dl->AddLine(ImVec2(fL, mid), ImVec2(fR - r * 0.06f, mid), fg, lw);
+}
+
 static void DrawSteamBadge(ImDrawList* dl, ImVec2 c, float r) {
     const float br = (std::max)(r * 0.36f, S(7));
     const ImVec2 bc(c.x + r * 0.72f, c.y + r * 0.72f);

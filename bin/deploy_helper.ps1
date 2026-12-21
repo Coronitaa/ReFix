@@ -139,8 +139,8 @@ if ($ExeDir)    { $ExeDir    = $ExeDir.Trim().Trim('"').TrimEnd('\').TrimEnd('/'
 if (-not $ExeDir) { $ExeDir  = $TargetDir }
 
 # ReFix products, each with its own binaries:
-#   bin\lan\          ReFix Mixed (LAN + Online): the LAN emulator (no Steam client needed) with optional Steam online services
-#   bin\lan_offline\  ReFix LAN (No Steam): latest LAN emulator + overlay + protocols + Cloud Sync, zero Steam Online Services
+#   bin\lan\          ReFix Mixed (LAN + Online): the LAN emulator (no Steam client needed) with optional ReFix Online
+#   bin\lan_offline\  ReFix LAN (No ReFix Online): latest LAN emulator + overlay + protocols + Cloud Sync, zero online helpers
 #   bin\online\       ReFix Online Legacy: steam_api64.dll / winmm.dll / EOSSDK / x86\steam_api.dll via the Steam client
 # No fallback to bin\ itself: deploying one product's DLL for the other would silently break the game.
 # ReFix LAN deploys from its own folder (bin\lan_offline), keeps InternetAccess = allow, and omits Steam online helpers.
@@ -407,6 +407,9 @@ function Generate-UNAE-ReFixIni {
     # here ("heal"), which also reverted a deliberate passthrough setup
     # without any notice. Warn clearly instead, so a stale value left by an
     # old deploy is visible and can be changed deliberately in ReFix.ini.
+    # Mode=official (ReFix Online) is likewise kept as-is, with
+    # DeviceIdAuth defaulting to false: official mode uses no ReFix-owned
+    # EOS credentials / DeviceId auth.
     $eosModeExplicit = $existing.ContainsKey("EOS/Mode") -and $existing["EOS/Mode"] -ne ""
     if ($isLanOrMixed -and $eosModeExplicit -and $eosMode -eq "passthrough") {
         Write-Host "  [WARNING] Keeping explicit [EOS] Mode=passthrough from existing ReFix.ini in $($P.OnlineMode) mode; EOS auth may fail there. Set Mode=emulated under [EOS] in ReFix.ini if passthrough was not deliberate." -ForegroundColor Yellow
@@ -414,8 +417,31 @@ function Generate-UNAE-ReFixIni {
     $eosAuthDefault = if ($eosMode -eq "passthrough") { "true" } else { "false" }
     $eosAuth       = & $Pick "EOS" "DeviceIdAuth" $eosAuthDefault
     $eosAuthExplicit = $existing.ContainsKey("EOS/DeviceIdAuth") -and $existing["EOS/DeviceIdAuth"] -ne ""
-    if ($isLanOrMixed -and $eosMode -eq "emulated" -and $eosAuthExplicit -and $eosAuth -eq "true") {
-        Write-Host "  [WARNING] Keeping explicit [EOS] DeviceIdAuth=true from existing ReFix.ini with Mode=emulated in $($P.OnlineMode) mode; EOS auth may fail there. Set DeviceIdAuth=false under [EOS] in ReFix.ini if true was not deliberate." -ForegroundColor Yellow
+    if ((($isLanOrMixed -and $eosMode -eq "emulated") -or $eosMode -eq "official") -and $eosAuthExplicit -and $eosAuth -eq "true") {
+        Write-Host "  [WARNING] Keeping explicit [EOS] DeviceIdAuth=true from existing ReFix.ini with Mode=$eosMode in $($P.OnlineMode) mode; EOS auth may fail there. Set DeviceIdAuth=false under [EOS] in ReFix.ini if true was not deliberate." -ForegroundColor Yellow
+    }
+    # Preserve explicit EOS toggles already in ReFix.ini (e.g. written by
+    # the overlay settings) instead of dropping them on re-deploy.
+    $eosEmbedSteamId = & $Pick "EOS" "EmbedSteamIdInIdToken" ""
+    $eosFallbackAc   = & $Pick "EOS" "FallbackAntiCheatClient" ""
+    $eosExtraLines = ""
+    if ($eosEmbedSteamId -ne "") { $eosExtraLines += "`r`nEmbedSteamIdInIdToken = $eosEmbedSteamId" }
+    if ($eosFallbackAc -ne "")   { $eosExtraLines += "`r`nFallbackAntiCheatClient = $eosFallbackAc" }
+    $msStoreMode = & $Pick "MicrosoftStore" "Mode" ""
+    $msStoreSection = ""
+    if ($msStoreMode -ne "") {
+        $msStoreSection = "`r`n[MicrosoftStore]`r`nMode = $msStoreMode`r`n"
+    }
+    # BYO EOS tunnel: preserve only the non-secret [EosTunnel] keys.
+    # ClientSecret is never read from or written to ReFix.ini here.
+    $eosTunnelLines = @()
+    foreach ($tk in @("TunnelMode", "ProductId", "SandboxId", "DeploymentId", "ClientId", "SdkPath", "RoomCode")) {
+        $tv = & $Pick "EosTunnel" $tk ""
+        if ($tv -ne "") { $eosTunnelLines += "$tk = $tv" }
+    }
+    $eosTunnelSection = ""
+    if ($eosTunnelLines.Count -gt 0) {
+        $eosTunnelSection = "`r`n[EosTunnel]`r`n" + ($eosTunnelLines -join "`r`n") + "`r`n"
     }
     # ReFix decides the Photon backend: a detected Photon stack (PUN2/Realtime/Voice/Fusion) in a
     # no-third-party mode uses the local emulator (ReFixCloud over Steam P2P); otherwise real Photon.
@@ -714,8 +740,8 @@ LocalSave = saves
 [EOS]
 Mode = $eosMode
 DeviceIdAuth = $eosAuth
-UnlockDLCs = $bypassVal
-
+UnlockDLCs = $bypassVal$eosExtraLines
+$msStoreSection$eosTunnelSection
 [Mods]
 Enabled = $modsEnabled
 DevMode = $modsDevMode
@@ -1032,7 +1058,7 @@ if (-not $script:hasRealSteamDll) {
 # Detect if game is 32-bit (x86) before adding ExeDir fallback.
 $isX86Game = $null
 $gameExesInDir = Get-ChildItem -LiteralPath $ExeDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notlike "*UnityCrashHandler*" -and $_.Name -notlike "*crashpad*" -and $_.Name -notlike "*EOSBootstrapper*" -and $_.Name -notlike "*gamelaunchhelper*" }
+    Where-Object { $_.Name -notlike "*UnityCrashHandler*" -and $_.Name -notlike "*crashpad*" -and $_.Name -notlike "*EOSBootstrapper*" -and $_.Name -notlike "*gamelaunchhelper*" -and $_.Name -notlike "*refix_steamhost*" -and $_.Name -notlike "*refix_eoshost*" }
 
 $candidateExes = @()
 $mainExe = $gameExesInDir | Where-Object { $_.Name -like "*$GameName*" } | Select-Object -First 1
@@ -1442,10 +1468,9 @@ switch ($OnlineMode) {
                 Copy-Item -LiteralPath $proxyPath -Destination $steamPath -Force -ErrorAction Stop
                 if (-not (Test-Path -LiteralPath $steamPath)) { throw "Target file not created: $steamPath" }
                 Write-Host "  [OK] Deployed ReFix proxy steam_api64.dll to $dir" -ForegroundColor Green
-                # Steam online services (optional, switched on from the overlay; ReFix Online + LAN only, so only when
-                # the product ships the helper process that talks to Steam). Valve's genuine DLL goes under its own
-                # name, loaded only when the player turns them on: never *_valve / *_original, so Uninstall never
-                # takes it for the game's DLL.
+                # ReFix Online helpers (optional, switched on from the overlay; ReFix Mixed only).
+                # Valve's genuine DLL goes under its own name, loaded only when Steam Bridge is active:
+                # never *_valve / *_original, so Uninstall never takes it for the game's DLL.
                 $hostSrc = Join-Path $ProductBinDir "refix_steamhost64.exe"
                 $linkSrc = Join-Path $BinDir "valve\steam_api64.dll"
                 if ($lanProduct -eq "lan" -and (Test-Path -LiteralPath $hostSrc) -and (Test-Path -LiteralPath $linkSrc)) {
@@ -1456,6 +1481,14 @@ switch ($OnlineMode) {
                         $stalePath = Join-Path $dir $staleSteam
                         if (Test-Path -LiteralPath $stalePath) { Remove-Item -LiteralPath $stalePath -Force -ErrorAction SilentlyContinue }
                     }
+                }
+                # BYO EOS tunnel helper does NOT depend on Valve's DLL; deploy in Mixed mode whenever built.
+                $eosHostSrc = Join-Path $ProductBinDir "refix_eoshost64.exe"
+                if ($lanProduct -eq "lan" -and (Test-Path -LiteralPath $eosHostSrc)) {
+                    Copy-Item -LiteralPath $eosHostSrc -Destination (Join-Path $dir "refix_eoshost64.exe") -Force -ErrorAction SilentlyContinue
+                } else {
+                    $staleEosHost = Join-Path $dir "refix_eoshost64.exe"
+                    if (Test-Path -LiteralPath $staleEosHost) { Remove-Item -LiteralPath $staleEosHost -Force -ErrorAction SilentlyContinue }
                 }
                 # Photon Fusion Shared-mode server (ReFix\FusionShared), which the LAN emulator starts next to the game.
                 # Available for both ReFix Mixed (lan) and ReFix LAN (lan_offline).
@@ -1515,8 +1548,13 @@ switch ($OnlineMode) {
                             if (Test-Path -LiteralPath $linkSrc32) {
                                 Copy-Item -LiteralPath $linkSrc32 -Destination (Join-Path $dir32 "refix_steamlink.dll") -Force -ErrorAction SilentlyContinue
                             }
+                            $eosHostSrc32 = Join-Path $ProductBinDir "x86\refix_eoshost64.exe"
+                            if (-not (Test-Path -LiteralPath $eosHostSrc32)) { $eosHostSrc32 = Join-Path $ProductBinDir "refix_eoshost64.exe" }
+                            if (Test-Path -LiteralPath $eosHostSrc32) {
+                                Copy-Item -LiteralPath $eosHostSrc32 -Destination (Join-Path $dir32 "refix_eoshost64.exe") -Force -ErrorAction SilentlyContinue
+                            }
                         } else {
-                            foreach ($staleSteam32 in @("refix_steamlink.dll", "refix_steamhost.exe")) {
+                            foreach ($staleSteam32 in @("refix_steamlink.dll", "refix_steamhost.exe", "refix_eoshost.exe", "refix_eoshost64.exe")) {
                                 $stalePath32 = Join-Path $dir32 $staleSteam32
                                 if (Test-Path -LiteralPath $stalePath32) { Remove-Item -LiteralPath $stalePath32 -Force -ErrorAction SilentlyContinue }
                             }
@@ -1824,7 +1862,7 @@ unlock_all=$unlockAllDlcStr
     $fwHelperBat = Join-Path $refixFwDir "Configure_LAN_Firewall.bat"
     $fwGameExe = ""
     $exeLeafCandidate = Get-ChildItem -Path $ExeDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|F10\.exe|EOSBootstrapper|gamelaunchhelper)" } |
+        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|F10\.exe|EOSBootstrapper|gamelaunchhelper|refix_steamhost|refix_eoshost)" } |
         Sort-Object Length -Descending | Select-Object -First 1
     if ($exeLeafCandidate) { $fwGameExe = $exeLeafCandidate.FullName }
     $fwBatLines = @(

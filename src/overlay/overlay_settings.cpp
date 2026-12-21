@@ -9,12 +9,19 @@
 #include "overlay_sound_wav.h"
 #include "overlay_text.h"
 #include "profile_store.h"
+#include "../pe_export_probe.h"
 
 #include <windows.h>
+#include <wincrypt.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <fstream>
 #include <mutex>
 #include <string>
+#include <vector>
+
+#pragma comment(lib, "crypt32.lib")
 
 namespace refix::overlay::settings {
 namespace {
@@ -554,6 +561,363 @@ void SetPreferredNetworkAdapter(const std::string& adapter) {
     const std::wstring wval = FromUtf8(adapter);
     WritePrivateProfileStringW(L"Network", L"PreferredAdapter", wval.empty() ? nullptr : wval.c_str(), Ini().c_str());
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, Ini().c_str());
+}
+
+namespace {
+
+constexpr char kEosTunnelEntropy[] = "ReFix.EosTunnel.v1";
+
+bool FileExistsA(const std::string& path) {
+    if (path.empty()) return false;
+    DWORD attr = GetFileAttributesA(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::string ExeDirA() {
+    char buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return ".\\";
+    std::string s(buf, n);
+    size_t pos = s.find_last_of("\\/");
+    return (pos != std::string::npos) ? s.substr(0, pos + 1) : ".\\";
+}
+
+std::string DllDirA() {
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&DllDirA, &hm) && hm) {
+        char buf[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameA(hm, buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::string s(buf, n);
+            size_t pos = s.find_last_of("\\/");
+            if (pos != std::string::npos) return s.substr(0, pos + 1);
+        }
+    }
+    return ExeDirA();
+}
+
+std::string ReadIniStrA(const std::string& path, const char* sec, const char* key, const char* def = "") {
+    char buf[1024] = {};
+    GetPrivateProfileStringA(sec, key, def, buf, sizeof(buf), path.c_str());
+    return std::string(buf);
+}
+
+std::string ReadIniStrWAsUtf8(const std::wstring& path, const wchar_t* sec, const wchar_t* key, const wchar_t* def = L"") {
+    wchar_t buf[1024] = {};
+    GetPrivateProfileStringW(sec, key, def, buf, 1024, path.c_str());
+    return ToUtf8(buf);
+}
+
+std::wstring EosSecretFile() {
+    return profiles::RootDir() + L"\\Cloud\\eos_tunnel.bin";
+}
+
+std::vector<std::string> BuildEosSdkCandidates(const std::string& explicitPath) {
+    std::vector<std::string> list;
+    if (!explicitPath.empty()) list.push_back(explicitPath);
+
+    const std::string exeDir = ExeDirA();
+    const std::string dllDir = DllDirA();
+    list.push_back(dllDir + "EOSSDK_original.dll");
+    list.push_back(dllDir + "EOSSDK-Win64-Shipping_original.dll");
+    list.push_back(exeDir + "EOSSDK_original.dll");
+    list.push_back(exeDir + "EOSSDK-Win64-Shipping_original.dll");
+    list.push_back(exeDir + "RedpointEOS\\EOSSDK_original.dll");
+    list.push_back(exeDir + "RedpointEOS\\EOSSDK-Win64-Shipping.dll");
+    list.push_back(dllDir + "RedpointEOS\\EOSSDK_original.dll");
+    list.push_back(dllDir + "RedpointEOS\\EOSSDK-Win64-Shipping.dll");
+
+    // Unity Plugins\x86_64 layout relative to executable
+    std::string up = exeDir;
+    for (int i = 0; i < 3; ++i) {
+        list.push_back(up + "EOSSDK_original.dll");
+        list.push_back(up + "EOSSDK-Win64-Shipping_original.dll");
+        up += "..\\";
+    }
+
+    char appdata[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("APPDATA", appdata, MAX_PATH) > 0) {
+        list.push_back(std::string(appdata) + "\\ReFix\\EOSSDK-Win64-Shipping.dll");
+        list.push_back(std::string(appdata) + "\\ReFix\\EOSSDK_original.dll");
+    }
+    return list;
+}
+
+bool HasAnyFileInHierarchy(const std::string& baseDir, std::initializer_list<const char*> names) {
+    std::string dir = baseDir;
+    for (int depth = 0; depth < 4; ++depth) {
+        for (const char* name : names) {
+            if (FileExistsA(dir + name)) return true;
+        }
+        dir += "..\\";
+    }
+    return false;
+}
+
+} // namespace
+
+bool ProtectSecretDpapi(const std::string& plaintext, std::string& outBlob) {
+    outBlob.clear();
+    if (plaintext.empty()) return true;
+    DATA_BLOB in = { (DWORD)plaintext.size(), (BYTE*)const_cast<char*>(plaintext.data()) };
+    DATA_BLOB ent = { sizeof(kEosTunnelEntropy) - 1, (BYTE*)const_cast<char*>(kEosTunnelEntropy) };
+    DATA_BLOB out = {};
+    if (!CryptProtectData(&in, L"ReFix.EosTunnel", &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        return false;
+    }
+    outBlob.assign(reinterpret_cast<const char*>(out.pbData), out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return true;
+}
+
+bool UnprotectSecretDpapi(const std::string& blob, std::string& outPlaintext) {
+    outPlaintext.clear();
+    if (blob.empty()) return false;
+    DATA_BLOB in = { (DWORD)blob.size(), (BYTE*)const_cast<char*>(blob.data()) };
+    DATA_BLOB ent = { sizeof(kEosTunnelEntropy) - 1, (BYTE*)const_cast<char*>(kEosTunnelEntropy) };
+    DATA_BLOB out = {};
+    if (!CryptUnprotectData(&in, nullptr, &ent, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        return false;
+    }
+    outPlaintext.assign(reinterpret_cast<const char*>(out.pbData), out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return !outPlaintext.empty();
+}
+
+std::string NormalizeCrossplayKey(const std::string& gameName) {
+    std::string out;
+    out.reserve(gameName.size());
+    for (unsigned char c : gameName) {
+        if (std::isalnum(c)) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    // Ignore generic placeholder names to avoid colliding unrelated games.
+    if (out == "game" || out == "defaultgame" || out == "runtimeclient" || out == "client" || out == "shipping") {
+        return "";
+    }
+    return out;
+}
+
+const PlatformCapabilities& DetectPlatforms() {
+    static const PlatformCapabilities s_caps = [] {
+        PlatformCapabilities c;
+        const std::string exeDir = ExeDirA();
+        const std::string dllDir = DllDirA();
+
+        c.hasSteam = (GetModuleHandleA("steam_api64.dll") != nullptr) ||
+                     (GetModuleHandleA("steam_api.dll") != nullptr) ||
+                     HasAnyFileInHierarchy(exeDir, { "steam_api64.dll", "steam_api.dll", "steam_api64_o.dll", "steam_api_o.dll" }) ||
+                     FileExistsA(dllDir + "steam_api64.dll") ||
+                     FileExistsA(dllDir + "steam_api.dll");
+
+        c.hasEos = (GetModuleHandleA("EOSSDK-Win64-Shipping.dll") != nullptr) ||
+                   (GetModuleHandleA("EOSSDK-Win32-Shipping.dll") != nullptr) ||
+                   (GetModuleHandleA("RedboneEOS.dll") != nullptr) ||
+                   HasAnyFileInHierarchy(exeDir, {
+                       "EOSSDK-Win64-Shipping.dll",
+                       "EOSSDK-Win32-Shipping.dll",
+                       "EOSSDK_original.dll",
+                       "EOSSDK-Win64-Shipping_original.dll",
+                       "RedpointEOS\\EOSSDK-Win64-Shipping.dll",
+                       "RedpointEOS\\EOSSDK_original.dll"
+                   }) ||
+                   FileExistsA(dllDir + "EOSSDK-Win64-Shipping.dll") ||
+                   FileExistsA(dllDir + "EOSSDK_original.dll");
+
+        for (const std::string& cand : BuildEosSdkCandidates("")) {
+            if (FileExistsA(cand) && pe::IsGenuineEosSdkA(cand.c_str())) {
+                c.hasGenuineEosSdk = true;
+                c.detectedEosSdkPath = cand;
+                c.hasEos = true;
+                break;
+            }
+        }
+
+        c.hasMicrosoftStore = (GetModuleHandleA("XGamingRuntimeThunks.dll") != nullptr) ||
+                              (GetModuleHandleA("XGamingRuntime.dll") != nullptr) ||
+                              (GetModuleHandleA("XGameRuntime.dll") != nullptr) ||
+                              (GetModuleHandleA("xgameruntime.dll") != nullptr) ||
+                              HasAnyFileInHierarchy(exeDir, {
+                                  "XGamingRuntimeThunks.dll",
+                                  "XGamingRuntime.dll",
+                                  "XGameRuntime.dll",
+                                  "XGameRuntime_o.dll",
+                                  "xstore_unlocker.ini",
+                                  "MicrosoftGame.Config",
+                                  "appxmanifest.xml"
+                              }) ||
+                              FileExistsA(dllDir + "XGameRuntime_o.dll");
+        return c;
+    }();
+    return s_caps;
+}
+
+EosSettings GetEosSettings() {
+    EosSettings s;
+    const std::string ini = FindReFixIni();
+    std::string mode = ReadIniStrA(ini, "EOS", "Mode", "emulated");
+    for (char& ch : mode) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (mode == "official") {
+        s.mode = EosEmulationMode::Official;
+    } else if (mode == "passthrough" || mode == "auto") {
+        s.mode = (mode == "passthrough") ? EosEmulationMode::PassthroughDeviceId : EosEmulationMode::Emulated;
+    } else {
+        s.mode = EosEmulationMode::Emulated;
+    }
+    auto readBoolA = [&](const char* key, bool def) {
+        std::string v = ReadIniStrA(ini, "EOS", key, "");
+        if (v.empty()) return def;
+        return _stricmp(v.c_str(), "true") == 0 || v == "1" || _stricmp(v.c_str(), "yes") == 0 || _stricmp(v.c_str(), "on") == 0;
+    };
+    s.embedSteamIdInIdToken = readBoolA("EmbedSteamIdInIdToken", true);
+    s.fallbackAntiCheatClient = readBoolA("FallbackAntiCheatClient", false);
+    return s;
+}
+
+void SetEosSettings(const EosSettings& s) {
+    const std::string ini = FindReFixIni();
+    if (s.mode == EosEmulationMode::Official) {
+        WritePrivateProfileStringA("EOS", "Mode", "official", ini.c_str());
+        WritePrivateProfileStringA("EOS", "DeviceIdAuth", "false", ini.c_str());
+        WritePrivateProfileStringA("EOS", "EmbedSteamIdInIdToken", "false", ini.c_str());
+        WritePrivateProfileStringA("EOS", "FallbackAntiCheatClient", "false", ini.c_str());
+        WritePrivateProfileStringA("P2P", "FastCloudFail", "false", ini.c_str());
+        WritePrivateProfileStringA("Network", "InternetAccess", "allow", ini.c_str());
+    } else if (s.mode == EosEmulationMode::PassthroughDeviceId) {
+        WritePrivateProfileStringA("EOS", "Mode", "passthrough", ini.c_str());
+        WritePrivateProfileStringA("EOS", "DeviceIdAuth", "true", ini.c_str());
+        WritePrivateProfileStringA("EOS", "EmbedSteamIdInIdToken", s.embedSteamIdInIdToken ? "true" : "false", ini.c_str());
+        WritePrivateProfileStringA("EOS", "FallbackAntiCheatClient", s.fallbackAntiCheatClient ? "true" : "false", ini.c_str());
+        WritePrivateProfileStringA("P2P", "FastCloudFail", "false", ini.c_str());
+        WritePrivateProfileStringA("Network", "InternetAccess", "allow", ini.c_str());
+    } else {
+        WritePrivateProfileStringA("EOS", "Mode", "emulated", ini.c_str());
+        WritePrivateProfileStringA("EOS", "DeviceIdAuth", "false", ini.c_str());
+        WritePrivateProfileStringA("EOS", "EmbedSteamIdInIdToken", s.embedSteamIdInIdToken ? "true" : "false", ini.c_str());
+        WritePrivateProfileStringA("EOS", "FallbackAntiCheatClient", s.fallbackAntiCheatClient ? "true" : "false", ini.c_str());
+    }
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini.c_str());
+}
+
+MsStoreMode GetMsStoreMode() {
+    const std::string ini = FindReFixIni();
+    std::string mode = ReadIniStrA(ini, "MicrosoftStore", "Mode", "emulated");
+    return (_stricmp(mode.c_str(), "official") == 0) ? MsStoreMode::Official : MsStoreMode::Emulated;
+}
+
+void SetMsStoreMode(MsStoreMode mode) {
+    const std::string ini = FindReFixIni();
+    WritePrivateProfileStringA("MicrosoftStore", "Mode", mode == MsStoreMode::Official ? "official" : "emulated", ini.c_str());
+    WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini.c_str());
+}
+
+EosTunnelConfig GetEosTunnelConfig() {
+    EosTunnelConfig cfg;
+    const std::wstring pIni = Ini();
+    const int tm = ReadInt(pIni, L"EosTunnel", L"TunnelMode", (int)OnlineTunnelMode::Steam);
+    if (tm >= (int)OnlineTunnelMode::Steam && tm <= (int)OnlineTunnelMode::Both) {
+        cfg.tunnelMode = static_cast<OnlineTunnelMode>(tm);
+    }
+    cfg.productId = ReadIniStrWAsUtf8(pIni, L"EosTunnel", L"ProductId");
+    cfg.sandboxId = ReadIniStrWAsUtf8(pIni, L"EosTunnel", L"SandboxId");
+    cfg.deploymentId = ReadIniStrWAsUtf8(pIni, L"EosTunnel", L"DeploymentId");
+    cfg.clientId = ReadIniStrWAsUtf8(pIni, L"EosTunnel", L"ClientId");
+    cfg.sdkPath = ReadIniStrWAsUtf8(pIni, L"EosTunnel", L"SdkPath");
+    cfg.roomCode = ReadIniStrWAsUtf8(pIni, L"EosTunnel", L"RoomCode");
+
+    // Load DPAPI-protected ClientSecret from %APPDATA%\ReFix\Cloud\eos_tunnel.bin
+    {
+        std::ifstream f(EosSecretFile(), std::ios::binary);
+        if (f) {
+            std::string blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            UnprotectSecretDpapi(blob, cfg.clientSecret);
+        }
+    }
+
+    // Optional manual per-game override from ReFix.ini (read-only; UI never writes secrets there).
+    const std::string gIni = FindReFixIni();
+    auto ov = [&](std::string& dst, const char* key) {
+        std::string v = ReadIniStrA(gIni, "EosTunnel", key, "");
+        if (!v.empty()) dst = v;
+    };
+    ov(cfg.productId, "ProductId");
+    ov(cfg.sandboxId, "SandboxId");
+    ov(cfg.deploymentId, "DeploymentId");
+    ov(cfg.clientId, "ClientId");
+    ov(cfg.clientSecret, "ClientSecret");
+    ov(cfg.sdkPath, "SdkPath");
+    ov(cfg.roomCode, "RoomCode");
+    std::string gMode = ReadIniStrA(gIni, "EosTunnel", "TunnelMode", "");
+    if (!gMode.empty()) {
+        if (_stricmp(gMode.c_str(), "eos") == 0 || _stricmp(gMode.c_str(), "eosbyo") == 0) cfg.tunnelMode = OnlineTunnelMode::EosByo;
+        else if (_stricmp(gMode.c_str(), "both") == 0 || _stricmp(gMode.c_str(), "hybrid") == 0) cfg.tunnelMode = OnlineTunnelMode::Both;
+        else if (_stricmp(gMode.c_str(), "steam") == 0) cfg.tunnelMode = OnlineTunnelMode::Steam;
+    }
+    return cfg;
+}
+
+namespace {
+std::atomic<bool> g_hasEosTunnelCache{ false };
+std::atomic<bool> g_hasEosTunnelValid{ false };
+std::atomic<ULONGLONG> g_hasEosTunnelTick{ 0 };
+} // namespace
+
+void SetEosTunnelConfig(const EosTunnelConfig& cfg) {
+    g_hasEosTunnelValid.store(false, std::memory_order_release);
+    CreateDirectoryW(profiles::RootDir().c_str(), nullptr);
+    const std::wstring pIni = Ini();
+    WritePrivateProfileStringW(L"EosTunnel", L"TunnelMode", std::to_wstring((int)cfg.tunnelMode).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(L"EosTunnel", L"ProductId", FromUtf8(cfg.productId).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(L"EosTunnel", L"SandboxId", FromUtf8(cfg.sandboxId).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(L"EosTunnel", L"DeploymentId", FromUtf8(cfg.deploymentId).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(L"EosTunnel", L"ClientId", FromUtf8(cfg.clientId).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(L"EosTunnel", L"SdkPath", FromUtf8(cfg.sdkPath).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(L"EosTunnel", L"RoomCode", FromUtf8(cfg.roomCode).c_str(), pIni.c_str());
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, pIni.c_str());
+
+    const std::wstring cloudDir = profiles::RootDir() + L"\\Cloud";
+    CreateDirectoryW(cloudDir.c_str(), nullptr);
+    if (cfg.clientSecret.empty()) {
+        DeleteFileW(EosSecretFile().c_str());
+    } else {
+        std::string blob;
+        if (ProtectSecretDpapi(cfg.clientSecret, blob)) {
+            std::ofstream f(EosSecretFile(), std::ios::binary | std::ios::trunc);
+            if (f) f.write(blob.data(), (std::streamsize)blob.size());
+        }
+    }
+}
+
+std::string ResolveEosTunnelSdkPath(const EosTunnelConfig& cfg) {
+    for (const std::string& cand : BuildEosSdkCandidates(cfg.sdkPath)) {
+        if (FileExistsA(cand) && pe::IsGenuineEosSdkA(cand.c_str())) {
+            return cand;
+        }
+    }
+    return "";
+}
+
+bool HasConfiguredEosTunnel() {
+    const ULONGLONG now = GetTickCount64();
+    if (g_hasEosTunnelValid.load(std::memory_order_acquire) &&
+        (now - g_hasEosTunnelTick.load(std::memory_order_acquire)) < 3000) {
+        return g_hasEosTunnelCache.load(std::memory_order_acquire);
+    }
+    EosTunnelConfig cfg = GetEosTunnelConfig();
+    bool ok = cfg.tunnelMode != OnlineTunnelMode::Steam &&
+              !cfg.productId.empty() && !cfg.sandboxId.empty() &&
+              !cfg.deploymentId.empty() && !cfg.clientId.empty() &&
+              !cfg.clientSecret.empty() &&
+              !ResolveEosTunnelSdkPath(cfg).empty();
+    if (!cfg.clientSecret.empty()) SecureZeroMemory(cfg.clientSecret.data(), cfg.clientSecret.size());
+    g_hasEosTunnelCache.store(ok, std::memory_order_release);
+    g_hasEosTunnelTick.store(now, std::memory_order_release);
+    g_hasEosTunnelValid.store(true, std::memory_order_release);
+    return ok;
 }
 
 } // namespace refix::overlay::settings

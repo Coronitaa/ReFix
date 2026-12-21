@@ -40,6 +40,7 @@ struct Invite {
     uint32_t appId = 0;
     uint64_t lobbyId = 0;
     std::string connect;
+    std::string gameName;
 };
 
 bool Start();

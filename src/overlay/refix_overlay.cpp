@@ -105,7 +105,13 @@ void LoadConfig(const std::string& iniPath) {
     g_cfg.blockNvidiaReflex = settings::BlockReflexEarly(read("BlockNvidiaReflex", true));
     sound::SetEnabled(g_cfg.sounds);
     if (!g_cfg.sounds) sound::ForceOff();   // [Overlay] Sounds = false silences every cue, whatever the settings say
-    GetPrivateProfileStringA("Steam", "OnlineServices", "auto", g_cfg.steamOnline, sizeof(g_cfg.steamOnline), iniPath.c_str());
+    char onlineBuf[16] = {};
+    GetPrivateProfileStringA("Online", "ReFixOnline", "", onlineBuf, sizeof(onlineBuf), iniPath.c_str());
+    if (onlineBuf[0]) {
+        strncpy_s(g_cfg.steamOnline, sizeof(g_cfg.steamOnline), onlineBuf, _TRUNCATE);
+    } else {
+        GetPrivateProfileStringA("Steam", "OnlineServices", "auto", g_cfg.steamOnline, sizeof(g_cfg.steamOnline), iniPath.c_str());
+    }
 }
 
 // Steam online services: the player's switch in the overlay wins; else ReFix.ini; "auto" turns them on only
@@ -262,6 +268,10 @@ void StartSteamLinkWithBridge(uint32_t appId, bool blockSteamOverlay) {
         ReFixLog("[Overlay] Secondary instance detected on PC; keeping Spacewar (480) only");
     }
     refix::steamlink::SetLocalGame(appId);
+    const std::string defaultName = ToUtf8(profiles::DefaultGameName());
+    if (!defaultName.empty()) {
+        refix::steamlink::SetCrossplayBucket(refix::overlay::settings::NormalizeCrossplayKey(defaultName));
+    }
     refix::steamlink::SetSteamOverlay(!blockSteamOverlay);
     refix::steamlink::Enable();
 #else
@@ -304,7 +314,8 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
         }
     };
     const bool steamInstalled = refix::steamlink::SteamInstalled();
-    if (!session && ReFixIsWine() && WantSteamOnline(true)) {
+    const bool hasEosTunnel = refix::overlay::settings::HasConfiguredEosTunnel();
+    if (!session && steamInstalled && ReFixIsWine() && WantSteamOnline(true)) {
         // Proton's prefix can report a different account than the native Steam session.
         refix::steamlink::LicenseProbe probe;
         if (refix::steamlink::ProbeLicensesSync(appId, 0, probe) &&
@@ -342,26 +353,27 @@ bool ResolveIdentity(uint32_t appId, const std::string& iniPath, Identity& out) 
             }
         }
     }
-    if (steamInstalled || (ReFixIsWine() && session)) {
+    if (steamInstalled || hasEosTunnel || (ReFixIsWine() && session)) {
         std::optional<Profile> signedIn;
-        // Only the IPC-verified account is eligible for automatic import under Wine.
-        if (!ReFixIsWine()) {
-            for (const SteamSession& acc : profiles::ReadSteamAccounts()) {
-                auto imported = ImportSteamAccount(acc, all);
-                if (session && acc.steamId == session->steamId) signedIn = std::move(imported);
+        if (steamInstalled || (ReFixIsWine() && session)) {
+            // Only the IPC-verified account is eligible for automatic import under Wine.
+            if (!ReFixIsWine()) {
+                for (const SteamSession& acc : profiles::ReadSteamAccounts()) {
+                    auto imported = ImportSteamAccount(acc, all);
+                    if (session && acc.steamId == session->steamId) signedIn = std::move(imported);
+                }
             }
+            if (session && !signedIn) signedIn = ImportSteamAccount(*session, all);
         }
-        if (session && !signedIn) signedIn = ImportSteamAccount(*session, all);
-        if (WantSteamOnline(session.has_value())) {
+        if (WantSteamOnline(session.has_value() || hasEosTunnel)) {
             steamProfile = signedIn;
             enableSteamLink = true;
         }
-        // Issue #42: say why Mixed stayed on LAN, so a log settles it.
-        ReFixLog("[SteamLink] Online services %s (overlay choice=%d, ini OnlineServices=%s, Steam signed in=%s)",
+        ReFixLog("[ReFixOnline] Online services %s (overlay choice=%d, ini=%s, Steam signed in=%s, BYO EOS=%s)",
                  enableSteamLink ? "ON" : "OFF (LAN only)", static_cast<int>(settings::SteamOnlineChoice()),
-                 g_cfg.steamOnline, session ? "yes" : "no");
+                 g_cfg.steamOnline, session ? "yes" : "no", hasEosTunnel ? "yes" : "no");
     } else {
-        ReFixLog("[SteamLink] Steam is not installed: online services OFF (LAN only)");
+        ReFixLog("[ReFixOnline] No Steam or BYO EOS tunnel configured: LAN only");
     }
 #endif
     const std::vector<Profile> mine = profiles::ForGame(all, game);

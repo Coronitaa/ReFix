@@ -10,6 +10,7 @@
 #include <tlhelp32.h>
 #include "steam_link.h"
 #include "steam_host_proto.h"
+#include "eos_tunnel.h"
 #include "../mods/mod_host.h"
 #include "../refix_wine.h"
 #include "../overlay/overlay_settings.h"
@@ -112,17 +113,50 @@ HANDLE g_thread = nullptr;                         // link thread, guarded by g_
 std::mutex g_enableMu;
 std::vector<std::pair<Sink, void*>> g_sinks;       // guarded by g_sinkMu
 std::vector<Friend> g_friendList;
-std::unordered_map<uint64_t, uint32_t> g_ipOf;     // SteamID -> virtual IP
+std::unordered_map<uint64_t, uint32_t> g_ipOf;     // SteamID -> virtual IP (198.18.0.x)
 std::unordered_map<uint32_t, uint64_t> g_idOf;     // virtual IP -> SteamID
-uint32_t g_nextHost = 1;
-struct Relay { uint64_t gateway; uint32_t lanIp; };
-std::unordered_map<uint32_t, Relay> g_relayOf;     // virtual IP -> LAN player behind a friend
-std::map<std::pair<uint64_t, uint32_t>, uint32_t> g_relayIp;
-std::unordered_map<uint64_t, std::pair<uint32_t, uint16_t>> g_advertised;   // friend -> its own LAN data endpoint
+uint32_t g_nextHost = 1;                           // 0x0001..0x7FFE
+std::unordered_map<uint64_t, uint32_t> g_eosIpOf;  // EOS peerId -> virtual IP (198.18.128.x)
+std::unordered_map<uint32_t, uint64_t> g_eosIdOf;  // EOS virtual IP -> EOS peerId
+std::vector<uint64_t> g_eosPeerList;               // active remote EOS lobby peerIds
+uint32_t g_nextEosHost = 0x8001;                   // 0x8001..0xFFFE
+std::string g_crossplayBucket;                     // normalized crossplay room bucket
+struct Relay { uint64_t gateway; uint32_t lanIp; bool isEos = false; };
+std::unordered_map<uint32_t, Relay> g_relayOf;     // virtual IP -> LAN player behind a peer
+struct RelayKey {
+    bool isEos = false;
+    uint64_t gateway = 0;
+    uint32_t lanIp = 0;
+    bool operator<(const RelayKey& o) const {
+        if (isEos != o.isEos) return isEos < o.isEos;
+        if (gateway != o.gateway) return gateway < o.gateway;
+        return lanIp < o.lanIp;
+    }
+};
+std::map<RelayKey, uint32_t> g_relayIp;
+struct PeerKey {
+    bool isEos = false;
+    uint64_t id = 0;
+    bool operator<(const PeerKey& o) const {
+        if (isEos != o.isEos) return isEos < o.isEos;
+        return id < o.id;
+    }
+};
+std::map<PeerKey, std::pair<uint32_t, uint16_t>> g_advertised; // peer -> its own LAN data endpoint
 
-struct Bridge { SOCKET s; uint16_t port; };        // LAN-facing socket of one friend's socket
+struct BridgeKey {
+    bool isEos = false;
+    uint64_t peerId = 0;
+    uint16_t port = 0;
+    bool operator<(const BridgeKey& o) const {
+        if (isEos != o.isEos) return isEos < o.isEos;
+        if (peerId != o.peerId) return peerId < o.peerId;
+        return port < o.port;
+    }
+};
+struct Bridge { SOCKET s; uint16_t port; };        // LAN-facing socket of one peer's socket
 std::mutex g_bridgeMu;                             // the bridge state below
-std::map<std::pair<uint64_t, uint16_t>, Bridge> g_bridges;   // (friend, friend's port) -> socket
+std::map<BridgeKey, Bridge> g_bridges;             // (isEos, peer, peer's port) -> socket
 std::atomic<uint32_t> g_lanIp{ 0 };
 std::atomic<LanRewriter> g_rewriter{ nullptr };
 std::atomic<SocketCallback> g_sockCb{ nullptr };
@@ -153,10 +187,20 @@ std::wstring ModuleDir() {
 uint32_t VirtualIpLocked(uint64_t steamId) {
     auto it = g_ipOf.find(steamId);
     if (it != g_ipOf.end()) return it->second;
-    if (g_nextHost >= 0xFFFF) return 0;
+    if (g_nextHost >= 0x7FFEu) return 0;
     const uint32_t ip = kVirtualNet | g_nextHost++;
     g_ipOf[steamId] = ip;
     g_idOf[ip] = steamId;
+    return ip;
+}
+
+uint32_t EosVirtualIpLocked(uint64_t peerId) {
+    auto it = g_eosIpOf.find(peerId);
+    if (it != g_eosIpOf.end()) return it->second;
+    if (g_nextEosHost >= 0xFFFEu) return 0;
+    const uint32_t ip = kVirtualNet | g_nextEosHost++;
+    g_eosIpOf[peerId] = ip;
+    g_eosIdOf[ip] = peerId;
     return ip;
 }
 
@@ -199,22 +243,34 @@ void ReadFriends(proto::Reader& r) {
     g_friendList = std::move(list);
 }
 
+bool SendRawTyped(bool isEos, uint64_t peerId, uint16_t srcPort, uint16_t dstPort, uint8_t flags, const void* data, size_t len,
+                  uint32_t lanIp = 0);
 bool SendRaw(uint64_t steamId, uint16_t srcPort, uint16_t dstPort, uint8_t flags, const void* data, size_t len,
-             uint32_t lanIp = 0);
+             uint32_t lanIp = 0) {
+    return SendRawTyped(false, steamId, srcPort, dstPort, flags, data, len, lanIp);
+}
 
-uint32_t RelayIpLocked(uint64_t gateway, uint32_t lanIp) {
-    auto it = g_relayIp.find({ gateway, lanIp });
+uint32_t RelayIpLocked(bool isEos, uint64_t gateway, uint32_t lanIp) {
+    const RelayKey key{ isEos, gateway, lanIp };
+    auto it = g_relayIp.find(key);
     if (it != g_relayIp.end()) return it->second;
-    if (g_nextHost >= 0xFFFF) return 0;
-    const uint32_t ip = kVirtualNet | g_nextHost++;
-    g_relayIp[{ gateway, lanIp }] = ip;
-    g_relayOf[ip] = Relay{ gateway, lanIp };
+    uint32_t ip = 0;
+    if (isEos) {
+        if (g_nextEosHost >= 0xFFFEu) return 0;
+        ip = kVirtualNet | g_nextEosHost++;
+    } else {
+        if (g_nextHost >= 0x7FFEu) return 0;
+        ip = kVirtualNet | g_nextHost++;
+    }
+    g_relayIp[key] = ip;
+    g_relayOf[ip] = Relay{ gateway, lanIp, isEos };
     return ip;
 }
 
-// LAN-facing socket that stands for one socket of a friend on this LAN. Caller holds g_bridgeMu.
-const Bridge* BridgeLocked(uint64_t friendId, uint16_t friendPort) {
-    auto it = g_bridges.find({ friendId, friendPort });
+// LAN-facing socket that stands for one socket of a remote peer on this LAN. Caller holds g_bridgeMu.
+const Bridge* BridgeLocked(bool isEos, uint64_t peerId, uint16_t peerPort) {
+    const BridgeKey key{ isEos, peerId, peerPort };
+    auto it = g_bridges.find(key);
     if (it != g_bridges.end()) return &it->second;
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -234,8 +290,9 @@ const Bridge* BridgeLocked(uint64_t friendId, uint16_t friendPort) {
         return nullptr;
     }
     const Bridge b{ s, ntohs(addr.sin_port) };
-    ReFixLog("[SteamLink] Bridge port %u on the LAN for %llu:%u", b.port, (unsigned long long)friendId, friendPort);
-    return &(g_bridges[{ friendId, friendPort }] = b);
+    ReFixLog("[ReFixOnline] Bridge port %u on the LAN for %s:%llu:%u",
+             b.port, isEos ? "eos" : "steam", (unsigned long long)peerId, peerPort);
+    return &(g_bridges[key] = b);
 }
 
 void SendFrom(SOCKET s, uint32_t ip, uint16_t port, const std::vector<uint8_t>& data) {
@@ -246,15 +303,15 @@ void SendFrom(SOCKET s, uint32_t ip, uint16_t port, const std::vector<uint8_t>& 
     sendto(s, (const char*)data.data(), (int)data.size(), 0, (const sockaddr*)&to, sizeof(to));
 }
 
-// A friend's datagram goes out on this LAN from the friend's bridge socket, with the endpoint it advertises
+// A remote peer's datagram goes out on this LAN from its bridge socket, with the endpoint it advertises
 // (its own unreachable LAN address) replaced by the bridge's. `broadcast`: a LanCore discovery broadcast,
 // repeated on the discovery ports; anything else is not repeated.
-void BridgeToLan(uint64_t from, uint16_t srcPort, uint32_t ip, uint16_t port, const uint8_t* data, size_t n, bool broadcast) {
+void BridgeToLan(bool isEos, uint64_t from, uint16_t srcPort, uint32_t ip, uint16_t port, const uint8_t* data, size_t n, bool broadcast) {
     const uint32_t lanIp = g_lanIp ? g_lanIp.load() : 0x7F000001u;
     if (!lanIp) return;
     std::vector<uint8_t> copy(data, data + n);
     std::lock_guard<std::mutex> lock(g_bridgeMu);
-    const Bridge* b = BridgeLocked(from, srcPort);
+    const Bridge* b = BridgeLocked(isEos, from, srcPort);
     if (!b) return;
     const LanRewriter rewrite = g_rewriter;
     const bool rewritten = rewrite && rewrite(copy.data(), copy.size(), lanIp, b->port);
@@ -269,9 +326,9 @@ void BridgeToLan(uint64_t from, uint16_t srcPort, uint32_t ip, uint16_t port, co
     }
 }
 
-// LAN players answering a friend's bridge socket: their datagrams go to that friend, tagged with their address.
+// LAN players answering a peer's bridge socket: their datagrams go to that peer, tagged with their address.
 void PumpBridges() {
-    struct Out { uint64_t friendId; uint16_t friendPort; uint32_t ip; uint16_t port; std::vector<uint8_t> data; };
+    struct Out { bool isEos; uint64_t peerId; uint16_t peerPort; uint32_t ip; uint16_t port; std::vector<uint8_t> data; };
     std::vector<Out> out;
     {
         std::lock_guard<std::mutex> lock(g_bridgeMu);
@@ -281,13 +338,13 @@ void PumpBridges() {
             int fromLen = sizeof(from);
             int n;
             while ((n = recvfrom(b.s, (char*)buf.data(), (int)buf.size(), 0, (sockaddr*)&from, &fromLen)) > 0) {
-                out.push_back({ key.first, key.second, ntohl(from.sin_addr.s_addr), ntohs(from.sin_port),
+                out.push_back({ key.isEos, key.peerId, key.port, ntohl(from.sin_addr.s_addr), ntohs(from.sin_port),
                                 std::vector<uint8_t>(buf.begin(), buf.begin() + n) });
                 fromLen = sizeof(from);
             }
         }
     }
-    for (auto& o : out) SendRaw(o.friendId, o.port, o.friendPort, kFlagFromLan, o.data.data(), o.data.size(), o.ip);
+    for (auto& o : out) SendRawTyped(o.isEos, o.peerId, o.port, o.peerPort, kFlagFromLan, o.data.data(), o.data.size(), o.ip);
 }
 
 void CloseBridges() {
@@ -299,7 +356,7 @@ void CloseBridges() {
     g_bridges.clear();
 }
 
-void Deliver(uint64_t from, const uint8_t* buf, size_t len) {
+void DeliverTyped(bool isEos, uint64_t from, const uint8_t* buf, size_t len) {
     if (len < kHeader) return;
     const uint16_t srcPort = (uint16_t)(buf[0] | (buf[1] << 8));
     const uint16_t dstPort = (uint16_t)(buf[2] | (buf[3] << 8));
@@ -314,23 +371,46 @@ void Deliver(uint64_t from, const uint8_t* buf, size_t len) {
     const uint8_t* data = buf + off;
     const size_t n = len - off;
     if (flags & kFlagToLan) {
-        BridgeToLan(from, srcPort, lanIp, dstPort, data, n, false);
+        BridgeToLan(isEos, from, srcPort, lanIp, dstPort, data, n, false);
         return;
     }
     uint32_t ip;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        ip = (flags & kFlagFromLan) ? RelayIpLocked(from, lanIp) : VirtualIpLocked(from);
-        static std::set<uint64_t> heard;   // the two-PC diagnosis: does anything arrive from this friend at all?
-        if (heard.insert(from).second) ReFixLog("[SteamLink] First datagram through the tunnel from %llu", (unsigned long long)from);
+        if (flags & kFlagFromLan) {
+            ip = RelayIpLocked(isEos, from, lanIp);
+        } else {
+            ip = isEos ? EosVirtualIpLocked(from) : VirtualIpLocked(from);
+        }
+        static std::set<std::pair<bool, uint64_t>> heard;
+        if (heard.insert({ isEos, from }).second) {
+            ReFixLog("[ReFixOnline] First datagram through the %s tunnel from %llu",
+                     isEos ? "EOS" : "Steam", (unsigned long long)from);
+        }
     }
     if (!ip) return;
     {
         std::lock_guard<std::mutex> sinkLock(g_sinkMu);
         for (auto& s : g_sinks) s.first(s.second, ip, srcPort, dstPort, data, n);
     }
-    // A friend's own LanCore discovery broadcast is repeated on this LAN, so LAN-only players see the friend.
-    if ((flags & kFlagBroadcast) && !(flags & kFlagFromLan) && dstPort == 0) BridgeToLan(from, srcPort, 0, 0, data, n, true);
+    // A peer's own LanCore discovery broadcast is repeated on this LAN, so LAN-only players see it.
+    if ((flags & kFlagBroadcast) && !(flags & kFlagFromLan) && dstPort == 0) {
+        BridgeToLan(isEos, from, srcPort, 0, 0, data, n, true);
+    }
+}
+
+void Deliver(uint64_t from, const uint8_t* buf, size_t len) {
+    DeliverTyped(false, from, buf, len);
+}
+
+void OnEosTunnelMessage(uint64_t fromPeerId, const uint8_t* data, size_t len) {
+    DeliverTyped(true, fromPeerId, data, len);
+}
+
+void OnEosTunnelPeers(const std::vector<uint64_t>& peerIds) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_eosPeerList = peerIds;
+    for (uint64_t pid : peerIds) EosVirtualIpLocked(pid);
 }
 
 // Steam's own overlay, only when ReFix.ini asks for it (the ReFix overlay replaces it by default). Same environment
@@ -933,6 +1013,7 @@ void LinkThread() {
     g_ipc = INVALID_SOCKET;
     g_hostKnown = false;
     g_step = 0;
+    g_selfId = 0;
     {
         std::lock_guard<std::mutex> lock(g_mu);
         g_friendList.clear();
@@ -949,12 +1030,25 @@ void LinkThread() {
     ReFixLog("[SteamLink] %s", g_state == State::Off ? "Off" : "Stopped (failed)");
 }
 
-bool SendRaw(uint64_t steamId, uint16_t srcPort, uint16_t dstPort, uint8_t flags, const void* data, size_t len,
-             uint32_t lanIp) {
+bool SendRawTyped(bool isEos, uint64_t peerId, uint16_t srcPort, uint16_t dstPort, uint8_t flags, const void* data, size_t len,
+                  uint32_t lanIp) {
     const size_t head = kHeader + ((flags & (kFlagToLan | kFlagFromLan)) ? 4 : 0);
-    if (g_state != State::Online || len + head > kMaxDatagram) return false;
+    if (len + head > kMaxDatagram) return false;
+    if (isEos) {
+        if (eostunnel::GetState() != eostunnel::State::Online) return false;
+        std::vector<uint8_t> pkt(head + len);
+        pkt[0] = static_cast<uint8_t>(srcPort & 0xFF);
+        pkt[1] = static_cast<uint8_t>((srcPort >> 8) & 0xFF);
+        pkt[2] = static_cast<uint8_t>(dstPort & 0xFF);
+        pkt[3] = static_cast<uint8_t>((dstPort >> 8) & 0xFF);
+        pkt[4] = flags;
+        if (head > kHeader) memcpy(&pkt[kHeader], &lanIp, 4);
+        if (len) memcpy(&pkt[head], data, len);
+        return eostunnel::SendRaw(peerId, pkt.data(), pkt.size());
+    }
+    if (g_state != State::Online) return false;
     proto::Writer w(proto::kSend);
-    w.Put<uint64_t>(steamId).Put<uint16_t>(srcPort).Put<uint16_t>(dstPort).Put<uint8_t>(flags);
+    w.Put<uint64_t>(peerId).Put<uint16_t>(srcPort).Put<uint16_t>(dstPort).Put<uint8_t>(flags);
     if (head > kHeader) w.Raw(&lanIp, 4);
     if (len) w.Raw(data, len);
     if (w.b.size() > proto::kMaxDatagram) return false;
@@ -1197,8 +1291,60 @@ Step CurrentStep() {
 
 void SetSteamOverlay(bool on) { g_steamOverlay = on; }
 
+void SetCrossplayBucket(const std::string& normalizedKey) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_crossplayBucket = normalizedKey;
+}
+
 void Enable() {
     std::lock_guard<std::mutex> enableLock(g_enableMu);
+    auto tunnelCfg = refix::overlay::settings::GetEosTunnelConfig();
+    const bool wantSteam = (tunnelCfg.tunnelMode != refix::overlay::settings::OnlineTunnelMode::EosByo) && SteamInstalled();
+    const bool wantEos = (tunnelCfg.tunnelMode != refix::overlay::settings::OnlineTunnelMode::Steam) &&
+                         !tunnelCfg.productId.empty() && !tunnelCfg.sandboxId.empty() &&
+                         !tunnelCfg.deploymentId.empty() && !tunnelCfg.clientId.empty() &&
+                         !tunnelCfg.clientSecret.empty();
+
+    if (wantEos) {
+        std::string sdkPath = refix::overlay::settings::ResolveEosTunnelSdkPath(tunnelCfg);
+        if (!sdkPath.empty()) {
+            eostunnel::SetCallbacks(OnEosTunnelMessage, OnEosTunnelPeers, PumpBridges);
+            eostunnel::Config ec;
+            ec.sdkPath = std::move(sdkPath);
+            ec.productId = tunnelCfg.productId;
+            ec.sandboxId = tunnelCfg.sandboxId;
+            ec.deploymentId = tunnelCfg.deploymentId;
+            ec.clientId = tunnelCfg.clientId;
+            ec.clientSecret = std::move(tunnelCfg.clientSecret);
+            std::string bucket;
+            {
+                std::lock_guard<std::mutex> lock(g_mu);
+                if (!tunnelCfg.roomCode.empty()) {
+                    bucket = "rfx_" + refix::overlay::settings::NormalizeCrossplayKey(tunnelCfg.roomCode);
+                } else if (!g_crossplayBucket.empty()) {
+                    bucket = "rfx_" + g_crossplayBucket;
+                } else if (!g_gameName.empty()) {
+                    std::string norm = refix::overlay::settings::NormalizeCrossplayKey(g_gameName);
+                    bucket = norm.empty() ? ("rfx_app_" + std::to_string(g_appId.load())) : ("rfx_" + norm);
+                } else {
+                    bucket = "rfx_app_" + std::to_string(g_appId.load());
+                }
+                if (bucket.size() > 64) bucket.resize(64);
+                ec.displayName = g_gameName.empty() ? "Player" : g_gameName;
+            }
+            ec.bucketKey = std::move(bucket);
+            eostunnel::Enable(ec);
+            if (!ec.clientSecret.empty()) SecureZeroMemory(ec.clientSecret.data(), ec.clientSecret.size());
+        } else {
+            ReFixLog("[EosTunnel] No genuine EOSSDK DLL found for BYO EOS tunnel");
+        }
+    }
+    if (!tunnelCfg.clientSecret.empty()) {
+        SecureZeroMemory(tunnelCfg.clientSecret.data(), tunnelCfg.clientSecret.size());
+        tunnelCfg.clientSecret.clear();
+    }
+
+    if (!wantSteam) return;
     if (g_wanted) return;
     if (g_thread) {   // a previous Disable() may still be shutting Steam down
         WaitForSingleObject(g_thread, INFINITE);
@@ -1221,40 +1367,79 @@ void Enable() {
 
 // The link thread notices within one pump tick (or 500 ms while waiting for Steam) and shuts Steam down
 // itself, so the UI thread never blocks; Enable() joins it before starting again.
-void Disable() { g_wanted = false; }
+void Disable() {
+    g_wanted = false;
+    eostunnel::Disable();
+    if (g_state == State::Off) {
+        CloseBridges();
+    }
+}
 
 void ForceTerminateHelpersOnExit() {
+    eostunnel::ForceTerminateOnExit();
     HANDLE h = g_activeHostProc.exchange(nullptr, std::memory_order_acq_rel);
     if (h) TerminateProcess(h, 0);
     HANDLE m = g_activeMaskProc.exchange(nullptr, std::memory_order_acq_rel);
     if (m) TerminateProcess(m, 0);
 }
 
-State GetState() { return g_state; }
+State SteamState() { return g_state.load(); }
+
+State EosTunnelState() {
+    switch (eostunnel::GetState()) {
+    case eostunnel::State::Starting: return State::Starting;
+    case eostunnel::State::Online: return State::Online;
+    case eostunnel::State::Failed: return State::Failed;
+    default: return State::Off;
+    }
+}
+
+uint32_t EosTunnelPeerCount() { return eostunnel::PeerCount(); }
+std::string EosTunnelLastError() { return eostunnel::LastError(); }
+
+State GetState() {
+    const State s = SteamState();
+    const State e = EosTunnelState();
+    if (s == State::Online || e == State::Online) return State::Online;
+    if (s == State::Starting || e == State::Starting) return State::Starting;
+    if (s == State::Failed || e == State::Failed) return State::Failed;
+    return State::Off;
+}
 
 std::string LastError() {
     std::lock_guard<std::mutex> lock(g_mu);
-    return g_error;
+    if (!g_error.empty()) return g_error;
+    return eostunnel::LastError();
 }
 
 uint64_t LocalSteamId() { return g_selfId; }
 
 bool Send(uint32_t virtIp, uint16_t srcPort, uint16_t dstPort, const void* data, size_t len) {
+    bool isEos = false;
     uint64_t id = 0;
     Relay relay{};
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        auto it = g_idOf.find(virtIp);
-        if (it != g_idOf.end()) {
-            id = it->second;
+        if (IsEosVirtual(virtIp)) {
+            auto it = g_eosIdOf.find(virtIp);
+            if (it != g_eosIdOf.end()) {
+                isEos = true;
+                id = it->second;
+            }
         } else {
+            auto it = g_idOf.find(virtIp);
+            if (it != g_idOf.end()) {
+                id = it->second;
+            }
+        }
+        if (!id) {
             auto r = g_relayOf.find(virtIp);
             if (r == g_relayOf.end()) return false;
             relay = r->second;
         }
     }
-    if (id) return SendRaw(id, srcPort, dstPort, 0, data, len);
-    return SendRaw(relay.gateway, srcPort, dstPort, kFlagToLan, data, len, relay.lanIp);   // a LAN player behind a friend
+    if (id) return SendRawTyped(isEos, id, srcPort, dstPort, 0, data, len);
+    return SendRawTyped(relay.isEos, relay.gateway, srcPort, dstPort, kFlagToLan, data, len, relay.lanIp);
 }
 
 void SetLanSide(uint32_t lanIp, LanRewriter rewriter) {
@@ -1265,7 +1450,7 @@ void SetLanSide(uint32_t lanIp, LanRewriter rewriter) {
 void SetSocketCallback(SocketCallback cb) { g_sockCb = cb; }
 
 void ForwardFromLan(uint32_t ip, uint16_t port, const void* wire, size_t len, uint16_t dstPort) {
-    if (g_state != State::Online || IsVirtual(ip) || !wire || !len) return;
+    if (GetState() != State::Online || IsVirtual(ip) || !wire || !len) return;
     // Deduplicate identical discovery/lobby datagrams received simultaneously across multiple ports/interfaces.
     uint64_t h = 14695981039346656037ULL ^ ((uint64_t)dstPort << 16) ^ (uint64_t)len;
     const auto* bytes = static_cast<const uint8_t*>(wire);
@@ -1274,7 +1459,8 @@ void ForwardFromLan(uint32_t ip, uint16_t port, const void* wire, size_t len, ui
         h *= 1099511628211ULL;
     }
     const ULONGLONG now = GetTickCount64();
-    std::vector<uint64_t> peers;
+    std::vector<uint64_t> steamPeers;
+    std::vector<uint64_t> eosPeers;
     {
         std::lock_guard<std::mutex> lock(g_mu);
         struct RecentFwd { uint64_t hash = 0; ULONGLONG at = 0; };
@@ -1284,22 +1470,36 @@ void ForwardFromLan(uint32_t ip, uint16_t port, const void* wire, size_t len, ui
             if (rf.hash == h && now >= rf.at && (now - rf.at) < 40) return;
         }
         s_recent[s_cursor++ & 15] = RecentFwd{ h, now };
-        for (const Friend& f : g_friendList) if (f.refix) peers.push_back(f.steamId);
+        if (g_state == State::Online) {
+            for (const Friend& f : g_friendList) if (f.refix) steamPeers.push_back(f.steamId);
+        }
+        if (eostunnel::GetState() == eostunnel::State::Online) {
+            eosPeers = g_eosPeerList;
+        }
     }
-    for (uint64_t id : peers) SendRaw(id, port, dstPort, kFlagBroadcast | kFlagFromLan, wire, len, ip);
+    for (uint64_t id : steamPeers) SendRawTyped(false, id, port, dstPort, kFlagBroadcast | kFlagFromLan, wire, len, ip);
+    for (uint64_t id : eosPeers) SendRawTyped(true, id, port, dstPort, kFlagBroadcast | kFlagFromLan, wire, len, ip);
 }
 
 bool BridgeEndpoint(uint32_t virtIp, uint16_t port, uint32_t& lanIp, uint16_t& lanPort) {
-    if (g_state != State::Online || !g_lanIp) return false;
-    uint64_t id;
+    if (GetState() != State::Online || !g_lanIp) return false;
+    bool isEos = false;
+    uint64_t id = 0;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        auto it = g_idOf.find(virtIp);
-        if (it == g_idOf.end()) return false;
-        id = it->second;
+        if (IsEosVirtual(virtIp)) {
+            auto it = g_eosIdOf.find(virtIp);
+            if (it == g_eosIdOf.end()) return false;
+            isEos = true;
+            id = it->second;
+        } else {
+            auto it = g_idOf.find(virtIp);
+            if (it == g_idOf.end()) return false;
+            id = it->second;
+        }
     }
     std::lock_guard<std::mutex> lock(g_bridgeMu);
-    const Bridge* b = BridgeLocked(id, port);
+    const Bridge* b = BridgeLocked(isEos, id, port);
     if (!b) return false;
     lanIp = g_lanIp;
     lanPort = b->port;
@@ -1314,28 +1514,47 @@ bool IsBridgePort(uint16_t port) {
 
 uint32_t RelayAddress(uint32_t viaVirtIp, uint32_t lanIp, uint16_t lanPort) {
     std::lock_guard<std::mutex> lock(g_mu);
+    bool isEos = false;
     uint64_t gateway = 0;
-    if (auto it = g_idOf.find(viaVirtIp); it != g_idOf.end()) gateway = it->second;
-    else if (auto r = g_relayOf.find(viaVirtIp); r != g_relayOf.end()) gateway = r->second.gateway;
+    if (IsEosVirtual(viaVirtIp)) {
+        if (auto it = g_eosIdOf.find(viaVirtIp); it != g_eosIdOf.end()) { isEos = true; gateway = it->second; }
+        else if (auto r = g_relayOf.find(viaVirtIp); r != g_relayOf.end()) { isEos = r->second.isEos; gateway = r->second.gateway; }
+    } else {
+        if (auto it = g_idOf.find(viaVirtIp); it != g_idOf.end()) gateway = it->second;
+        else if (auto r = g_relayOf.find(viaVirtIp); r != g_relayOf.end()) { isEos = r->second.isEos; gateway = r->second.gateway; }
+    }
     if (!gateway) return 0;
-    auto adv = g_advertised.find(gateway);
-    if (adv != g_advertised.end() && adv->second == std::make_pair(lanIp, lanPort)) return VirtualIpLocked(gateway);
-    return RelayIpLocked(gateway, lanIp);
+    auto adv = g_advertised.find(PeerKey{ isEos, gateway });
+    if (adv != g_advertised.end() && adv->second == std::make_pair(lanIp, lanPort)) {
+        return isEos ? EosVirtualIpLocked(gateway) : VirtualIpLocked(gateway);
+    }
+    return RelayIpLocked(isEos, gateway, lanIp);
 }
 
 void NoteAdvertised(uint32_t virtIp, uint32_t lanIp, uint16_t lanPort) {
     std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_idOf.find(virtIp); it != g_idOf.end()) g_advertised[it->second] = { lanIp, lanPort };
+    if (IsEosVirtual(virtIp)) {
+        if (auto it = g_eosIdOf.find(virtIp); it != g_eosIdOf.end()) g_advertised[PeerKey{ true, it->second }] = { lanIp, lanPort };
+    } else {
+        if (auto it = g_idOf.find(virtIp); it != g_idOf.end()) g_advertised[PeerKey{ false, it->second }] = { lanIp, lanPort };
+    }
 }
 
 void Broadcast(uint16_t srcPort, uint16_t dstPort, const void* data, size_t len) {
-    if (g_state != State::Online) return;
-    std::vector<uint64_t> peers;
+    if (GetState() != State::Online) return;
+    std::vector<uint64_t> steamPeers;
+    std::vector<uint64_t> eosPeers;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        for (const Friend& f : g_friendList) if (f.refix) peers.push_back(f.steamId);
+        if (g_state == State::Online) {
+            for (const Friend& f : g_friendList) if (f.refix) steamPeers.push_back(f.steamId);
+        }
+        if (eostunnel::GetState() == eostunnel::State::Online) {
+            eosPeers = g_eosPeerList;
+        }
     }
-    for (uint64_t id : peers) SendRaw(id, srcPort, dstPort, kFlagBroadcast, data, len);
+    for (uint64_t id : steamPeers) SendRawTyped(false, id, srcPort, dstPort, kFlagBroadcast, data, len);
+    for (uint64_t id : eosPeers) SendRawTyped(true, id, srcPort, dstPort, kFlagBroadcast, data, len);
 }
 
 void AddSink(Sink sink, void* ctx) {
@@ -1365,11 +1584,12 @@ uint32_t VirtualIp(uint64_t steamId) {
 }
 
 uint64_t SteamIdOf(uint32_t virtIp) {
+    if (IsEosVirtual(virtIp)) return 0;
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_idOf.find(virtIp);
     if (it != g_idOf.end()) return it->second;
     auto r = g_relayOf.find(virtIp);
-    if (r != g_relayOf.end()) return r->second.gateway;
+    if (r != g_relayOf.end() && !r->second.isEos) return r->second.gateway;
     return 0;
 }
 

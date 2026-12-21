@@ -127,4 +127,66 @@ std::wstring FindReFixIniPath();
 std::string PreferredNetworkAdapter();
 void SetPreferredNetworkAdapter(const std::string& adapter);
 
+// Dynamic multiplatform detection for the active game folder.
+struct PlatformCapabilities {
+    bool hasSteam = false;
+    bool hasEos = false;
+    bool hasGenuineEosSdk = false;
+    std::string detectedEosSdkPath;
+    bool hasMicrosoftStore = false;
+};
+const PlatformCapabilities& DetectPlatforms();
+
+// Native EOS mode for the game's own EOSSDK (persisted in ReFix.ini [EOS]).
+enum class EosEmulationMode {
+    Emulated = 0,
+    PassthroughDeviceId = 1,
+    Official = 2,
+};
+struct EosSettings {
+    EosEmulationMode mode = EosEmulationMode::Emulated;
+    bool embedSteamIdInIdToken = true;
+    bool fallbackAntiCheatClient = false;
+};
+EosSettings GetEosSettings();
+void SetEosSettings(const EosSettings& s);
+
+// Microsoft Store / GDK mode (persisted in ReFix.ini [MicrosoftStore]).
+enum class MsStoreMode {
+    Emulated = 0,
+    Official = 1,
+};
+MsStoreMode GetMsStoreMode();
+void SetMsStoreMode(MsStoreMode mode);
+
+// ReFix Online WAN tunnel selection and BYO EOS credentials.
+// ClientSecret is encrypted at rest via Windows DPAPI in %APPDATA%\ReFix\Cloud\eos_tunnel.bin
+// and is never written to game-folder ReFix.ini or passed on the command line.
+enum class OnlineTunnelMode {
+    Steam = 0,
+    EosByo = 1,
+    Both = 2,
+};
+struct EosTunnelConfig {
+    OnlineTunnelMode tunnelMode = OnlineTunnelMode::Steam;
+    std::string productId;
+    std::string sandboxId;
+    std::string deploymentId;
+    std::string clientId;
+    std::string clientSecret;
+    std::string sdkPath;
+    std::string roomCode;
+};
+EosTunnelConfig GetEosTunnelConfig();
+void SetEosTunnelConfig(const EosTunnelConfig& cfg);
+bool HasConfiguredEosTunnel();
+std::string ResolveEosTunnelSdkPath(const EosTunnelConfig& cfg);
+
+// Shared DPAPI helpers for secret protection (used by tests and EOS tunnel config).
+bool ProtectSecretDpapi(const std::string& plaintext, std::string& outBlob);
+bool UnprotectSecretDpapi(const std::string& blob, std::string& outPlaintext);
+
+// Crossplay normalization (lowercase alphanumeric) and game matching helper.
+std::string NormalizeCrossplayKey(const std::string& gameName);
+
 } // namespace refix::overlay::settings

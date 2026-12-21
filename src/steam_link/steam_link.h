@@ -26,7 +26,12 @@ void SetSteamOverlay(bool on);       // ReFix.ini [Overlay] BlockSteamOverlay=fa
 void Enable();                       // asynchronous; State() goes Starting -> Online or Failed
 void Disable();                      // back to LAN only
 void ForceTerminateHelpersOnExit();  // loader-lock-safe teardown for MSIX/GamingServices job objects
-State GetState();
+State GetState();                   // Aggregate ReFix Online state across active transports (Steam / BYO EOS)
+State SteamState();                  // Steam bridge transport state only (use for Steam Friends & auth tickets)
+State EosTunnelState();              // BYO EOS tunnel transport state only
+uint32_t EosTunnelPeerCount();
+std::string EosTunnelLastError();
+void SetCrossplayBucket(const std::string& normalizedKey);
 enum class Step { None, OpeningSteam, SigningIn, Connecting };
 Step CurrentStep();                  // what Starting is waiting for
 std::string LastError();             // UTF-8, English (the overlay translates the common ones)
@@ -52,12 +57,21 @@ uint32_t ActiveRegistryAccountId();
 using AccountChangedCb = void (*)(uint64_t newSteamId);
 void SetAccountChangedCallback(AccountChangedCb cb);
 
-// Virtual UDP over Steam P2P.
-// 198.18.0.0/16 (RFC 2544 benchmarking range): never a real LAN. 10.49.0.0/16 was, and a PC on such a LAN sent
-// its own LAN traffic into the tunnel. Virtual addresses never cross the wire, so older ReFix peers are unaffected.
+// Virtual UDP over ReFix Online (Steam P2P + BYO EOS Tunnel).
+// 198.18.0.0/16 (RFC 2544 benchmarking range): never a real LAN.
+//   198.18.0.1   .. 198.18.127.254  -> Steam bridge peers & relays
+//   198.18.128.1 .. 198.18.255.254  -> BYO EOS tunnel peers & relays
 constexpr uint32_t kVirtualNet = 0xC6120000;   // 198.18.0.0/16, host byte order
 constexpr uint32_t kVirtualMask = 0xFFFF0000;
-inline bool IsVirtual(uint32_t ipHostOrder) { return (ipHostOrder & kVirtualMask) == kVirtualNet; }
+inline bool IsSteamVirtual(uint32_t ipHostOrder) {
+    return (ipHostOrder & 0xFFFF8000u) == 0xC6120000u && (ipHostOrder & 0x7FFFu) != 0u;
+}
+inline bool IsEosVirtual(uint32_t ipHostOrder) {
+    return (ipHostOrder & 0xFFFF8000u) == 0xC6128000u && (ipHostOrder & 0x7FFFu) != 0u;
+}
+inline bool IsVirtual(uint32_t ipHostOrder) {
+    return IsSteamVirtual(ipHostOrder) || IsEosVirtual(ipHostOrder);
+}
 
 // Datagram to one friend. False when the link is off or the address is unknown.
 bool Send(uint32_t virtIp, uint16_t srcPort, uint16_t dstPort, const void* data, size_t len);

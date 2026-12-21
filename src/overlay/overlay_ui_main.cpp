@@ -443,7 +443,7 @@ void App::DrawPlayers(ImVec2 pos, ImVec2 size, bool pickerStyle) {
     if (pickerStyle) {
         section(i18n::T("Favourites", "Favoritos"), [](const PlayerRow& r) { return r.favorite; });
         section(i18n::T("On the LAN", "En la LAN"), [&](const PlayerRow& r) { return !r.favorite && isLanPlayer(r); });
-        section(i18n::T("Through Steam", "Por Steam"), [&](const PlayerRow& r) { return !r.favorite && !isLanPlayer(r); });
+        section(i18n::T("Through ReFix Online", "Por ReFix Online"), [&](const PlayerRow& r) { return !r.favorite && !isLanPlayer(r); });
         if (const int n = DrawWaitingFriends(width)) shown += n;
     } else {
         section(i18n::T("Favourites", "Favoritos"), [&](const PlayerRow& r) { return r.favorite; });

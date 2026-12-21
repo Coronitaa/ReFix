@@ -105,6 +105,7 @@ const char* const kNameKeys[]  = { "name", "lobby_name", "servername" };
 const char* const kKeyRecordCount = "refix_eos_parts";
 const char* const kKeyOwnerPuid   = "refix_eos_owner";
 const char* const kKeyLobbyId     = "refix_eos_id";
+const char* const kKeyEosScope    = "refix_eos_scope";
 const char* const kKeyMemberPuid  = "refix_eos_member_puid";
 const char* const kKeyMemberName  = "refix_eos_member_name";
 
@@ -399,6 +400,10 @@ std::string ResolveEosLobbyIdForSteam(uint64_t steamLobby, uint64_t peerSteamId)
         for (const auto& kv : S().Hosted)     if (kv.second.Pending.OwnerSteamId == owner) return kv.first;
     }
     return {};
+}
+
+void SteamBackend::SetEosScope(const std::string& eosScope) {
+    m_eosScope = eosScope;
 }
 
 bool SteamBackend::Start() {
@@ -735,6 +740,8 @@ void SteamBackend::WriteLobbyRecord(uint64_t steamLobby, const LobbyRecord& reco
     g_api.SetLobbyData(g_api.Matchmaking, steamLobby, kKeyRecordCount, std::to_string(parts).c_str());
     g_api.SetLobbyData(g_api.Matchmaking, steamLobby, kKeyLobbyId, record.LobbyId.c_str());
     g_api.SetLobbyData(g_api.Matchmaking, steamLobby, kKeyOwnerPuid, record.OwnerPuid.c_str());
+    if (!m_eosScope.empty())
+        g_api.SetLobbyData(g_api.Matchmaking, steamLobby, kKeyEosScope, m_eosScope.c_str());
 
     // Identify the game so other emulators' browsers can recognise this lobby.
     if (!m_gameAppId.empty())
@@ -817,7 +824,8 @@ void SteamBackend::RequestList() {
     // and the results accumulate; one unfiltered sweep is included so a lobby
     // that publishes no AppID at all can still be found.
     const int keyCount = (int)(sizeof(kAppIdKeys) / sizeof(kAppIdKeys[0]));
-    const int step = m_listSweep++ % (keyCount + 1);
+    const int extraScope = m_eosScope.empty() ? 0 : 1;
+    const int step = m_listSweep++ % (extraScope + keyCount + 1);
 
     if (g_api.AddDistanceFilter) {
         // Steam defaults to "near me", which quietly hides most of the world.
@@ -831,9 +839,14 @@ void SteamBackend::RequestList() {
     if (g_api.AddResultCountFilter)
         g_api.AddResultCountFilter(g_api.Matchmaking,
                                    Config::Get().GetInt("Matchmaking", "MaxLobbyResults", 50));
-    if (step < keyCount && g_api.AddStringFilter && !m_gameAppId.empty())
-        g_api.AddStringFilter(g_api.Matchmaking, kAppIdKeys[step], m_gameAppId.c_str(),
+    if (extraScope && step == 0 && g_api.AddStringFilter) {
+        // Primary cross-store EOS scope (ProductId), identical on Steam, Epic, and MS Store builds.
+        g_api.AddStringFilter(g_api.Matchmaking, kKeyEosScope, m_eosScope.c_str(),
                               k_ELobbyComparisonEqual);
+    } else if (step - extraScope < keyCount && g_api.AddStringFilter && !m_gameAppId.empty()) {
+        g_api.AddStringFilter(g_api.Matchmaking, kAppIdKeys[step - extraScope], m_gameAppId.c_str(),
+                              k_ELobbyComparisonEqual);
+    }
 
     SteamAPICall_t call = g_api.RequestLobbyList(g_api.Matchmaking);
     (void)call;   // the broadcast LobbyMatchList_t callback carries the result

@@ -167,13 +167,17 @@ std::string Lower(std::string s) {
     return s;
 }
 
-bool IsSameGame(uint32_t a, uint32_t b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    const auto& ids = refix::mods::GameAppIds();
-    bool hasA = std::find(ids.begin(), ids.end(), a) != ids.end();
-    bool hasB = std::find(ids.begin(), ids.end(), b) != ids.end();
-    return hasA && hasB;
+bool IsSameGame(uint32_t a, const std::string& nameA, uint32_t b, const std::string& nameB) {
+    if (a != 0 && a != 480 && b != 0 && b != 480) {
+        if (a == b) return true;
+        const auto& ids = refix::mods::GameAppIds();
+        bool hasA = std::find(ids.begin(), ids.end(), a) != ids.end();
+        bool hasB = std::find(ids.begin(), ids.end(), b) != ids.end();
+        return hasA && hasB;
+    }
+    const std::string ka = settings::NormalizeCrossplayKey(nameA);
+    const std::string kb = settings::NormalizeCrossplayKey(nameB);
+    return !ka.empty() && !kb.empty() && ka == kb;
 }
 
 } // namespace
@@ -251,7 +255,10 @@ void App::Begin(uint32_t appId, std::optional<Profile> active, bool allowWelcome
     steamlink::SetAccountChangedCallback([](uint64_t newSteamId) {
         App::Get().HandleSteamAccountChanged(newSteamId);
     });
-    steamlink::ProbeLicenses(appId, settings::GetBridgeSettings().customAppId);
+    const auto tCfg = settings::GetEosTunnelConfig();
+    if (steamlink::SteamInstalled() && tCfg.tunnelMode != settings::OnlineTunnelMode::EosByo) {
+        steamlink::ProbeLicenses(appId, settings::GetBridgeSettings().customAppId);
+    }
 #endif
     Post([this, appId, active, allowWelcome] {
         appId_ = appId;
@@ -429,8 +436,12 @@ void App::Refresh(const host::GameWindow& game) {
     }
     if (!game.title.empty() && game.title != gameTitle_) {
         gameTitle_ = game.title;
+        const std::string utf8Title = ToUtf8(gameTitle_);
+        const std::string crossplayKey = settings::NormalizeCrossplayKey(utf8Title);
+        refix::lan::ILanCore::Get().SetCrossplayKey(crossplayKey);
 #if REFIX_STEAM_LINK
-        steamlink::SetLocalGameName(ToUtf8(gameTitle_));   // friends see which game you play
+        steamlink::SetLocalGameName(utf8Title);   // friends see which game you play
+        steamlink::SetCrossplayBucket(crossplayKey);
 #endif
     }
     // The window title names this game better than its exe ("Left 4 Dead" for left4dead.exe).
@@ -447,9 +458,10 @@ void App::Refresh(const host::GameWindow& game) {
     localConnect_ = UnrealSteamEmu::Overlay_ConnectString();
 
     std::vector<PlayerRow> rows;
+    const std::string localGameName = ToUtf8(gameTitle_);
     for (net::RemotePlayer& p : net::Players()) {
         PlayerRow r;
-        r.sameGame = IsSameGame(p.appId, appId_);
+        r.sameGame = IsSameGame(p.appId, p.game, appId_, localGameName);
         r.favorite = active_ && std::find(active_->favorites.begin(), active_->favorites.end(), p.steamId) !=
                                     active_->favorites.end();
         r.p = std::move(p);
@@ -466,7 +478,7 @@ void App::Refresh(const host::GameWindow& game) {
     std::map<uint64_t, FriendWait> waiting;
 #if REFIX_STEAM_LINK
     for (const steamlink::Friend& f : steamlink::Friends()) {
-        if (!f.refix || !IsSameGame(f.appId, appId_) || FriendRow(f)) continue;
+        if (!f.refix || !IsSameGame(f.appId, f.gameName, appId_, localGameName) || FriendRow(f)) continue;
         auto it = friendWait_.find(f.steamId);
         FriendWait w = it != friendWait_.end() ? it->second : FriendWait{ now, false };
         if (!w.late && now - w.since >= kTunnelGraceMs) {
@@ -512,17 +524,19 @@ void App::PublishPresence() {
     p.maxMembers = (uint8_t)std::min<uint32_t>(lobby.maxMembers, 255);
     p.connect = localConnect_;
 #if REFIX_STEAM_LINK
-    p.steamOnlineId = (steamlink::GetState() == steamlink::State::Online) ? steamlink::LocalSteamId() : 0;
+    p.steamOnlineId = (steamlink::SteamState() == steamlink::State::Online) ? steamlink::LocalSteamId() : 0;
 #endif
     net::SetLocal(p);
 }
 
 void App::PollInvites() {
+    const std::string localGameName = ToUtf8(gameTitle_);
     for (const net::Invite& inv : net::TakeInvites()) {
         const net::RemotePlayer* from = FindPlayer(inv.from);
         const std::string who = from ? from->name : i18n::T("A player", "Un jugador");
+        const std::string invGame = !inv.gameName.empty() ? inv.gameName : (from ? from->game : std::string());
         const bool showToast = settings::Get().inviteToasts;   // the game gets the invite either way
-        if (!IsSameGame(inv.appId, appId_)) {
+        if (!IsSameGame(inv.appId, invGame, appId_, localGameName)) {
             ShowInfo(who + i18n::T(" invited you", " te invita"), i18n::T("to a match of another game.", "a una partida de otro juego."));
             continue;
         }
@@ -580,8 +594,8 @@ void App::HandleSteamAccountChanged(uint64_t newSteamId) {
             }
             App::Get().ShowInfo(
                 i18n::T("Steam signed out", "Sesión de Steam cerrada"),
-                i18n::T("Steam Online Services were stopped because no Steam account is signed in.",
-                        "Se detuvieron los servicios online de Steam porque no hay sesión iniciada."));
+                i18n::T("ReFix Online (Steam bridge) stopped because no Steam account is signed in.",
+                        "ReFix Online (puente de Steam) se detuvo porque no hay sesión iniciada en Steam."));
         });
         return;
     }
@@ -615,8 +629,8 @@ void App::HandleSteamAccountChanged(uint64_t newSteamId) {
             });
         } else {
             Post([accDisplay] {
-                const std::string en = "Active account " + accDisplay + ": license verified. Steam Online Services restarted.";
-                const std::string es = "Cuenta activa " + accDisplay + ": licencia verificada. Servicios online de Steam reiniciados.";
+                const std::string en = "Active account " + accDisplay + ": license verified. ReFix Online restarted.";
+                const std::string es = "Cuenta activa " + accDisplay + ": licencia verificada. ReFix Online reiniciado.";
                 App::Get().ShowInfo(
                     i18n::T("Steam account changed", "Cuenta de Steam cambiada"),
                     i18n::T(en.c_str(), es.c_str()));
@@ -626,8 +640,8 @@ void App::HandleSteamAccountChanged(uint64_t newSteamId) {
         Post([] {
             App::Get().ShowInfo(
                 i18n::T("Steam account changed", "Cuenta de Steam cambiada"),
-                i18n::T("Steam Online Services restarted on the new Steam account.",
-                        "Servicios online de Steam reiniciados en la nueva cuenta de Steam."));
+                i18n::T("ReFix Online restarted on the new Steam account.",
+                        "ReFix Online reiniciado en la nueva cuenta de Steam."));
         });
     }
 

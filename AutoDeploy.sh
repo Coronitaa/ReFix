@@ -331,7 +331,7 @@ uninstall() {
     while IFS= read -r f; do
         is_refix "$f" && rm -f "$f" && ok "Removed ReFix $(basename "$f") from $(dirname "$f")"
     done < <(find "$GAME_DIR" -type f \( -iname winmm.dll -o -iname winhttp.dll -o -iname steam_api64.dll -o -iname steam_api.dll -o -iname EOSSDK-Win64-Shipping.dll \) 2>/dev/null)
-    find "$GAME_DIR" -type f \( -name "steam_appid.txt" -o -name "ReFix.ini" -o -name "ReFix.log" -o -name "local_save.txt" -o -name "steam_interfaces.txt" -o -name "refix_steamlink64.dll" -o -name "refix_steamlink.dll" -o -name "refix_steamhost64.exe" -o -name "refix_steamhost.exe" -o -name "refixmod.exe" -o -name "ReFixFusionShared.log" -o -name ".refix_launch_options.txt" -o -name "cream_api.ini" -o -name "SmokeAPI.config.json" -o -name "SmokeAPI.json" -o -name "SmokeAPI.log" -o -name "SmokeAPI.cache.json" -o -name "smoke.config.zon" -o -name "smoke.log.jsonl" -o -name "xstore_unlocker.ini" -o -name "xstore_unlocker.log" -o -name "ScreamAPI.config.json" -o -name "ScreamAPI.log" \) -delete 2>/dev/null || true
+    find "$GAME_DIR" -type f \( -name "steam_appid.txt" -o -name "ReFix.ini" -o -name "ReFix.log" -o -name "local_save.txt" -o -name "steam_interfaces.txt" -o -name "refix_steamlink64.dll" -o -name "refix_steamlink.dll" -o -name "refix_steamhost64.exe" -o -name "refix_steamhost.exe" -o -name "refix_eoshost64.exe" -o -name "refix_eoshost.exe" -o -name "refixmod.exe" -o -name "ReFixFusionShared.log" -o -name ".refix_launch_options.txt" -o -name "cream_api.ini" -o -name "SmokeAPI.config.json" -o -name "SmokeAPI.json" -o -name "SmokeAPI.log" -o -name "SmokeAPI.cache.json" -o -name "smoke.config.zon" -o -name "smoke.log.jsonl" -o -name "xstore_unlocker.ini" -o -name "xstore_unlocker.log" -o -name "ScreamAPI.config.json" -o -name "ScreamAPI.log" \) -delete 2>/dev/null || true
     find "$GAME_DIR" -type d \( -name "refix_mods" -o -name "steam_settings" -o -name "saves" \) -exec rm -rf {} + 2>/dev/null || true
     # ReFix support tools (Photon Fusion Shared server): only the folder holding ReFix's own server, then its
     # ReFix parent if nothing else is left in it.
@@ -369,13 +369,18 @@ deploy_steam_x64() {
         fi
         cp -f "$src" "$d/steam_api64.dll"
         ok "Deployed ReFix $MODE steam_api64.dll to $d"
-        # ReFix Mixed: Valve's DLL and the helper for optional Steam online services (overlay switch).
-        # Pure ReFix LAN (lan_offline) never ships or leaves behind Steam online helpers.
+        # ReFix Mixed: Valve's DLL and helpers for optional ReFix Online (overlay switch).
+        # Pure ReFix LAN (lan_offline) never ships or leaves behind ReFix Online helpers.
         if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_steamhost64.exe" ] && [ -f "$BIN/valve/steam_api64.dll" ]; then
             cp -f "$BIN/valve/steam_api64.dll" "$d/refix_steamlink64.dll"
             cp -f "$PRODUCT_BIN/refix_steamhost64.exe" "$d/refix_steamhost64.exe"
         elif [ "$PRODUCT_DIR" = lan_offline ]; then
             rm -f "$d/refix_steamlink64.dll" "$d/refix_steamhost64.exe"
+        fi
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_eoshost64.exe" ]; then
+            cp -f "$PRODUCT_BIN/refix_eoshost64.exe" "$d/refix_eoshost64.exe"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$d/refix_eoshost64.exe"
         fi
     done < <({ dirs_with steam_api64.dll; dirs_with steam_api64_original.dll; } | sort -u)
 }
@@ -398,6 +403,13 @@ deploy_steam_x86() {
             fi
         elif [ "$PRODUCT_DIR" = lan_offline ]; then
             rm -f "$d/refix_steamlink.dll" "$d/refix_steamhost.exe"
+        fi
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/x86/refix_eoshost64.exe" ]; then
+            cp -f "$PRODUCT_BIN/x86/refix_eoshost64.exe" "$d/refix_eoshost64.exe"
+        elif [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_eoshost64.exe" ]; then
+            cp -f "$PRODUCT_BIN/refix_eoshost64.exe" "$d/refix_eoshost64.exe"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$d/refix_eoshost64.exe" "$d/refix_eoshost.exe"
         fi
     done < <({ dirs_with steam_api.dll; dirs_with steam_api_original.dll; } | sort -u)
 }
@@ -779,6 +791,13 @@ else
         elif [ "$PRODUCT_DIR" = lan_offline ]; then
             rm -f "$EXE_DIR/refix_steamhost.exe" "$EXE_DIR/refix_steamlink.dll"
         fi
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/x86/refix_eoshost64.exe" ]; then
+            cp -f "$PRODUCT_BIN/x86/refix_eoshost64.exe" "$EXE_DIR/refix_eoshost64.exe"
+        elif [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_eoshost64.exe" ]; then
+            cp -f "$PRODUCT_BIN/refix_eoshost64.exe" "$EXE_DIR/refix_eoshost64.exe"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$EXE_DIR/refix_eoshost64.exe" "$EXE_DIR/refix_eoshost.exe"
+        fi
     else
         cp -f "$PRODUCT_BIN/steam_api64.dll" "$EXE_DIR/steam_api64.dll"
         ok "Deployed ReFix $MODE steam_api64.dll to $EXE_DIR"
@@ -787,6 +806,11 @@ else
             cp -f "$PRODUCT_BIN/refix_steamhost64.exe" "$EXE_DIR/refix_steamhost64.exe"
         elif [ "$PRODUCT_DIR" = lan_offline ]; then
             rm -f "$EXE_DIR/refix_steamhost64.exe" "$EXE_DIR/refix_steamlink64.dll"
+        fi
+        if [ "$MODE" = lan ] && [ "$PRODUCT_DIR" != lan_offline ] && [ -f "$PRODUCT_BIN/refix_eoshost64.exe" ]; then
+            cp -f "$PRODUCT_BIN/refix_eoshost64.exe" "$EXE_DIR/refix_eoshost64.exe"
+        elif [ "$PRODUCT_DIR" = lan_offline ]; then
+            rm -f "$EXE_DIR/refix_eoshost64.exe"
         fi
     fi
 fi

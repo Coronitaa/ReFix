@@ -59,22 +59,26 @@ const char* StateLabel(State s) {
         default: return T("Connecting...", "Conectando...");
         }
     case State::Failed: return T("Error", "Error");
-    default: return T("Off", "Desactivado");
+    default: return T("LAN", "LAN");
     }
 }
 
-static inline bool IsSameGameAppId(uint32_t a, uint32_t b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    const auto& ids = refix::mods::GameAppIds();
-    bool hasA = std::find(ids.begin(), ids.end(), a) != ids.end();
-    bool hasB = std::find(ids.begin(), ids.end(), b) != ids.end();
-    return hasA && hasB;
+static inline bool IsSameGameAppId(uint32_t a, uint32_t b, const std::string& nameA = "", const std::string& nameB = "") {
+    if (a != 0 && a != 480 && b != 0 && b != 480) {
+        if (a == b) return true;
+        const auto& ids = refix::mods::GameAppIds();
+        bool hasA = std::find(ids.begin(), ids.end(), a) != ids.end();
+        bool hasB = std::find(ids.begin(), ids.end(), b) != ids.end();
+        return hasA && hasB;
+    }
+    const std::string ka = settings::NormalizeCrossplayKey(nameA);
+    const std::string kb = settings::NormalizeCrossplayKey(nameB);
+    return !ka.empty() && !kb.empty() && ka == kb;
 }
 
 // --- friends ------------------------------------------------------------------------------------------------
-int Rank(const steamlink::Friend& f, uint32_t appId) {
-    if (f.refix) return IsSameGameAppId(f.appId, appId) ? 0 : 1;
+int Rank(const steamlink::Friend& f, uint32_t appId, const std::string& localGameName) {
+    if (f.refix) return IsSameGameAppId(f.appId, appId, f.gameName, localGameName) ? 0 : 1;
     if (f.playing) return 2;
     return f.personaState ? 3 : 4;
 }
@@ -87,9 +91,9 @@ ImU32 PersonaColor(const steamlink::Friend& f) {
 }
 
 // The same words Steam uses, plus which game a ReFix friend plays.
-std::string PersonaLabel(const steamlink::Friend& f, uint32_t appId) {
+std::string PersonaLabel(const steamlink::Friend& f, uint32_t appId, const std::string& localGameName) {
     if (f.refix) {
-        if (IsSameGameAppId(f.appId, appId)) return T("Playing this game with ReFix", "Jugando a este juego con ReFix");
+        if (IsSameGameAppId(f.appId, appId, f.gameName, localGameName)) return T("Playing this game with ReFix", "Jugando a este juego con ReFix");
         std::string game = f.gameName.empty() ? apps::Name(f.appId) : f.gameName;
         if (game.empty()) game = T("another game", "otro juego");
         return std::string(T("Playing ", "Jugando a ")) + game + T(" with ReFix", " con ReFix");
@@ -188,43 +192,45 @@ void Bullet(const char* text, ImU32 col = ui::color::Muted) {
 
 bool App::SteamPanelVisible() const {
 #if REFIX_STEAM_LINK
-    return SteamInstalled() && steamlink::GetState() != State::Off;
+    return SteamInstalled() && steamlink::SteamState() != State::Off;
 #else
     return false;
 #endif
 }
 
-// Top bar: Steam mark, "Steam" and the state; the dot pulses while connecting. Returns the new left edge.
+// Top bar: ReFix Online emblem, "ReFix Online" and the live state; the dot pulses while connecting.
 float App::DrawSteamButton(float right, float cy) {
 #if !REFIX_STEAM_LINK
     (void)cy;
     return right;
 #else
-    if (!SteamInstalled()) return right;
+    const bool hasEosTunnel = settings::HasConfiguredEosTunnel();
+    if (!SteamInstalled() && !hasEosTunnel) return right;
     const State st = steamlink::GetState();
     const ui::Fonts& f = ui::F();
     const std::string label = StateLabel(st);
-    const float nameW = f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, "Steam").x;
+    const char* title = "ReFix Online";
+    const float nameW = f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, title).x;
     const float stateW = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, 0, label.c_str()).x;
     const float h = ui::S(kPillH), w = ui::S(8 + 24 + 10) + std::max(nameW, stateW) + ui::S(14 + 10 + 12);
     const ImVec2 p0(right - w, cy - h * 0.5f), p1(right, cy + h * 0.5f);
     ImGui::SetCursorScreenPos(p0);
-    if (ui::Clicked(ui::NavButton("##steambtn", ImVec2(w, h)))) steamConfirm_ = true;
+    if (ui::Clicked(ui::NavButton("##refixonlinebtn", ImVec2(w, h)))) steamConfirm_ = true;
     const bool hover = ImGui::IsItemHovered();
     if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    ui::Tooltip(T("Steam online services: play with your Steam friends over the Internet. Click to turn them on or off.",
-                  "Servicios online de Steam: juega con tus amigos de Steam por Internet. Haz clic para activarlos o desactivarlos."));
+    ui::Tooltip(T("ReFix Online: play with friends over Steam or BYO EOS tunnels. Turn off for LAN-only mode.",
+                  "ReFix Online: juega con amigos mediante Steam o túnel BYO EOS. Desactívalo para modo LAN."));
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImU32 col = StateColor(st);
     const bool on = st == State::Online || st == State::Starting;
     dl->AddRectFilled(p0, p1, on ? ui::Fade(col, hover ? 0.22f : 0.14f) : (hover ? ui::color::RowHover : ui::color::PanelRaised), h * 0.5f);
     dl->AddRect(p0, p1, on ? ui::Fade(col, 0.7f) : ui::color::Border, h * 0.5f, 0, on ? ui::S(1.5f) : 1.0f);
     const ImVec2 logo(p0.x + ui::S(8 + 12), cy);
-    ui::DrawSteamLogo(dl, logo, ui::S(12), on ? IM_COL32(240, 244, 248, 255) : ui::color::Muted, ui::color::SteamBlue);
+    ui::DrawRefixOnlineLogo(dl, logo, ui::S(12), on ? ui::color::Accent : ui::color::Muted, ui::color::PanelRaised);
     const float tx = p0.x + ui::S(8 + 24 + 10);
-    dl->AddText(f.strong, f.strong->FontSize, ImVec2(tx, cy - f.strong->FontSize * 0.95f), on ? ui::color::Text : ui::color::Muted, "Steam");
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(tx, cy - f.strong->FontSize * 0.95f), on ? ui::color::Text : ui::color::Muted, title);
     dl->AddText(f.caption, f.caption->FontSize, ImVec2(tx, cy + ui::S(1)), col, label.c_str());
-    // State dot; it breathes while Steam is starting.
+    // State dot; it breathes while connecting.
     const float dotR = ui::S(4.5f) * (st == State::Starting ? 0.75f + 0.5f * Pulse(6.0f) : 1.0f);
     dl->AddCircleFilled(ImVec2(p1.x - ui::S(14), cy), dotR, col, 16);
     if (st == State::Online) dl->AddCircle(ImVec2(p1.x - ui::S(14), cy), ui::S(4.5f) + ui::S(3) * Pulse(2.0f), ui::Fade(col, 0.35f), 16);
@@ -243,31 +249,31 @@ void App::DrawSteamConfirm() {
     const bool turningOn = st == State::Off || st == State::Failed;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    ui::DrawSteamLogo(dl, ImVec2(at.x + ui::S(16), at.y + ui::S(16)), ui::S(16), IM_COL32(240, 244, 248, 255), ui::color::SteamBlue);
+    ui::DrawRefixOnlineLogo(dl, ImVec2(at.x + ui::S(16), at.y + ui::S(16)), ui::S(16), ui::color::Accent, ui::color::PanelRaised);
     ImGui::SetCursorScreenPos(ImVec2(at.x + ui::S(44), at.y + ui::S(3)));
     ImGui::PushFont(ui::F().heading);
-    ImGui::TextUnformatted(turningOn ? T("Turn on Steam online services?", "¿Activar los servicios online de Steam?")
-                                     : T("Turn off Steam online services?", "¿Desactivar los servicios online de Steam?"));
+    ImGui::TextUnformatted(turningOn ? T("Turn on ReFix Online?", "¿Activar ReFix Online?")
+                                     : T("Turn off ReFix Online?", "¿Desactivar ReFix Online?"));
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, ui::S(10)));
     ImGui::PushFont(ui::F().body);
     if (turningOn) {
         if (st == State::Failed && !steamlink::LastError().empty())
             Bullet((std::string(T("Last try: ", "Último intento: ")) + steamlink::LastError()).c_str(), ui::color::Danger);
-        Bullet(T("ReFix opens Steam if it is closed and signs in as Spacewar: your friends will see you playing Spacewar.",
-                 "ReFix abre Steam si está cerrado y se conecta como Spacewar: tus amigos te verán jugando a Spacewar."));
-        Bullet(T("Your Steam friends who use ReFix can see your games and join them over the Internet. Players on your LAN can play with them through this PC.",
-                 "Tus amigos de Steam que usen ReFix podrán ver tus partidas y unirse por Internet. Los jugadores de tu LAN podrán jugar con ellos a través de este PC."));
-        Bullet(T("Only your Steam friends can connect, through Steam's network. The game itself never talks to Steam.",
-                 "Solo tus amigos de Steam pueden conectarse, a través de la red de Steam. El juego en sí nunca habla con Steam."));
-        Bullet(T("If Steam closes, online play with friends stops. LAN play keeps working.",
-                 "Si Steam se cierra, el juego online con amigos se corta. El juego en LAN sigue funcionando."));
+        Bullet(T("Connects using your active ReFix Online tunnel (Steam Bridge, BYO EOS Tunnel, or Hybrid).",
+                 "Se conecta usando tu túnel activo de ReFix Online (puente de Steam, túnel BYO EOS o híbrido)."));
+        Bullet(T("When Steam Bridge is active, your Steam friends list and invites work normally through Spacewar or your chosen bridge AppID.",
+                 "Cuando el puente de Steam está activo, tus amigos e invitaciones de Steam funcionan normalmente mediante Spacewar o tu AppID puente."));
+        Bullet(T("Crossplay is preserved across Steam, Epic, and Microsoft Store builds using the same mode.",
+                 "Se mantiene el crossplay entre versiones de Steam, Epic y Microsoft Store que usen el mismo modo."));
+        Bullet(T("If turned off or disconnected, the game stays in LAN mode.",
+                 "Si se desactiva o desconecta, el juego queda en modo LAN."));
     } else {
         Bullet(T("You go back to playing on your LAN only.", "Vuelves a jugar solo en tu LAN."));
-        Bullet(T("Steam friends who are in your game through Steam are disconnected.",
-                 "Los amigos que estén en tu partida a través de Steam se desconectarán."));
-        Bullet(T("The friends list is hidden. Your profiles and saves stay as they are.",
-                 "La lista de amigos se oculta. Tus perfiles y partidas guardadas no cambian."));
+        Bullet(T("Remote friends connected through Steam or BYO EOS tunnels are disconnected.",
+                 "Los amigos conectados mediante Steam o túnel BYO EOS se desconectarán."));
+        Bullet(T("Your profiles and saves stay as they are.",
+                 "Tus perfiles y partidas guardadas no cambian."));
     }
     ImGui::PopFont();
     ImGui::Dummy(ImVec2(0, ui::S(12)));
@@ -291,6 +297,7 @@ void App::DrawSteamConfirm() {
             }
             steamlink::SetLocalGame(appId_);
             steamlink::SetLocalGameName(ToUtf8(gameTitle_));
+            steamlink::SetCrossplayBucket(settings::NormalizeCrossplayKey(ToUtf8(gameTitle_)));
             steamlink::Enable();
         } else {
             const bool wasOfficial = settings::IsOfficialServersActive();
@@ -300,7 +307,7 @@ void App::DrawSteamConfirm() {
                 langRestartPending_ = true;
                 restartIsEmulation_ = true;
                 restartToOfficial_ = false;
-                langRestartLabel_ = T("Steam online services turned off", "Servicios online de Steam desactivados");
+                langRestartLabel_ = T("ReFix Online turned off", "ReFix Online desactivado");
             }
         }
     }
@@ -492,7 +499,7 @@ void App::DrawLinkedProfileRow(const steamlink::Friend* fr, const PlayerRow& row
     } else if (!row.p.game.empty()) {
         statusText = std::string(T("Playing ", "Jugando a ")) + row.p.game;
     } else if (fr) {
-        statusText = PersonaLabel(*fr, appId_);
+        statusText = PersonaLabel(*fr, appId_, ToUtf8(gameTitle_));
     } else {
         statusText = T("Playing with ReFix", "Jugando con ReFix");
     }
@@ -566,7 +573,7 @@ void App::DrawFriendRow(const steamlink::Friend& fr, float width) {
     const std::string name = ui::Ellipsize(fr.name, textW);
     ImGui::PopFont();
     // In ReFix per Steam, but no presence through the tunnel yet: say why there is no invite or join.
-    std::string label = PersonaLabel(fr, appId_);
+    std::string label = PersonaLabel(fr, appId_, ToUtf8(gameTitle_));
     ImU32 statusCol = col;
     auto wait = friendWait_.find(fr.steamId);
     if (!row && wait != friendWait_.end()) {
@@ -577,10 +584,10 @@ void App::DrawFriendRow(const steamlink::Friend& fr, float width) {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ui::S(420));
             ImGui::TextUnformatted(T("Steam says this friend plays this game with ReFix, but nothing has arrived from their game through "
-                                      "Steam's network. Both of you need ReFix 2.4 or newer with Steam online services on. "
+                                      "Steam's network. Both of you need ReFix 2.4 or newer with ReFix Online on. "
                                       "If it stays like this, turn on [Debug] EnableLog in ReFix.ini on both PCs and send both ReFix.log files.",
                                       "Steam dice que este amigo juega a este juego con ReFix, pero no llega nada de su juego por la red "
-                                      "de Steam. Los dos necesitáis ReFix 2.4 o posterior con los servicios online de Steam activados. "
+                                      "de Steam. Los dos necesitáis ReFix 2.4 o posterior con ReFix Online activado. "
                                       "Si sigue así, activad [Debug] EnableLog en ReFix.ini en los dos PCs y enviad los dos ReFix.log."));
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
@@ -600,10 +607,11 @@ void App::DrawFriendRow(const steamlink::Friend& fr, float width) {
 }
 
 void App::DrawFriends(ImVec2 pos, ImVec2 size) {
-    const State st = steamlink::GetState();
+    const State st = steamlink::SteamState();
+    const std::string localGameName = ToUtf8(gameTitle_);
     std::vector<steamlink::Friend> friends = steamlink::Friends();
     std::sort(friends.begin(), friends.end(), [&](const steamlink::Friend& a, const steamlink::Friend& b) {
-        const int ra = Rank(a, appId_), rb = Rank(b, appId_);
+        const int ra = Rank(a, appId_, localGameName), rb = Rank(b, appId_, localGameName);
         if (ra != rb) return ra < rb;
         return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
     });
@@ -689,7 +697,7 @@ void App::DrawFriends(ImVec2 pos, ImVec2 size) {
         }
         // Standalone virtual profiles whose Steam gateway friend is offline or not in refix
         for (const PlayerRow& r : rows_) {
-            if (!steamlink::IsVirtual(r.p.ip)) continue;
+            if (!steamlink::IsSteamVirtual(r.p.ip)) continue;
             uint64_t owner = steamlink::SteamIdOf(r.p.ip);
             const steamlink::Friend* ownerFr = nullptr;
             for (const auto& fr : friends) {
@@ -745,7 +753,7 @@ void App::DrawFriends(ImVec2 pos, ImVec2 size) {
             }
 
             for (const PlayerRow& r : rows_) {
-                if (!steamlink::IsVirtual(r.p.ip)) continue;
+                if (!steamlink::IsSteamVirtual(r.p.ip)) continue;
                 if (drawnProfiles.count(r.p.steamId)) continue;
                 uint64_t owner = steamlink::SteamIdOf(r.p.ip);
                 const steamlink::Friend* ownerFr = nullptr;

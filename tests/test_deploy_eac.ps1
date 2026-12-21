@@ -425,6 +425,67 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     Assert-True ($ini10Fresh -match "(?m)^DeviceIdAuth\s*=\s*false\s*$") "Case 10 fresh ini must default EOS DeviceIdAuth=false in goldberg mode"
     Write-Output "[PASS] Case 10: EOS re-deploy respects explicit Mode/DeviceIdAuth with warning; fresh ini gets LAN defaults"
 
+    # ------------------------------------------------------------------
+    # Case 11: ReFix Online BYO EOS helper deploy (no Valve DLL needed),
+    #          lan_offline exclusion, official EOS/MS Store INI preservation,
+    #          and Uninstall_ReFix.bat cleanup
+    # ------------------------------------------------------------------
+    $c11 = Join-Path $tmpRoot "refix_online_case"
+    $c11Plug = Join-Path $c11 "Game_Data\Plugins\x86_64"
+    New-Item -ItemType Directory -Path (Join-Path $c11 "Game_Data\Managed"), $c11Plug -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c11 "Game.exe")
+    [System.IO.File]::WriteAllBytes((Join-Path $c11Plug "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIG_STEAM"))
+
+    $fakeBin11 = Join-Path $tmpRoot "fake_bin11"
+    New-Item -ItemType Directory -Path (Join-Path $fakeBin11 "lan"), (Join-Path $fakeBin11 "lan_offline") -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $binDir "lan\steam_api64.dll") -Destination (Join-Path $fakeBin11 "lan\steam_api64.dll") -Force
+    Copy-Item -LiteralPath (Join-Path $binDir "lan_offline\steam_api64.dll") -Destination (Join-Path $fakeBin11 "lan_offline\steam_api64.dll") -Force
+    if (Test-Path (Join-Path $binDir "lan\refix_eoshost64.exe")) {
+        Copy-Item -LiteralPath (Join-Path $binDir "lan\refix_eoshost64.exe") -Destination (Join-Path $fakeBin11 "lan\refix_eoshost64.exe") -Force
+    } else {
+        [System.IO.File]::WriteAllBytes((Join-Path $fakeBin11 "lan\refix_eoshost64.exe"), [System.Text.Encoding]::ASCII.GetBytes("MOCK_EOSHOST64"))
+    }
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c11 -BinDir $fakeBin11 -ExeDir $c11 `
+        -OnlineMode "lan" -OverlayMode "refix" -GameName "OnlineTest" -RealAppId "123456" -MaskAppId "123456" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 11 mixed deploy exited with $LASTEXITCODE"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c11Plug "refix_eoshost64.exe")) "Case 11 refix_eoshost64.exe must deploy in Mixed mode without Valve DLL"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c11Plug "refix_steamlink64.dll"))) "Case 11 refix_steamlink64.dll must NOT appear when Valve DLL is absent"
+
+    # Inject official EOS/MS Store modes + non-secret [EosTunnel] + bogus ClientSecret and redeploy
+    $ini11Path = Join-Path $c11 "ReFix.ini"
+    $ini11 = Get-Content $ini11Path -Raw
+    $ini11 = $ini11 -replace "(?s)\[EOS\]\r?\nMode\s*=\s*[^\r\n]+\r?\nDeviceIdAuth\s*=\s*[^\r\n]+", "[EOS]`r`nMode = official`r`nDeviceIdAuth = false"
+    $ini11 += "`r`n[MicrosoftStore]`r`nMode = official`r`n`r`n[EosTunnel]`r`nTunnelMode = both`r`nProductId = prod-test`r`nClientSecret = MUST_NOT_COPY`r`n"
+    [System.IO.File]::WriteAllText($ini11Path, $ini11)
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c11 -BinDir $fakeBin11 -ExeDir $c11 `
+        -OnlineMode "lan" -OverlayMode "refix" -GameName "OnlineTest" -RealAppId "123456" -MaskAppId "123456" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 11 mixed redeploy exited with $LASTEXITCODE"
+    $ini11After = Get-Content $ini11Path -Raw
+    Assert-True ($ini11After -match "(?s)\[EOS\].*?Mode\s*=\s*official\s*\r?\nDeviceIdAuth\s*=\s*false") "Case 11 [EOS] Mode=official must preserve DeviceIdAuth=false"
+    Assert-True ($ini11After -match "(?s)\[MicrosoftStore\].*?Mode\s*=\s*official") "Case 11 [MicrosoftStore] Mode=official must be preserved"
+    Assert-True ($ini11After -match "(?s)\[EosTunnel\].*?TunnelMode\s*=\s*both" -and $ini11After -match "ProductId\s*=\s*prod-test") "Case 11 non-secret [EosTunnel] keys must be preserved"
+    Assert-True ($ini11After -notmatch "MUST_NOT_COPY") "Case 11 ClientSecret must never be emitted by deploy_helper"
+
+    # Pure LAN (lanoffline) must remove refix_eoshost64.exe
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c11 -BinDir $fakeBin11 -ExeDir $c11 `
+        -OnlineMode "lanoffline" -OverlayMode "refix" -GameName "OnlineTest" -RealAppId "123456" -MaskAppId "123456" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 11 lanoffline deploy exited with $LASTEXITCODE"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c11Plug "refix_eoshost64.exe"))) "Case 11 lanoffline must exclude and delete stale refix_eoshost64.exe"
+
+    # Uninstall_ReFix.bat must clean up refix_eoshost64.exe and refix_eoshost.exe
+    [System.IO.File]::WriteAllBytes((Join-Path $c11Plug "refix_eoshost64.exe"), [System.Text.Encoding]::ASCII.GetBytes("STALE64"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c11Plug "refix_eoshost.exe"), [System.Text.Encoding]::ASCII.GetBytes("STALE32"))
+    $uninstBat = Join-Path $repoRoot "Uninstall_ReFix.bat"
+    & cmd.exe /c "`"$uninstBat`" `"$c11`" <nul" | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c11Plug "refix_eoshost64.exe"))) "Case 11 Uninstall_ReFix.bat must remove refix_eoshost64.exe"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c11Plug "refix_eoshost.exe"))) "Case 11 Uninstall_ReFix.bat must remove refix_eoshost.exe"
+    Write-Output "[PASS] Case 11: ReFix Online BYO EOS helper deploy, lan_offline exclusion, official modes, and uninstall cleanup"
+
     Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {

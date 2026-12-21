@@ -1735,6 +1735,7 @@ struct ReFixConfig {
     std::string language = "english";
     std::string getAppIdMode = "auto";
     bool bypassLicenseCheck = true;
+    bool msStoreOfficial = false;
 
     bool enableLobbyFilter = false;
     char lobbyFilterKey[64] = "game_filter";
@@ -1888,6 +1889,11 @@ static void LoadConfig() {
     g_config.language = bufLang;
     ReFix_MultiInstanceConfigure(ReadBool("User", "AllowMultipleInstances", true));
     g_config.bypassLicenseCheck = ReadBool("Steam", "BypassLicenseCheck", true);
+    {
+        char bufMsMode[32] = "";
+        ReadString("MicrosoftStore", "Mode", "emulated", bufMsMode, sizeof(bufMsMode));
+        g_config.msStoreOfficial = (_stricmp(bufMsMode, "official") == 0);
+    }
 
     char bufAppIdMode[32] = "";
     ReadString("Steam", "GetAppIdMode", "auto", bufAppIdMode, sizeof(bufAppIdMode));
@@ -5367,6 +5373,7 @@ static bool IsHelperOrToolProcess() {
         if (
 #if REFIX_STEAM_LINK
             s.find("refix_steamhost") != std::string::npos ||
+            s.find("refix_eoshost") != std::string::npos ||
 #endif
             s.find("gamelaunchhelper") != std::string::npos ||
             s.find("refixmod") != std::string::npos ||
@@ -5790,7 +5797,7 @@ static void ReFixInitializePost(bool success) {
         refix::playfab::Initialize(); // Generic PlayFab HTTP / Multiplayer / Party LAN+WAN layer (no-op if unused)
         ReFixOverlay::Start();        // Shift+Tab overlay, LAN presence and invites
         ReFixIL2CPP::Initialize();     // Generic IL2CPP bridge and hooks (no-op without GameAssembly.dll)
-        refix::entitlements::InstallXStoreHooks(g_config.bypassLicenseCheck);
+        refix::entitlements::InstallXStoreHooks(g_config.bypassLicenseCheck && !g_config.msStoreOfficial);
         // Game-specific built-ins run only when the game's own mod asks for them (signed manifest "features").
         if (refix::mods::GameFeatureRequested("csgo.operation_patch")) {
             refix::csgo::ApplyOperationPatch(); // later operation missions, before the game reads items_game
