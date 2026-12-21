@@ -68,6 +68,14 @@ void Dispatcher::Unregister(EOS_NotificationId id) {
     }
 }
 
+bool Dispatcher::IsRegistered(EOS_NotificationId id) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& h : m_handlers) {
+        if (h.Id == id) return true;
+    }
+    return false;
+}
+
 std::vector<NotifyHandler> Dispatcher::Handlers(NotifyKind kind) const {
     std::vector<NotifyHandler> out;
     std::lock_guard<std::mutex> lock(m_mutex);

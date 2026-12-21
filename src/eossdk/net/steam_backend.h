@@ -91,6 +91,7 @@ public:
                        const std::string& puid, const std::string& name, bool joined)> OnMemberChanged;
     std::function<void(const std::string& lobbyId, uint64_t fromSteamId)>        OnInviteReceived;
     std::function<void(const std::string& lobbyId, uint64_t fromSteamId)>        OnJoinRequested;
+    std::function<bool(const std::string& lobbyId)>                              IsLobbyKnown;
 
     // The AppID published so other emulators recognise the lobby as belonging
     // to this game, and the one we look for in theirs.

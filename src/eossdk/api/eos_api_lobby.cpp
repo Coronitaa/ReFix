@@ -195,6 +195,8 @@ void RaiseMemberUpdate(const std::string& lobbyId, const std::string& puid) {
         });
 }
 
+void DispatchAcceptedInvite(const std::string& lobbyId, const std::string& fromPuid, bool allowDefer);
+
 // Wire the directory's events into EOS notifications exactly once.
 void InstallDirectoryEvents() {
     static bool installed = false;
@@ -252,44 +254,7 @@ void InstallDirectoryEvents() {
     // Route accepted invites only to the matching EOS surface (Lobby vs Session),
     // never broadcasting both simultaneously for the same UiEventId.
     ev.OnInviteAccepted = [](const std::string& lobbyId, const std::string& fromPuid) {
-        EOS_ProductUserId local = Identity::Get().LocalPuid();
-        EOS_UI_EventId evId = LobbyDirectory::Get().AllocateUiEvent(lobbyId);
-        LobbyRecord rec;
-        const bool isSession = LobbyDirectory::Get().Get(lobbyId, rec) && IsSessionLobbyRecord(rec);
-        if (isSession) {
-            Dispatcher::Get().Broadcast<EOS_Sessions_JoinSessionAcceptedCallbackInfo>(
-                NotifyKind::JoinSessionAccepted, [local, evId](void* clientData) {
-                    EOS_Sessions_JoinSessionAcceptedCallbackInfo info{};
-                    info.ClientData  = clientData;
-                    info.LocalUserId = local;
-                    info.UiEventId   = evId;
-                    return info;
-                });
-        } else {
-            Dispatcher::Get().Broadcast<EOS_Lobby_JoinLobbyAcceptedCallbackInfo>(
-                NotifyKind::JoinLobbyAccepted, [local, evId](void* clientData) {
-                    EOS_Lobby_JoinLobbyAcceptedCallbackInfo info{};
-                    info.ClientData   = clientData;
-                    info.LocalUserId  = local;
-                    info.UiEventId    = evId;
-                    return info;
-                });
-        }
-        EOS_EpicAccountId localEaid = Identity::Get().LocalEaid();
-        EOS_EpicAccountId targetEaid = IdRegistry::Get().Eaid(
-            Identity::Get().FindByPuid(fromPuid) ? Identity::Get().FindByPuid(fromPuid)->Eaid : "");
-        Dispatcher::Get().Broadcast<EOS_Presence_JoinGameAcceptedCallbackInfo>(
-            NotifyKind::PresenceJoinGameAccepted, [lobbyId, localEaid, targetEaid, evId](void* clientData) {
-                EOS_Presence_JoinGameAcceptedCallbackInfo info{};
-                info.ClientData   = clientData;
-                info.JoinInfo     = lobbyId.c_str();
-                info.LocalUserId  = localEaid;
-                info.TargetUserId = targetEaid;
-                info.UiEventId    = evId;
-                return info;
-            });
-        RFLOG(Lobby, "invite accepted through Steam for %s %s (from %s, uiEvent=%llu)",
-              isSession ? "session" : "lobby", lobbyId.c_str(), fromPuid.c_str(), (unsigned long long)evId);
+        DispatchAcceptedInvite(lobbyId, fromPuid, true);
     };
 
     LobbyDirectory::Get().SetEvents(std::move(ev));
@@ -727,10 +692,252 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_Lobby_CreateLobbySearch(EOS_HLobby Handle, con
     return ER::EOS_Success;
 }
 
+namespace {
+
+// An accepted invite can arrive before the title has registered the notify
+// handler that would receive it (the game is still starting up, or it only
+// registers its session/presence handlers after the Steam overlay hands the
+// join over). Such invites wait here, in arrival order, and are retried on
+// the platform tick until the matching handler appears or they expire.
+// Presence delivery alone never completes an invite: a title waiting on
+// JoinLobby/JoinSession must still get its primary callback, so presence is
+// tracked separately and the invite stays queued for the primary surface.
+struct PendingAcceptedInvite {
+    std::string    LobbyId;
+    std::string    FromPuid;
+    uint64_t       CreatedMs = 0;
+    EOS_UI_EventId UiEventId = EOS_UI_EVENTID_INVALID;
+    bool           PresenceDelivered = false;
+};
+std::mutex                          g_pendingInviteMutex;
+std::deque<PendingAcceptedInvite>   g_pendingAcceptedInvites;
+bool                                g_pendingFlushScheduled = false;
+constexpr uint64_t kPendingAcceptedInviteTtlMs = 30000;
+constexpr size_t   kMaxPendingAcceptedInvites  = 8;
+constexpr uint32_t kPendingInviteRetryMs       = 250;
+
+void FlushPendingAcceptedInvites();
+
+// Session/presence notify registration lives outside this file, so there is
+// no registration hook to flush from for those surfaces; retrying on the
+// tick (which is also where the callbacks would run) covers every surface,
+// lobby included, shortly after its handler registers.
+void SchedulePendingInviteFlush() {
+    {
+        std::lock_guard<std::mutex> lock(g_pendingInviteMutex);
+        if (g_pendingFlushScheduled || g_pendingAcceptedInvites.empty()) return;
+        g_pendingFlushScheduled = true;
+    }
+    Dispatcher::Get().PostAfter(kPendingInviteRetryMs, []() {
+        {
+            std::lock_guard<std::mutex> lock(g_pendingInviteMutex);
+            g_pendingFlushScheduled = false;
+        }
+        FlushPendingAcceptedInvites();
+    });
+}
+
+struct AcceptedInviteDelivery {
+    bool           Primary  = false;   // lobby/session handler got it
+    bool           Presence = false;   // presence handler got it (this attempt)
+    EOS_UI_EventId UiEventId = EOS_UI_EVENTID_INVALID;
+};
+
+// Broadcasts to whichever matching handlers exist right now. Allocates a
+// UiEvent only when something is actually delivered, and reuses the pending
+// invite's event so presence-first and primary-later share one UiEventId.
+AcceptedInviteDelivery TryDispatchAcceptedInvite(const PendingAcceptedInvite& invite) {
+    const std::string& lobbyId  = invite.LobbyId;
+    const std::string& fromPuid = invite.FromPuid;
+    LobbyRecord rec;
+    const bool isSession = LobbyDirectory::Get().Get(lobbyId, rec) && IsSessionLobbyRecord(rec);
+    const bool hasPrimary = isSession
+        ? (!Dispatcher::Get().Handlers(NotifyKind::JoinSessionAccepted).empty() ||
+           !Dispatcher::Get().Handlers(NotifyKind::SessionInviteAccepted).empty())
+        : (!Dispatcher::Get().Handlers(NotifyKind::JoinLobbyAccepted).empty() ||
+           !Dispatcher::Get().Handlers(NotifyKind::LobbyInviteAccepted).empty());
+    const bool wantPresence = !invite.PresenceDelivered &&
+        !Dispatcher::Get().Handlers(NotifyKind::PresenceJoinGameAccepted).empty();
+    AcceptedInviteDelivery delivery;
+    delivery.UiEventId = invite.UiEventId;
+    if (!hasPrimary && !wantPresence) return delivery;
+
+    EOS_ProductUserId local = Identity::Get().LocalPuid();
+    EOS_ProductUserId from  = IdRegistry::Get().Puid(fromPuid);
+    if (delivery.UiEventId == EOS_UI_EVENTID_INVALID)
+        delivery.UiEventId = LobbyDirectory::Get().AllocateUiEvent(lobbyId);
+    const EOS_UI_EventId evId = delivery.UiEventId;
+
+    if (isSession) {
+        if (!Dispatcher::Get().Handlers(NotifyKind::JoinSessionAccepted).empty()) {
+            Dispatcher::Get().Broadcast<EOS_Sessions_JoinSessionAcceptedCallbackInfo>(
+                NotifyKind::JoinSessionAccepted, [local, evId](void* clientData) {
+                    EOS_Sessions_JoinSessionAcceptedCallbackInfo info{};
+                    info.ClientData  = clientData;
+                    info.LocalUserId = local;
+                    info.UiEventId   = evId;
+                    return info;
+                });
+            delivery.Primary = true;
+        } else if (!Dispatcher::Get().Handlers(NotifyKind::SessionInviteAccepted).empty()) {
+            const std::string inviteId = "steam:" + lobbyId + ":" + fromPuid;
+            LobbyDirectory::Get().RememberInvite(inviteId, lobbyId);
+            Dispatcher::Get().Broadcast<EOS_Sessions_SessionInviteAcceptedCallbackInfo>(
+                NotifyKind::SessionInviteAccepted, [inviteId, lobbyId, local, from](void* clientData) {
+                    EOS_Sessions_SessionInviteAcceptedCallbackInfo info{};
+                    info.ClientData   = clientData;
+                    info.SessionId    = lobbyId.c_str();
+                    info.LocalUserId  = local;
+                    info.TargetUserId = from;
+                    info.InviteId     = inviteId.c_str();
+                    return info;
+                });
+            delivery.Primary = true;
+        }
+    } else {
+        if (!Dispatcher::Get().Handlers(NotifyKind::JoinLobbyAccepted).empty()) {
+            Dispatcher::Get().Broadcast<EOS_Lobby_JoinLobbyAcceptedCallbackInfo>(
+                NotifyKind::JoinLobbyAccepted, [local, evId](void* clientData) {
+                    EOS_Lobby_JoinLobbyAcceptedCallbackInfo info{};
+                    info.ClientData   = clientData;
+                    info.LocalUserId  = local;
+                    info.UiEventId    = evId;
+                    return info;
+                });
+            delivery.Primary = true;
+        } else if (!Dispatcher::Get().Handlers(NotifyKind::LobbyInviteAccepted).empty()) {
+            const std::string inviteId = "steam:" + lobbyId + ":" + fromPuid;
+            LobbyDirectory::Get().RememberInvite(inviteId, lobbyId);
+            Dispatcher::Get().Broadcast<EOS_Lobby_LobbyInviteAcceptedCallbackInfo>(
+                NotifyKind::LobbyInviteAccepted, [inviteId, lobbyId, local, from](void* clientData) {
+                    EOS_Lobby_LobbyInviteAcceptedCallbackInfo info{};
+                    info.ClientData   = clientData;
+                    info.InviteId     = inviteId.c_str();
+                    info.LocalUserId  = local;
+                    info.TargetUserId = from;
+                    info.LobbyId      = lobbyId.c_str();
+                    return info;
+                });
+            delivery.Primary = true;
+        }
+    }
+    if (wantPresence) {
+        EOS_EpicAccountId localEaid = Identity::Get().LocalEaid();
+        EOS_EpicAccountId targetEaid = IdRegistry::Get().Eaid(
+            Identity::Get().FindByPuid(fromPuid) ? Identity::Get().FindByPuid(fromPuid)->Eaid : "");
+        Dispatcher::Get().Broadcast<EOS_Presence_JoinGameAcceptedCallbackInfo>(
+            NotifyKind::PresenceJoinGameAccepted, [lobbyId, localEaid, targetEaid, evId](void* clientData) {
+                EOS_Presence_JoinGameAcceptedCallbackInfo info{};
+                info.ClientData   = clientData;
+                info.JoinInfo     = lobbyId.c_str();
+                info.LocalUserId  = localEaid;
+                info.TargetUserId = targetEaid;
+                info.UiEventId    = evId;
+                return info;
+            });
+        delivery.Presence = true;
+    }
+    return delivery;
+}
+
+void DispatchAcceptedInvite(const std::string& lobbyId, const std::string& fromPuid, bool allowDefer) {
+    PendingAcceptedInvite invite;
+    invite.LobbyId   = lobbyId;
+    invite.FromPuid  = fromPuid;
+    invite.CreatedMs = NowMs();
+    const AcceptedInviteDelivery delivery = TryDispatchAcceptedInvite(invite);
+    if (delivery.Primary) {
+        RFLOG(Lobby, "invite accepted through Steam for %s (from %s, uiEvent=%llu, presence=%d)",
+              lobbyId.c_str(), fromPuid.c_str(), (unsigned long long)delivery.UiEventId,
+              delivery.Presence ? 1 : 0);
+        return;
+    }
+    if (!allowDefer) {
+        RFLOG(Lobby, "invite accepted for %s not delivered: no lobby/session handler registered",
+              lobbyId.c_str());
+        return;
+    }
+    // No primary handler yet (presence alone does not count): queue it
+    // instead of dropping it. Never silently overwrite an earlier invite.
+    invite.UiEventId         = delivery.UiEventId;
+    invite.PresenceDelivered = delivery.Presence;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingInviteMutex);
+        for (auto& pending : g_pendingAcceptedInvites) {
+            if (pending.LobbyId == lobbyId && pending.FromPuid == fromPuid) {
+                pending.PresenceDelivered = pending.PresenceDelivered || delivery.Presence;
+                if (pending.UiEventId == EOS_UI_EVENTID_INVALID)
+                    pending.UiEventId = delivery.UiEventId;
+                RFLOG(Lobby, "invite accepted for %s already pending; keeping the earlier entry",
+                      lobbyId.c_str());
+                return;
+            }
+        }
+        if (g_pendingAcceptedInvites.size() >= kMaxPendingAcceptedInvites) {
+            RFLOG(Lobby, "invite accepted for %s rejected: %zu invites already pending "
+                         "without a lobby/session handler (presenceDelivered=%d)",
+                  lobbyId.c_str(), g_pendingAcceptedInvites.size(), delivery.Presence ? 1 : 0);
+            return;
+        }
+        g_pendingAcceptedInvites.push_back(invite);
+    }
+    RFLOG(Lobby, "invite accepted for %s deferred until a lobby/session handler registers "
+                 "(presenceDelivered=%d)",
+          lobbyId.c_str(), delivery.Presence ? 1 : 0);
+    SchedulePendingInviteFlush();
+}
+
+void FlushPendingAcceptedInvites() {
+    std::deque<PendingAcceptedInvite> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingInviteMutex);
+        pending.swap(g_pendingAcceptedInvites);
+    }
+    if (pending.empty()) return;
+    const uint64_t now = NowMs();
+    std::deque<PendingAcceptedInvite> stillPending;
+    for (auto& invite : pending) {
+        if (now - invite.CreatedMs > kPendingAcceptedInviteTtlMs) {
+            RFLOG(Lobby, "deferred invite for %s expired without a lobby/session handler "
+                         "(presenceDelivered=%d); dropping it",
+                  invite.LobbyId.c_str(), invite.PresenceDelivered ? 1 : 0);
+            continue;
+        }
+        const AcceptedInviteDelivery delivery = TryDispatchAcceptedInvite(invite);
+        if (delivery.Primary) {
+            RFLOG(Lobby, "deferred invite for %s delivered (from %s, uiEvent=%llu, presence=%d)",
+                  invite.LobbyId.c_str(), invite.FromPuid.c_str(),
+                  (unsigned long long)delivery.UiEventId,
+                  (invite.PresenceDelivered || delivery.Presence) ? 1 : 0);
+            continue;
+        }
+        invite.PresenceDelivered = invite.PresenceDelivered || delivery.Presence;
+        if (invite.UiEventId == EOS_UI_EVENTID_INVALID)
+            invite.UiEventId = delivery.UiEventId;
+        stillPending.push_back(invite);
+    }
+    if (!stillPending.empty()) {
+        std::lock_guard<std::mutex> lock(g_pendingInviteMutex);
+        // Anything queued while we were dispatching stays behind the older
+        // entries; a duplicate of a still-pending invite is not queued twice.
+        for (auto it = stillPending.rbegin(); it != stillPending.rend(); ++it) {
+            bool duplicate = false;
+            for (const auto& queued : g_pendingAcceptedInvites)
+                if (queued.LobbyId == it->LobbyId && queued.FromPuid == it->FromPuid)
+                    duplicate = true;
+            if (!duplicate) g_pendingAcceptedInvites.push_front(*it);
+        }
+    }
+    SchedulePendingInviteFlush();
+}
+
+} // namespace
+
 // --- notification registration ------------------------------------------
 #define REFIX_LOBBY_NOTIFY(FnName, OptionsType, CallbackType, Kind)                              \
     EOS_DECLARE_FUNC(EOS_NotificationId) FnName(EOS_HLobby Handle, const OptionsType* Options,   \
                                                 void* ClientData, const CallbackType Handler) {  \
+        if (!Handler) return EOS_INVALID_NOTIFICATIONID;                                         \
         StartOnline();                                                                           \
         return Dispatcher::Get().Register(NotifyKind::Kind, (void*)Handler, ClientData);         \
     }
@@ -739,10 +946,28 @@ REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLobbyUpdateReceived,       EOS_Lobby_AddNo
 REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLobbyMemberUpdateReceived, EOS_Lobby_AddNotifyLobbyMemberUpdateReceivedOptions, EOS_Lobby_OnLobbyMemberUpdateReceivedCallback, LobbyMemberUpdateReceived)
 REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLobbyMemberStatusReceived, EOS_Lobby_AddNotifyLobbyMemberStatusReceivedOptions, EOS_Lobby_OnLobbyMemberStatusReceivedCallback, LobbyMemberStatusReceived)
 REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLobbyInviteReceived,       EOS_Lobby_AddNotifyLobbyInviteReceivedOptions,       EOS_Lobby_OnLobbyInviteReceivedCallback,       LobbyInviteReceived)
-REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLobbyInviteAccepted,       EOS_Lobby_AddNotifyLobbyInviteAcceptedOptions,       EOS_Lobby_OnLobbyInviteAcceptedCallback,       LobbyInviteAccepted)
 REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLobbyInviteRejected,       EOS_Lobby_AddNotifyLobbyInviteRejectedOptions,       EOS_Lobby_OnLobbyInviteRejectedCallback,       LobbyInviteRejected)
-REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyJoinLobbyAccepted,         EOS_Lobby_AddNotifyJoinLobbyAcceptedOptions,         EOS_Lobby_OnJoinLobbyAcceptedCallback,         JoinLobbyAccepted)
 REFIX_LOBBY_NOTIFY(EOS_Lobby_AddNotifyLeaveLobbyRequested,       EOS_Lobby_AddNotifyLeaveLobbyRequestedOptions,       EOS_Lobby_OnLeaveLobbyRequestedCallback,       LeaveLobbyRequested)
+
+EOS_DECLARE_FUNC(EOS_NotificationId) EOS_Lobby_AddNotifyLobbyInviteAccepted(
+    EOS_HLobby Handle, const EOS_Lobby_AddNotifyLobbyInviteAcceptedOptions* Options,
+    void* ClientData, const EOS_Lobby_OnLobbyInviteAcceptedCallback Handler) {
+    if (!Handler) return EOS_INVALID_NOTIFICATIONID;
+    StartOnline();
+    EOS_NotificationId id = Dispatcher::Get().Register(NotifyKind::LobbyInviteAccepted, (void*)Handler, ClientData);
+    FlushPendingAcceptedInvites();
+    return id;
+}
+
+EOS_DECLARE_FUNC(EOS_NotificationId) EOS_Lobby_AddNotifyJoinLobbyAccepted(
+    EOS_HLobby Handle, const EOS_Lobby_AddNotifyJoinLobbyAcceptedOptions* Options,
+    void* ClientData, const EOS_Lobby_OnJoinLobbyAcceptedCallback Handler) {
+    if (!Handler) return EOS_INVALID_NOTIFICATIONID;
+    StartOnline();
+    EOS_NotificationId id = Dispatcher::Get().Register(NotifyKind::JoinLobbyAccepted, (void*)Handler, ClientData);
+    FlushPendingAcceptedInvites();
+    return id;
+}
 
 #define REFIX_LOBBY_UNNOTIFY(FnName)                                              \
     EOS_DECLARE_FUNC(void) FnName(EOS_HLobby Handle, EOS_NotificationId InId) {   \

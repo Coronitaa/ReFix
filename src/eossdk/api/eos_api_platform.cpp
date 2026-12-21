@@ -15,6 +15,16 @@
 #include "../eos_module.h"
 #include "../net/steam_backend.h"
 #include "../net/lobby_directory.h"
+#include "../sdk/eos_integratedplatform.h"
+#include "../sdk/eos_metrics.h"
+#include "../sdk/eos_ui.h"
+#include "../sdk/eos_version.h"
+#include <atomic>
+#include <unordered_set>
+
+struct EOS_IntegratedPlatformOptionsContainerHandle {
+    uint32_t Magic;
+};
 
 namespace refix {
 
@@ -40,6 +50,20 @@ using namespace refix;
 // ---------------------------------------------------------------------------
 // Initialisation
 // ---------------------------------------------------------------------------
+EOS_DECLARE_FUNC(const char*) EOS_GetVersion() {
+    return EOS_VERSION_STRING;
+}
+
+namespace {
+
+std::mutex g_ipMutex;
+std::unordered_set<EOS_IntegratedPlatformOptionsContainerHandle*> g_ipContainers;
+EOS_IntegratedPlatform_OnUserPreLogoutCallback g_ipPreLogoutFn = nullptr;
+void* g_ipPreLogoutData = nullptr;
+std::atomic<int32_t> g_toggleFriendsButton{ (int32_t)EOS_UI_EInputStateButtonFlags::EOS_UISBF_None };
+
+} // namespace
+
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Initialize(const EOS_InitializeOptions* Options) {
     const char* product = (Options && Options->ProductName) ? Options->ProductName : "<none>";
     const char* version = (Options && Options->ProductVersion) ? Options->ProductVersion : "<none>";
@@ -52,6 +76,12 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_Initialize(const EOS_InitializeOptions* Option
 
 EOS_DECLARE_FUNC(EOS_EResult) EOS_Shutdown() {
     RFLOG(Platform, "EOS_Shutdown");
+    {
+        std::lock_guard<std::mutex> lock(g_ipMutex);
+        g_ipPreLogoutFn = nullptr;
+        g_ipPreLogoutData = nullptr;
+    }
+    g_toggleFriendsButton.store((int32_t)EOS_UI_EInputStateButtonFlags::EOS_UISBF_None);
     g_initialised = false;
     return ER::EOS_Success;
 }
@@ -297,11 +327,153 @@ EOS_DECLARE_FUNC(const char*) EOS_EResult_ToString(EOS_EResult Result) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// IntegratedPlatform, Metrics, and UI helpers (UE 5.x EOSShared / OSS EOS)
+// ---------------------------------------------------------------------------
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainer(
+    const EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainerOptions* Options,
+    EOS_HIntegratedPlatformOptionsContainer* OutIntegratedPlatformOptionsContainerHandle) {
+    if (!Options || !OutIntegratedPlatformOptionsContainerHandle) return ER::EOS_InvalidParameters;
+    auto* container = new EOS_IntegratedPlatformOptionsContainerHandle{ kMagicOptionsContainer };
+    {
+        std::lock_guard<std::mutex> lock(g_ipMutex);
+        g_ipContainers.insert(container);
+    }
+    *OutIntegratedPlatformOptionsContainerHandle = (EOS_HIntegratedPlatformOptionsContainer)container;
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatformOptionsContainer_Add(
+    EOS_HIntegratedPlatformOptionsContainer Handle,
+    const EOS_IntegratedPlatformOptionsContainer_AddOptions* InOptions) {
+    auto* container = (EOS_IntegratedPlatformOptionsContainerHandle*)Handle;
+    if (!container || !InOptions) return ER::EOS_InvalidParameters;
+    std::lock_guard<std::mutex> lock(g_ipMutex);
+    if (g_ipContainers.find(container) == g_ipContainers.end() || container->Magic != kMagicOptionsContainer)
+        return ER::EOS_InvalidParameters;
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(void) EOS_IntegratedPlatformOptionsContainer_Release(
+    EOS_HIntegratedPlatformOptionsContainer IntegratedPlatformOptionsContainerHandle) {
+    auto* container = (EOS_IntegratedPlatformOptionsContainerHandle*)IntegratedPlatformOptionsContainerHandle;
+    if (!container) return;
+    {
+        std::lock_guard<std::mutex> lock(g_ipMutex);
+        auto it = g_ipContainers.find(container);
+        if (it == g_ipContainers.end()) return;
+        g_ipContainers.erase(it);
+    }
+    container->Magic = 0;
+    delete container;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatform_SetUserLoginStatus(
+    EOS_HIntegratedPlatform Handle,
+    const EOS_IntegratedPlatform_SetUserLoginStatusOptions* Options) {
+    return Options ? ER::EOS_Success : ER::EOS_InvalidParameters;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatform_FinalizeDeferredUserLogout(
+    EOS_HIntegratedPlatform Handle,
+    const EOS_IntegratedPlatform_FinalizeDeferredUserLogoutOptions* Options) {
+    return Options ? ER::EOS_Success : ER::EOS_InvalidParameters;
+}
+
+EOS_DECLARE_FUNC(EOS_NotificationId) EOS_IntegratedPlatform_AddNotifyUserLoginStatusChanged(
+    EOS_HIntegratedPlatform Handle,
+    const EOS_IntegratedPlatform_AddNotifyUserLoginStatusChangedOptions* Options,
+    void* ClientData,
+    const EOS_IntegratedPlatform_OnUserLoginStatusChangedCallback CallbackFunction) {
+    if (!CallbackFunction) return EOS_INVALID_NOTIFICATIONID;
+    return Dispatcher::Get().Register(NotifyKind::IntegratedPlatformUserLoginStatusChanged, (void*)CallbackFunction, ClientData);
+}
+
+EOS_DECLARE_FUNC(void) EOS_IntegratedPlatform_RemoveNotifyUserLoginStatusChanged(
+    EOS_HIntegratedPlatform Handle,
+    EOS_NotificationId NotificationId) {
+    Dispatcher::Get().Unregister(NotificationId);
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_IntegratedPlatform_SetUserPreLogoutCallback(
+    EOS_HIntegratedPlatform Handle,
+    const EOS_IntegratedPlatform_SetUserPreLogoutCallbackOptions* Options,
+    void* ClientData,
+    EOS_IntegratedPlatform_OnUserPreLogoutCallback CallbackFunction) {
+    if (!Options || !CallbackFunction) return ER::EOS_InvalidParameters;
+    std::lock_guard<std::mutex> lock(g_ipMutex);
+    if (g_ipPreLogoutFn) return ER::EOS_AlreadyConfigured;
+    g_ipPreLogoutFn = CallbackFunction;
+    g_ipPreLogoutData = ClientData;
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(void) EOS_IntegratedPlatform_ClearUserPreLogoutCallback(
+    EOS_HIntegratedPlatform Handle,
+    const EOS_IntegratedPlatform_ClearUserPreLogoutCallbackOptions* Options) {
+    std::lock_guard<std::mutex> lock(g_ipMutex);
+    g_ipPreLogoutFn = nullptr;
+    g_ipPreLogoutData = nullptr;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_Metrics_BeginPlayerSession(
+    EOS_HMetrics Handle,
+    const EOS_Metrics_BeginPlayerSessionOptions* Options) {
+    return Options ? ER::EOS_Success : ER::EOS_InvalidParameters;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_Metrics_EndPlayerSession(
+    EOS_HMetrics Handle,
+    const EOS_Metrics_EndPlayerSessionOptions* Options) {
+    return Options ? ER::EOS_Success : ER::EOS_InvalidParameters;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_UI_SetToggleFriendsButton(
+    EOS_HUI Handle,
+    const EOS_UI_SetToggleFriendsButtonOptions* Options) {
+    if (!Options) return ER::EOS_InvalidParameters;
+    g_toggleFriendsButton.store((int32_t)Options->ButtonCombination, std::memory_order_relaxed);
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(EOS_UI_EInputStateButtonFlags) EOS_UI_GetToggleFriendsButton(
+    EOS_HUI Handle,
+    const EOS_UI_GetToggleFriendsButtonOptions* Options) {
+    (void)Options;
+    return (EOS_UI_EInputStateButtonFlags)g_toggleFriendsButton.load(std::memory_order_relaxed);
+}
+
+EOS_DECLARE_FUNC(EOS_NotificationId) EOS_UI_AddNotifyDisplaySettingsUpdated(
+    EOS_HUI Handle,
+    const EOS_UI_AddNotifyDisplaySettingsUpdatedOptions* Options,
+    void* ClientData,
+    const EOS_UI_OnDisplaySettingsUpdatedCallback NotificationFn) {
+    if (!NotificationFn) return EOS_INVALID_NOTIFICATIONID;
+    EOS_NotificationId id = Dispatcher::Get().Register(NotifyKind::UiDisplaySettingsUpdated, (void*)NotificationFn, ClientData);
+    // eos_ui.h contract: newly registered handlers fire on the next tick with the current state.
+    Dispatcher::Get().Post([id, NotificationFn, ClientData]() {
+        if (!Dispatcher::Get().IsRegistered(id)) return;
+        EOS_UI_OnDisplaySettingsUpdatedCallbackInfo info{};
+        info.ClientData = ClientData;
+        info.bIsVisible = EOS_FALSE;
+        info.bIsExclusiveInput = EOS_FALSE;
+        NotificationFn(&info);
+    });
+    return id;
+}
+
+EOS_DECLARE_FUNC(void) EOS_UI_RemoveNotifyDisplaySettingsUpdated(
+    EOS_HUI Handle,
+    EOS_NotificationId Id) {
+    Dispatcher::Get().Unregister(Id);
+}
+
 namespace refix {
 
 void RegisterPlatformApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_EResult_IsOperationComplete);
     REFIX_BIND(reg, EOS_EResult_ToString);
+    REFIX_BIND(reg, EOS_GetVersion);
     REFIX_BIND(reg, EOS_Initialize);
     REFIX_BIND(reg, EOS_Shutdown);
     REFIX_BIND(reg, EOS_Platform_Create);
@@ -360,6 +532,24 @@ void RegisterPlatformApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_EpicAccountId_ToString);
     REFIX_BIND(reg, EOS_EpicAccountId_FromString);
     REFIX_BIND(reg, EOS_ByteArray_ToString);
+
+    REFIX_BIND(reg, EOS_IntegratedPlatform_CreateIntegratedPlatformOptionsContainer);
+    REFIX_BIND(reg, EOS_IntegratedPlatformOptionsContainer_Add);
+    REFIX_BIND(reg, EOS_IntegratedPlatformOptionsContainer_Release);
+    REFIX_BIND(reg, EOS_IntegratedPlatform_SetUserLoginStatus);
+    REFIX_BIND(reg, EOS_IntegratedPlatform_FinalizeDeferredUserLogout);
+    REFIX_BIND(reg, EOS_IntegratedPlatform_AddNotifyUserLoginStatusChanged);
+    REFIX_BIND(reg, EOS_IntegratedPlatform_RemoveNotifyUserLoginStatusChanged);
+    REFIX_BIND(reg, EOS_IntegratedPlatform_SetUserPreLogoutCallback);
+    REFIX_BIND(reg, EOS_IntegratedPlatform_ClearUserPreLogoutCallback);
+
+    REFIX_BIND(reg, EOS_Metrics_BeginPlayerSession);
+    REFIX_BIND(reg, EOS_Metrics_EndPlayerSession);
+
+    REFIX_BIND(reg, EOS_UI_SetToggleFriendsButton);
+    REFIX_BIND(reg, EOS_UI_GetToggleFriendsButton);
+    REFIX_BIND(reg, EOS_UI_AddNotifyDisplaySettingsUpdated);
+    REFIX_BIND(reg, EOS_UI_RemoveNotifyDisplaySettingsUpdated);
 }
 
 } // namespace refix

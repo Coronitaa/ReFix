@@ -20,10 +20,13 @@
 #include "../net/lobby_directory.h"
 #include "../eos_module.h"
 #include <deque>
+#include <atomic>
 
 using namespace refix;
 
 namespace {
+
+std::atomic<int32_t> g_relayControl{ (int32_t)EOS_ERelayControl::EOS_RC_AllowRelays };
 
 struct IncomingPacket {
     std::string          FromPuid;
@@ -310,6 +313,18 @@ EOS_DECLARE_FUNC(EOS_EResult) EOS_P2P_SetPacketQueueSize(EOS_HP2P Handle, const 
     return ER::EOS_Success;
 }
 
+EOS_DECLARE_FUNC(EOS_EResult) EOS_P2P_SetRelayControl(EOS_HP2P Handle, const EOS_P2P_SetRelayControlOptions* Options) {
+    if (!Options) return ER::EOS_InvalidParameters;
+    g_relayControl.store((int32_t)Options->RelayControl, std::memory_order_relaxed);
+    return ER::EOS_Success;
+}
+
+EOS_DECLARE_FUNC(EOS_EResult) EOS_P2P_GetRelayControl(EOS_HP2P Handle, const EOS_P2P_GetRelayControlOptions* Options, EOS_ERelayControl* OutRelayControl) {
+    if (!Options || !OutRelayControl) return ER::EOS_InvalidParameters;
+    *OutRelayControl = (EOS_ERelayControl)g_relayControl.load(std::memory_order_relaxed);
+    return ER::EOS_Success;
+}
+
 EOS_DECLARE_FUNC(EOS_EResult) EOS_P2P_GetNATType(EOS_HP2P Handle, const EOS_P2P_GetNATTypeOptions* Options, EOS_ENATType* OutNATType) {
     // Traffic is direct on the local network, which is what "open" describes.
     if (OutNATType) *OutNATType = EOS_ENATType::EOS_NAT_Open;
@@ -378,6 +393,8 @@ void RegisterP2PApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_P2P_ClearPacketQueue);
     REFIX_BIND(reg, EOS_P2P_GetPacketQueueInfo);
     REFIX_BIND(reg, EOS_P2P_SetPacketQueueSize);
+    REFIX_BIND(reg, EOS_P2P_SetRelayControl);
+    REFIX_BIND(reg, EOS_P2P_GetRelayControl);
     REFIX_BIND(reg, EOS_P2P_GetNATType);
     REFIX_BIND(reg, EOS_P2P_QueryNATType);
     REFIX_BIND(reg, EOS_P2P_AddNotifyPeerConnectionRequest);

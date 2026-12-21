@@ -308,6 +308,10 @@ void LobbyDirectory::InstallSteamEvents() {
         if (m_events.OnInviteAccepted && !lobbyId.empty())
             m_events.OnInviteAccepted(lobbyId, fromPuid);
     };
+    steam.IsLobbyKnown = [this](const std::string& lobbyId) {
+        LobbyRecord rec;
+        return Get(lobbyId, rec);
+    };
 }
 
 bool LobbyDirectory::Start(const std::string& scope) {

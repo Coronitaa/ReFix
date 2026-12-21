@@ -9,6 +9,7 @@
 #include "isteamuser.h"
 #include "isteamnetworkingmessages.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 
@@ -221,16 +222,28 @@ struct Deferred {
 };
 
 struct PendingSteamInvite {
-    uint64_t SteamLobby = 0;
-    uint64_t FromSteamId = 0;
-    bool     IsAccept = false;
-    uint64_t CreatedMs = 0;
+    uint64_t    SteamLobby = 0;
+    uint64_t    FromSteamId = 0;
+    bool        IsAccept = false;
+    uint64_t    CreatedMs = 0;
+    std::string EosLobbyId;
+};
+
+// A join the player accepted can be reported twice: Steam raises both
+// GameLobbyJoinRequested and GameRichPresenceJoinRequested (337) for the
+// same invite. Remember recent deliveries so the second report is dropped.
+struct RecentJoinRequest {
+    std::string EosLobbyId;
+    uint64_t    FromSteamId = 0;
+    uint64_t    SteamLobby  = 0;
+    uint64_t    DeliveredMs = 0;
 };
 
 struct State {
     std::mutex                              Mutex;
     std::vector<Deferred>                   Queue;
     std::vector<PendingSteamInvite>         PendingInvites;
+    std::vector<RecentJoinRequest>          RecentJoins;
     std::map<std::string, HostedLobby>      Hosted;      // by EOS lobby id
     std::map<std::string, LobbyRecord>      Discovered;  // by EOS lobby id
     std::map<uint64_t, std::string>         SteamToLobby;
@@ -240,6 +253,82 @@ struct State {
 };
 
 State& S() { static State s; return s; }
+
+// Covers the whole pending-accept window: the duplicate report can be
+// held pending until discovery confirms the lobby, up to its TTL.
+constexpr uint64_t kJoinRequestDedupeMs = 15000;
+constexpr uint64_t kPendingAcceptTtlMs  = 15000;
+constexpr uint64_t kPendingInviteTtlMs  = 3500;
+
+// True when the caller should deliver this accepted join; false when the
+// same join (same lobby, same inviter) was already delivered moments ago
+// through the other Steam callback.
+bool ClaimJoinRequest(const std::string& eosLobbyId, uint64_t fromSteamId, uint64_t steamLobby) {
+    const uint64_t now = NowMs();
+    std::lock_guard<std::mutex> lock(S().Mutex);
+    auto& recent = S().RecentJoins;
+    recent.erase(std::remove_if(recent.begin(), recent.end(),
+                                [now](const RecentJoinRequest& r) {
+                                    return now - r.DeliveredMs > kJoinRequestDedupeMs;
+                                }),
+                 recent.end());
+    for (const auto& r : recent) {
+        const bool sameLobby = (!eosLobbyId.empty() && r.EosLobbyId == eosLobbyId) ||
+                               (steamLobby != 0 && r.SteamLobby == steamLobby);
+        if (sameLobby && r.FromSteamId == fromSteamId) return false;
+    }
+    recent.push_back({ eosLobbyId, fromSteamId, steamLobby, now });
+    return true;
+}
+
+// Queues a pending invite unless the same one is already waiting (the two
+// accept callbacks can both queue it while it is still unresolved).
+bool QueuePendingInvite(const PendingSteamInvite& invite) {
+    std::lock_guard<std::mutex> lock(S().Mutex);
+    for (const auto& pending : S().PendingInvites) {
+        if (pending.IsAccept != invite.IsAccept || pending.FromSteamId != invite.FromSteamId)
+            continue;
+        const bool sameLobby = (!invite.EosLobbyId.empty() && pending.EosLobbyId == invite.EosLobbyId) ||
+                               (invite.SteamLobby != 0 && pending.SteamLobby == invite.SteamLobby);
+        if (sameLobby) return false;
+    }
+    S().PendingInvites.push_back(invite);
+    return true;
+}
+
+// The one lobby this owner is known to host, or empty when there is none or
+// several. Picking the first of several (map order) can join a stale lobby
+// the invite was not for, so ambiguity resolves to nothing.
+std::string UniqueLobbyForOwner(uint64_t ownerSteamId, size_t* matchCount = nullptr) {
+    std::string found;
+    size_t matches = 0;
+    if (ownerSteamId != 0) {
+        std::lock_guard<std::mutex> lock(S().Mutex);
+        auto consider = [&](const std::string& id) {
+            if (id != found) { found = id; matches++; }
+        };
+        for (const auto& kv : S().Discovered)
+            if (kv.second.OwnerSteamId == ownerSteamId) consider(kv.first);
+        for (const auto& kv : S().Hosted)
+            if (kv.second.Pending.OwnerSteamId == ownerSteamId) consider(kv.first);
+    }
+    if (matchCount) *matchCount = matches;
+    return matches == 1 ? found : std::string();
+}
+
+// A connect string is untrusted input from rich presence. Only a plausible
+// ReFix lobby id (rfx + id characters) is even a candidate, and a candidate
+// is still not delivered until the lobby is actually known.
+bool LooksLikeLobbyIdCandidate(const std::string& connect) {
+    if (connect.size() < 4 || connect.size() > 64) return false;
+    if (connect.rfind("rfx", 0) != 0) return false;
+    for (char c : connect) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
 
 SteamNetworkingIdentity IdentityOf(uint64_t steamId) {
     SteamNetworkingIdentity id;
@@ -453,8 +542,7 @@ bool SteamBackend::Start() {
         auto* inv = (LobbyInvite_t*)p;
         std::string lobbyId = ResolveEosLobbyIdForSteam(inv->m_ulSteamIDLobby, inv->m_ulSteamIDUser);
         if (lobbyId.empty()) {
-            std::lock_guard<std::mutex> lock(S().Mutex);
-            S().PendingInvites.push_back({ inv->m_ulSteamIDLobby, inv->m_ulSteamIDUser, false, NowMs() });
+            QueuePendingInvite({ inv->m_ulSteamIDLobby, inv->m_ulSteamIDUser, false, NowMs(), {} });
         }
         RFLOG(Net, "SteamBackend: invite from %llu to lobby %llu (resolved eos='%s')",
               (unsigned long long)inv->m_ulSteamIDUser, (unsigned long long)inv->m_ulSteamIDLobby, lobbyId.c_str());
@@ -475,12 +563,87 @@ bool SteamBackend::Start() {
         JoinSteamLobby(lobby);
         std::string lobbyId = ResolveEosLobbyIdForSteam(lobby, friendId);
         if (lobbyId.empty()) {
-            std::lock_guard<std::mutex> lock(S().Mutex);
-            S().PendingInvites.push_back({ lobby, friendId, true, NowMs() });
+            QueuePendingInvite({ lobby, friendId, true, NowMs(), {} });
             if (g_api.RequestLobbyData) g_api.RequestLobbyData(g_api.Matchmaking, lobby);
             RequestList();
-        } else if (OnJoinRequested) {
-            OnJoinRequested(lobbyId, friendId);
+        } else if (ClaimJoinRequest(lobbyId, friendId, lobby)) {
+            if (OnJoinRequested) OnJoinRequested(lobbyId, friendId);
+        } else {
+            RFLOG(Net, "SteamBackend: duplicate join request for lobby %s from %llu suppressed",
+                  lobbyId.c_str(), (unsigned long long)friendId);
+        }
+    });
+
+    OnCallback<GameRichPresenceJoinRequested_t>([this](void* p) {
+        auto* req = (GameRichPresenceJoinRequested_t*)p;
+        const uint64_t friendId = req->m_steamIDFriend.ConvertToUint64();
+        const std::string connect(req->m_rgchConnect, strnlen(req->m_rgchConnect, sizeof(req->m_rgchConnect)));
+        std::string eosId;
+        uint64_t steamLobby = 0;
+        bool inLocalMap = false;
+        size_t ownerMatches = 0;
+        {
+            std::lock_guard<std::mutex> lock(S().Mutex);
+            auto findSteamLobby = [&](const std::string& id) -> uint64_t {
+                for (const auto& kv : S().SteamToLobby) {
+                    if (kv.second == id) return kv.first;
+                }
+                return 0;
+            };
+            if (S().Discovered.count(connect) || S().Hosted.count(connect)) {
+                eosId = connect;
+                inLocalMap = true;
+            } else if (LooksLikeLobbyIdCandidate(connect)) {
+                // Candidate only: not trusted as a real lobby until it is
+                // discovered/known. Pump() holds it pending meanwhile.
+                eosId = connect;
+            }
+            if (!eosId.empty()) steamLobby = findSteamLobby(eosId);
+        }
+        if (eosId.empty() && !connect.empty() && IsLobbyKnown && IsLobbyKnown(connect)) {
+            eosId = connect;
+            inLocalMap = true;
+            std::lock_guard<std::mutex> lock(S().Mutex);
+            for (const auto& kv : S().SteamToLobby) {
+                if (kv.second == eosId) { steamLobby = kv.first; break; }
+            }
+        }
+        if (eosId.empty() && friendId != 0) {
+            eosId = UniqueLobbyForOwner(friendId, &ownerMatches);
+            if (!eosId.empty()) {
+                inLocalMap = true;
+                std::lock_guard<std::mutex> lock(S().Mutex);
+                for (const auto& kv : S().SteamToLobby) {
+                    if (kv.second == eosId) { steamLobby = kv.first; break; }
+                }
+            }
+        }
+        if (eosId.empty() && friendId == 0) return;
+
+        const bool known = !eosId.empty() && (inLocalMap || (IsLobbyKnown && IsLobbyKnown(eosId)));
+        // Never log the raw connect string: it is untrusted rich-presence
+        // text and can carry whatever the other side put there.
+        RFLOG(Net, "SteamBackend: RichPresence join accepted (friend=%llu connectLen=%zu "
+                   "candidate=%d known=%d ownerMatches=%zu steamLobby=%llu)",
+              (unsigned long long)friendId, connect.size(),
+              LooksLikeLobbyIdCandidate(connect) ? 1 : 0, known ? 1 : 0,
+              ownerMatches, (unsigned long long)steamLobby);
+        if (steamLobby != 0) JoinSteamLobby(steamLobby);
+        if (known) {
+            if (ClaimJoinRequest(eosId, friendId, steamLobby)) {
+                if (OnJoinRequested) OnJoinRequested(eosId, friendId);
+            } else {
+                RFLOG(Net, "SteamBackend: duplicate RichPresence join for lobby %s from %llu suppressed",
+                      eosId.c_str(), (unsigned long long)friendId);
+            }
+        } else {
+            // Unknown lobby: wait for discovery to confirm it exists. It is
+            // never delivered on a timer as if it were a valid lobby; Pump()
+            // drops it with a log line if it stays unknown.
+            if (!QueuePendingInvite({ steamLobby, friendId, true, NowMs(), eosId }))
+                RFLOG(Net, "SteamBackend: RichPresence join from %llu already pending; not queued twice",
+                      (unsigned long long)friendId);
+            RequestList();
         }
     });
 
@@ -777,19 +940,62 @@ void SteamBackend::Pump() {
         const uint64_t nowMs = NowMs();
         std::vector<PendingSteamInvite> retry;
         for (const auto& p : pending) {
-            std::string eosId = ResolveEosLobbyIdForSteam(p.SteamLobby, p.FromSteamId);
-            if (!eosId.empty()) {
+            std::string eosId = !p.EosLobbyId.empty()
+                ? p.EosLobbyId
+                : (p.SteamLobby != 0 ? ResolveEosLobbyIdForSteam(p.SteamLobby, p.FromSteamId)
+                                     : UniqueLobbyForOwner(p.FromSteamId));
+            // An id resolved from a real Steam lobby (its metadata or our
+            // Steam->EOS map) is trustworthy. An id that only came from a
+            // rich-presence connect string is not: it must become a known
+            // lobby through discovery before it is delivered, however long
+            // that takes within the TTL. No timer promotes it to valid.
+            const bool known = !eosId.empty() &&
+                (p.SteamLobby != 0 || (IsLobbyKnown && IsLobbyKnown(eosId)));
+            if (known) {
+                if (p.IsAccept && p.SteamLobby == 0) {
+                    uint64_t steamLobby = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(S().Mutex);
+                        for (const auto& kv : S().SteamToLobby) {
+                            if (kv.second == eosId) { steamLobby = kv.first; break; }
+                        }
+                    }
+                    if (steamLobby != 0) JoinSteamLobby(steamLobby);
+                }
                 RFLOG(Net, "SteamBackend: deferred %s for Steam lobby %llu resolved to %s",
                       p.IsAccept ? "accept" : "invite", (unsigned long long)p.SteamLobby, eosId.c_str());
-                if (p.IsAccept) { if (OnJoinRequested) OnJoinRequested(eosId, p.FromSteamId); }
-                else            { if (OnInviteReceived) OnInviteReceived(eosId, p.FromSteamId); }
-            } else if (nowMs - p.CreatedMs < 2500) {
+                if (p.IsAccept) {
+                    if (ClaimJoinRequest(eosId, p.FromSteamId, p.SteamLobby)) {
+                        if (OnJoinRequested) OnJoinRequested(eosId, p.FromSteamId);
+                    } else {
+                        RFLOG(Net, "SteamBackend: duplicate deferred join for lobby %s from %llu suppressed",
+                              eosId.c_str(), (unsigned long long)p.FromSteamId);
+                    }
+                } else if (OnInviteReceived) {
+                    OnInviteReceived(eosId, p.FromSteamId);
+                }
+            } else if (nowMs - p.CreatedMs < (p.IsAccept ? kPendingAcceptTtlMs : kPendingInviteTtlMs)) {
                 retry.push_back(p);
+            } else {
+                RFLOG(Net, "SteamBackend: deferred %s from %llu dropped after %llums: "
+                           "lobby still unknown (steamLobby=%llu hasCandidate=%d)",
+                      p.IsAccept ? "accept" : "invite", (unsigned long long)p.FromSteamId,
+                      (unsigned long long)(nowMs - p.CreatedMs),
+                      (unsigned long long)p.SteamLobby, eosId.empty() ? 0 : 1);
             }
         }
         if (!retry.empty()) {
             std::lock_guard<std::mutex> lock(S().Mutex);
-            S().PendingInvites.insert(S().PendingInvites.end(), retry.begin(), retry.end());
+            for (const auto& p : retry) {
+                bool duplicate = false;
+                for (const auto& queued : S().PendingInvites) {
+                    if (queued.IsAccept == p.IsAccept && queued.FromSteamId == p.FromSteamId &&
+                        ((!p.EosLobbyId.empty() && queued.EosLobbyId == p.EosLobbyId) ||
+                         (p.SteamLobby != 0 && queued.SteamLobby == p.SteamLobby)))
+                        duplicate = true;
+                }
+                if (!duplicate) S().PendingInvites.push_back(p);
+            }
         }
     }
 
@@ -936,8 +1142,8 @@ bool SteamBackend::SendChatMessage(uint64_t steamId, const std::string& text) {
 bool SteamBackend::InviteToGame(uint64_t steamId, const std::string& connectString) {
     if (!m_available || !g_api.InviteUserToGame || !steamId) return false;
     const bool sent = g_api.InviteUserToGame(g_api.FriendsIface, steamId, connectString.c_str()) != 0;
-    RFLOG(Net, "SteamBackend: game invite to %llu ('%s') -> %s",
-          (unsigned long long)steamId, connectString.c_str(), sent ? "sent" : "refused");
+    RFLOG(Net, "SteamBackend: game invite to %llu (connectLen=%zu) -> %s",
+          (unsigned long long)steamId, connectString.size(), sent ? "sent" : "refused");
     return sent;
 }
 

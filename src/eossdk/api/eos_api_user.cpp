@@ -76,29 +76,112 @@ const FriendEntry* FindFriendByEaid(EOS_EpicAccountId id) {
 // ===========================================================================
 // Auth - Epic accounts
 // ===========================================================================
+namespace {
+std::atomic<bool> g_authLoggedIn{ false };
+} // namespace
+
 EOS_DECLARE_FUNC(void) EOS_Auth_Login(EOS_HAuth Handle, const EOS_Auth_LoginOptions* Options, void* ClientData, const EOS_Auth_OnLoginCallback CompletionDelegate) {
+    if (!Options) {
+        if (!CompletionDelegate) return;
+        Dispatcher::Get().Post([CompletionDelegate, ClientData]() {
+            EOS_Auth_LoginCallbackInfo info{};
+            info.ResultCode = ER::EOS_InvalidParameters;
+            info.ClientData = ClientData;
+            CompletionDelegate(&info);
+        });
+        return;
+    }
     RFLOG(Auth, "EOS_Auth_Login: emulating local offline Epic Account login -> EOS_Success");
-    if (!CompletionDelegate) return;
     EOS_EpicAccountId local = Identity::Get().LocalEaid();
-    Dispatcher::Get().Post([CompletionDelegate, ClientData, local]() {
-        EOS_Auth_LoginCallbackInfo info{};
-        info.ResultCode  = ER::EOS_Success;
-        info.ClientData  = ClientData;
-        info.LocalUserId = local;
+    const bool wasLoggedIn = g_authLoggedIn.exchange(true);
+    if (CompletionDelegate) {
+        Dispatcher::Get().Post([CompletionDelegate, ClientData, local]() {
+            EOS_Auth_LoginCallbackInfo info{};
+            info.ResultCode        = ER::EOS_Success;
+            info.ClientData        = ClientData;
+            info.LocalUserId       = local;
+            info.SelectedAccountId = local;
+            CompletionDelegate(&info);
+        });
+    }
+    if (!wasLoggedIn) {
+        Dispatcher::Get().Broadcast<EOS_Auth_LoginStatusChangedCallbackInfo>(
+            NotifyKind::AuthLoginStatusChanged,
+            [local](void* clientData) {
+                EOS_Auth_LoginStatusChangedCallbackInfo info{};
+                info.ClientData    = clientData;
+                info.LocalUserId   = local;
+                info.PrevStatus    = ELS::EOS_LS_NotLoggedIn;
+                info.CurrentStatus = ELS::EOS_LS_LoggedIn;
+                return info;
+            });
+    }
+}
+
+EOS_DECLARE_FUNC(void) EOS_Auth_LinkAccount(EOS_HAuth Handle, const EOS_Auth_LinkAccountOptions* Options, void* ClientData, const EOS_Auth_OnLinkAccountCallback CompletionDelegate) {
+    (void)Options;
+    EOS_EpicAccountId local = Identity::Get().LocalEaid();
+    const bool wasLoggedIn = g_authLoggedIn.exchange(true);
+    if (CompletionDelegate) {
+        Dispatcher::Get().Post([CompletionDelegate, ClientData, local]() {
+            EOS_Auth_LinkAccountCallbackInfo info{};
+            info.ResultCode        = ER::EOS_Success;
+            info.ClientData        = ClientData;
+            info.LocalUserId       = local;
+            info.SelectedAccountId = local;
+            CompletionDelegate(&info);
+        });
+    }
+    if (!wasLoggedIn) {
+        Dispatcher::Get().Broadcast<EOS_Auth_LoginStatusChangedCallbackInfo>(
+            NotifyKind::AuthLoginStatusChanged,
+            [local](void* clientData) {
+                EOS_Auth_LoginStatusChangedCallbackInfo info{};
+                info.ClientData    = clientData;
+                info.LocalUserId   = local;
+                info.PrevStatus    = ELS::EOS_LS_NotLoggedIn;
+                info.CurrentStatus = ELS::EOS_LS_LoggedIn;
+                return info;
+            });
+    }
+}
+
+EOS_DECLARE_FUNC(void) EOS_Auth_DeletePersistentAuth(EOS_HAuth Handle, const EOS_Auth_DeletePersistentAuthOptions* Options, void* ClientData, const EOS_Auth_OnDeletePersistentAuthCallback CompletionDelegate) {
+    (void)Options;
+    if (!CompletionDelegate) return;
+    Dispatcher::Get().Post([CompletionDelegate, ClientData]() {
+        EOS_Auth_DeletePersistentAuthCallbackInfo info{};
+        info.ResultCode = ER::EOS_Success;
+        info.ClientData = ClientData;
         CompletionDelegate(&info);
     });
 }
 
 EOS_DECLARE_FUNC(void) EOS_Auth_Logout(EOS_HAuth Handle, const EOS_Auth_LogoutOptions* Options, void* ClientData, const EOS_Auth_OnLogoutCallback CompletionDelegate) {
-    if (!CompletionDelegate) return;
     EOS_EpicAccountId local = Options ? Options->LocalUserId : nullptr;
-    Dispatcher::Get().Post([CompletionDelegate, ClientData, local]() {
-        EOS_Auth_LogoutCallbackInfo info{};
-        info.ResultCode  = ER::EOS_Success;
-        info.ClientData  = ClientData;
-        info.LocalUserId = local;
-        CompletionDelegate(&info);
-    });
+    const bool wasLoggedIn = g_authLoggedIn.exchange(false);
+    if (CompletionDelegate) {
+        Dispatcher::Get().Post([CompletionDelegate, ClientData, local]() {
+            EOS_Auth_LogoutCallbackInfo info{};
+            info.ResultCode  = ER::EOS_Success;
+            info.ClientData  = ClientData;
+            info.LocalUserId = local;
+            CompletionDelegate(&info);
+        });
+    }
+    if (wasLoggedIn) {
+        EOS_EpicAccountId notifyId = local ? local : Identity::Get().LocalEaid();
+        Dispatcher::Get().Broadcast<EOS_Auth_LoginStatusChangedCallbackInfo>(
+            NotifyKind::AuthLoginStatusChanged,
+            [notifyId](void* clientData) {
+                EOS_Auth_LoginStatusChangedCallbackInfo info{};
+                info.ClientData    = clientData;
+                info.LocalUserId   = notifyId;
+                info.PrevStatus    = ELS::EOS_LS_LoggedIn;
+                info.CurrentStatus = ELS::EOS_LS_NotLoggedIn;
+                return info;
+            });
+    }
 }
 
 EOS_DECLARE_FUNC(int32_t) EOS_Auth_GetLoggedInAccountsCount(EOS_HAuth Handle) {
@@ -112,7 +195,7 @@ EOS_DECLARE_FUNC(EOS_EpicAccountId) EOS_Auth_GetLoggedInAccountByIndex(EOS_HAuth
 
 EOS_DECLARE_FUNC(EOS_ELoginStatus) EOS_Auth_GetLoginStatus(EOS_HAuth Handle, EOS_EpicAccountId LocalUserId) {
     // A null id is never logged in: titles probe with their still empty user id to decide whether to log in.
-    if (!LocalUserId) return ELS::EOS_LS_NotLoggedIn;
+    if (!LocalUserId || !g_authLoggedIn.load()) return ELS::EOS_LS_NotLoggedIn;
     return LocalUserId == Identity::Get().LocalEaid() ? ELS::EOS_LS_LoggedIn : ELS::EOS_LS_NotLoggedIn;
 }
 
@@ -264,6 +347,7 @@ EOS_DECLARE_FUNC(void) EOS_Auth_VerifyUserAuth(EOS_HAuth Handle, const EOS_Auth_
 }
 
 EOS_DECLARE_FUNC(EOS_NotificationId) EOS_Auth_AddNotifyLoginStatusChanged(EOS_HAuth Handle, const EOS_Auth_AddNotifyLoginStatusChangedOptions* Options, void* ClientData, const EOS_Auth_OnLoginStatusChangedCallback Notification) {
+    if (!Notification) return EOS_INVALID_NOTIFICATIONID;
     return Dispatcher::Get().Register(NotifyKind::AuthLoginStatusChanged, (void*)Notification, ClientData);
 }
 EOS_DECLARE_FUNC(void) EOS_Auth_RemoveNotifyLoginStatusChanged(EOS_HAuth Handle, EOS_NotificationId InId) {
@@ -524,6 +608,8 @@ namespace refix {
 
 void RegisterAuthApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_Auth_Login);
+    REFIX_BIND(reg, EOS_Auth_LinkAccount);
+    REFIX_BIND(reg, EOS_Auth_DeletePersistentAuth);
     REFIX_BIND(reg, EOS_Auth_Logout);
     REFIX_BIND(reg, EOS_Auth_GetLoggedInAccountsCount);
     REFIX_BIND(reg, EOS_Auth_GetLoggedInAccountByIndex);

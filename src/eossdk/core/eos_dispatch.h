@@ -25,6 +25,7 @@ enum class NotifyKind {
     LobbyInviteReceived, LobbyInviteAccepted, LobbyInviteRejected,
     JoinLobbyAccepted, LeaveLobbyRequested, LobbyRtcRoomConnectionChanged,
     SessionInviteReceived, SessionInviteAccepted, JoinSessionAccepted,
+    LeaveSessionRequested,
     P2PIncomingConnectionRequest, P2PConnectionClosed, P2PConnectionEstablished,
     P2PIncomingPacketQueueFull,
     ConnectLoginStatusChanged, ConnectAuthExpiration,
@@ -62,6 +63,7 @@ public:
     // --- notification registry -------------------------------------------
     EOS_NotificationId Register(NotifyKind kind, void* fn, void* clientData);
     void               Unregister(EOS_NotificationId id);
+    bool               IsRegistered(EOS_NotificationId id) const;
     std::vector<NotifyHandler> Handlers(NotifyKind kind) const;
 
     // Convenience: invoke every handler of `kind` with a typed callback info.

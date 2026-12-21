@@ -641,19 +641,33 @@ EOS_DECLARE_FUNC(void) EOS_Sessions_SendInvite(EOS_HSessions Handle, const EOS_S
     });
 }
 
+EOS_DECLARE_FUNC(void) EOS_Sessions_RejectInvite(EOS_HSessions Handle, const EOS_Sessions_RejectInviteOptions* Options, void* ClientData, const EOS_Sessions_OnRejectInviteCallback CompletionDelegate) {
+    ER result = (Options && Options->InviteId && *Options->InviteId) ? ER::EOS_Success : ER::EOS_InvalidParameters;
+    if (!CompletionDelegate) return;
+    Dispatcher::Get().Post([CompletionDelegate, ClientData, result]() {
+        EOS_Sessions_RejectInviteCallbackInfo info{};
+        info.ResultCode = result;
+        info.ClientData = ClientData;
+        CompletionDelegate(&info);
+    });
+}
+
 #define REFIX_SESSION_NOTIFY(FnName, OptionsType, CallbackType, Kind)                                \
     EOS_DECLARE_FUNC(EOS_NotificationId) FnName(EOS_HSessions Handle, const OptionsType* Options,    \
                                                 void* ClientData, const CallbackType Handler) {      \
+        if (!Handler) return EOS_INVALID_NOTIFICATIONID;                                             \
         return Dispatcher::Get().Register(NotifyKind::Kind, (void*)Handler, ClientData);             \
     }
 
 REFIX_SESSION_NOTIFY(EOS_Sessions_AddNotifySessionInviteReceived, EOS_Sessions_AddNotifySessionInviteReceivedOptions, EOS_Sessions_OnSessionInviteReceivedCallback, SessionInviteReceived)
 REFIX_SESSION_NOTIFY(EOS_Sessions_AddNotifySessionInviteAccepted, EOS_Sessions_AddNotifySessionInviteAcceptedOptions, EOS_Sessions_OnSessionInviteAcceptedCallback, SessionInviteAccepted)
 REFIX_SESSION_NOTIFY(EOS_Sessions_AddNotifyJoinSessionAccepted,   EOS_Sessions_AddNotifyJoinSessionAcceptedOptions,   EOS_Sessions_OnJoinSessionAcceptedCallback,   JoinSessionAccepted)
+REFIX_SESSION_NOTIFY(EOS_Sessions_AddNotifyLeaveSessionRequested, EOS_Sessions_AddNotifyLeaveSessionRequestedOptions, EOS_Sessions_OnLeaveSessionRequestedCallback, LeaveSessionRequested)
 
 EOS_DECLARE_FUNC(void) EOS_Sessions_RemoveNotifySessionInviteReceived(EOS_HSessions Handle, EOS_NotificationId InId) { Dispatcher::Get().Unregister(InId); }
 EOS_DECLARE_FUNC(void) EOS_Sessions_RemoveNotifySessionInviteAccepted(EOS_HSessions Handle, EOS_NotificationId InId) { Dispatcher::Get().Unregister(InId); }
 EOS_DECLARE_FUNC(void) EOS_Sessions_RemoveNotifyJoinSessionAccepted(EOS_HSessions Handle, EOS_NotificationId InId)   { Dispatcher::Get().Unregister(InId); }
+EOS_DECLARE_FUNC(void) EOS_Sessions_RemoveNotifyLeaveSessionRequested(EOS_HSessions Handle, EOS_NotificationId InId) { Dispatcher::Get().Unregister(InId); }
 
 // ===========================================================================
 // EOS_SessionModification_*
@@ -971,12 +985,15 @@ void RegisterSessionsApi(Registrar& reg) {
     REFIX_BIND(reg, EOS_Sessions_CopyActiveSessionHandle);
     REFIX_BIND(reg, EOS_Sessions_CreateSessionSearch);
     REFIX_BIND(reg, EOS_Sessions_SendInvite);
+    REFIX_BIND(reg, EOS_Sessions_RejectInvite);
     REFIX_BIND(reg, EOS_Sessions_AddNotifySessionInviteReceived);
     REFIX_BIND(reg, EOS_Sessions_AddNotifySessionInviteAccepted);
     REFIX_BIND(reg, EOS_Sessions_AddNotifyJoinSessionAccepted);
+    REFIX_BIND(reg, EOS_Sessions_AddNotifyLeaveSessionRequested);
     REFIX_BIND(reg, EOS_Sessions_RemoveNotifySessionInviteReceived);
     REFIX_BIND(reg, EOS_Sessions_RemoveNotifySessionInviteAccepted);
     REFIX_BIND(reg, EOS_Sessions_RemoveNotifyJoinSessionAccepted);
+    REFIX_BIND(reg, EOS_Sessions_RemoveNotifyLeaveSessionRequested);
 
     REFIX_BIND(reg, EOS_SessionModification_SetBucketId);
     REFIX_BIND(reg, EOS_SessionModification_SetMaxPlayers);
