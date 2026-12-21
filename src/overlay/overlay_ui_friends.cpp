@@ -193,6 +193,9 @@ std::string SyncTooltip(const sync::Status& s) {
         snprintf(when, sizeof(when), "%02u/%02u %02u:%02u", st.wDay, st.wMonth, st.wHour, st.wMinute);
         t += std::string("\n") + T("Last sync: ", "Última sincronización: ") + when;
     }
+    if (s.state == sync::State::Syncing) return t;
+    if (s.destination.empty())
+        return t + "\n" + T("Click to choose where to sync.", "Haz clic para elegir dónde sincronizar.");
     return t + "\n" + T("Click to sync now.", "Haz clic para sincronizar ahora.");
 }
 
@@ -337,8 +340,9 @@ void App::DrawSteamConfirm() {
 #endif
 }
 
-// Top bar, next to the profile: the profile's sync state as a ring around a Steam mark (Steam profiles) or a
-// cloud glyph (local ones), spinning while it works. Returns the new left edge.
+// Top bar, left of the profile selector: a cloud for every profile (Steam or local), ringed in the sync
+// state colour, with a small badge at its lower right: tick when synced, arrows while syncing or pending,
+// warning on failure, cross when the destination is unavailable. Returns the new left edge.
 float App::DrawSyncButton(float right, float cy) {
     const sync::Status s = sync::Get();
     if (s.state == sync::State::Off) return right;
@@ -347,12 +351,22 @@ float App::DrawSyncButton(float right, float cy) {
     ImGui::SetCursorScreenPos(ImVec2(right - d, cy - d * 0.5f));
     const bool clicked = ui::Clicked(ui::NavButton("##syncbtn", ImVec2(d, d)));
     const bool hover = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();   // keyboard/gamepad navigation
     if (hover) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    ui::Tooltip(SyncTooltip(s).c_str());
+    const std::string tip = SyncTooltip(s);
+    ui::Tooltip(tip.c_str());
+    if (focused && !hover) {   // same words for keyboard/gamepad focus as for the mouse
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(10), ui::S(6)));
+        ImGui::PushFont(ui::F().caption);
+        ImGui::SetTooltip("%s", tip.c_str());
+        ImGui::PopFont();
+        ImGui::PopStyleVar();
+    }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImU32 col = SyncColor(s.state);
     const float r = d * 0.5f;
-    dl->AddCircleFilled(c, r, hover ? ui::color::RowHover : ui::color::PanelRaised, 32);
+    dl->AddCircleFilled(c, r, hover || focused ? ui::color::RowHover : ui::color::PanelRaised, 32);
+    if (focused) dl->AddCircle(c, r - ui::S(0.5f), ui::color::Accent, 32, ui::S(2));
     if (s.state == sync::State::Syncing) {   // loading arc
         const float a0 = (float)ImGui::GetTime() * 5.0f;
         dl->PathArcTo(c, r - ui::S(2), a0, a0 + kPi * 1.3f, 24);
@@ -361,19 +375,23 @@ float App::DrawSyncButton(float right, float cy) {
     } else {
         dl->AddCircle(c, r - ui::S(2), col, 32, ui::S(3));
     }
-#if REFIX_STEAM_LINK
-    const bool steamProfile = active_ && profiles::IsSteamProfile(*active_);
-#else
-    const bool steamProfile = false;
-#endif
     const bool grey = s.state == sync::State::Unavailable;
-    if (steamProfile) {
-        ui::DrawSteamLogo(dl, c, r - ui::S(7), grey ? ui::color::Muted : IM_COL32(240, 244, 248, 255), ui::color::SteamBlue);
-    } else {
-        // Done: a tick in the ring's green; otherwise the sync arrows.
-        const bool done = s.state == sync::State::Synced;
-        ui::GlyphCentered(dl, ui::F().glyph, ui::S(18), c, grey ? ui::color::Muted : done ? ui::color::SyncOk : ui::color::Text,
-                          done ? ui::icon::Check : ui::icon::Refresh);
+    ui::GlyphCentered(dl, ui::F().glyph, ui::S(21), ImVec2(c.x, c.y - ui::S(1)),
+                      grey ? ui::color::Muted : ui::color::Text, ui::icon::Cloud);
+    const char* badge = nullptr;
+    switch (s.state) {
+    case sync::State::Synced: badge = ui::icon::Check; break;
+    case sync::State::Syncing:
+    case sync::State::Pending: badge = ui::icon::Refresh; break;
+    case sync::State::Failed: badge = ui::icon::Warning; break;
+    case sync::State::Unavailable: badge = ui::icon::Close; break;
+    default: break;
+    }
+    if (badge) {
+        const ImVec2 bc(c.x + r * 0.58f, c.y + r * 0.58f);
+        dl->AddCircleFilled(bc, ui::S(8), ui::color::PanelRaised, 24);
+        dl->AddCircle(bc, ui::S(8), col, 24, ui::S(1.5f));
+        ui::GlyphCentered(dl, ui::F().glyph, ui::S(10), bc, grey ? ui::color::Muted : col, badge);
     }
     if (clicked) {
         if (s.destination.empty()) { settingsSection_ = kSettingsSync; settingsRequested_ = true; }   // Settings > Syncing

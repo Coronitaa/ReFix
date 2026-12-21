@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 #ifndef REFIX_INI_EDITOR_NO_UI
 #include "overlay_i18n.h"
@@ -18,6 +19,12 @@
 #include "overlay_theme.h"
 #include "../imgui/imgui.h"
 #endif
+
+namespace refix::overlay {
+// Shell file picker for .ini files (overlay_ui_import.cpp); "" when cancelled.
+std::wstring PickIniFile(bool save, const wchar_t* title, const std::wstring& suggested,
+                         const std::wstring& initialDir, std::string& error);
+} // namespace refix::overlay
 
 namespace refix::overlay::ini_editor {
 namespace {
@@ -59,7 +66,7 @@ const std::vector<std::string>* LookupStaticOptions(const std::string& secLow, c
     static const std::vector<std::string> kIdentity = { "auto", "fixed" };
     static const std::vector<std::string> kOnlineMode = { "goldberg", "valve", "photon" };
     static const std::vector<std::string> kEosMode = { "emulated", "passthrough", "auto" };
-    static const std::vector<std::string> kPhotonBackend = { "ReFixCloud", "OfficialPhoton", "CustomPhoton" };
+    static const std::vector<std::string> kPhotonBackend = { "ReFixP2P", "ReFixCloud", "OfficialPhoton", "CustomPhoton" };
     static const std::vector<std::string> kPhotonRegionMode = { "dynamic", "auto", "fixed" };
     static const std::vector<std::string> kPhotonRegion = {
         "sa", "us", "usw", "use", "eu", "asia", "jp", "ru", "au", "cae", "kr", "in", "za", "tr", "uae", "hk"
@@ -95,6 +102,15 @@ const std::vector<std::string>* LookupStaticOptions(const std::string& secLow, c
         return &kPlayFabBackend;
     } else if (secLow == "voice" && keyLow == "backend") {
         return &kVoiceBackend;
+    } else if (secLow == "p2p" && keyLow == "localbackend") {
+        static const std::vector<std::string> kLocalBackend = { "auto", "true", "false" };
+        return &kLocalBackend;
+    } else if (secLow == "p2p" && keyLow == "offlinemodetype") {
+        static const std::vector<std::string> kOfflineMode = { "auto", "p2p", "lan", "off" };
+        return &kOfflineMode;
+    } else if (secLow == "saves" && keyLow == "il2cppplayerprefshook") {
+        static const std::vector<std::string> kSavesHook = { "auto", "true", "false" };
+        return &kSavesHook;
     } else if (secLow == "matchmaking" && keyLow == "lobbydistancefilter") {
         return &kLobbyDist;
     } else if (secLow == "overlay") {
@@ -168,18 +184,18 @@ bool ReadFileCapped(const std::wstring& path, std::string& out, std::string* out
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        if (outError) *outError = "ReFix.ini not found or unreadable.";
+        if (outError) *outError = "File not found or unreadable.";
         return false;
     }
     LARGE_INTEGER sz{};
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
         CloseHandle(h);
-        if (outError) *outError = "Could not determine ReFix.ini size.";
+        if (outError) *outError = "Could not determine the file size.";
         return false;
     }
     if ((uint64_t)sz.QuadPart > kMaxIniBytes) {
         CloseHandle(h);
-        if (outError) *outError = "ReFix.ini exceeds the 512 KB editor limit.";
+        if (outError) *outError = "File exceeds the 512 KB limit.";
         return false;
     }
     out.resize((size_t)sz.QuadPart);
@@ -199,9 +215,395 @@ bool ReadFileCapped(const std::wstring& path, std::string& out, std::string* out
     CloseHandle(h);
     if (!ok || total != (size_t)sz.QuadPart) {
         out.clear();
-        if (outError) *outError = "Failed while reading ReFix.ini (file may be locked or modified).";
+        if (outError) *outError = "Failed while reading the file (it may be locked or modified).";
         return false;
     }
+    return true;
+}
+
+// --- export / import -------------------------------------------------------------------------------------
+// Known ReFix.ini keys with their defaults: the shipped ReFix.ini template, plus keys the overlay or
+// legacy aliases know about. fillDefault=false rows are accepted on import but never invented.
+struct KnownKey {
+    const char* section;
+    const char* key;
+    const char* def;
+    bool fillDefault;
+};
+const KnownKey kKnownKeys[] = {
+    { "Game", "GameName", "", true },
+    { "Game", "EngineType", "", true },
+    { "Network", "Mode", "auto", true },
+    { "Network", "InternetAccess", "allow", true },
+    { "Network", "DiscoveryPort", "47584", true },
+    { "Network", "DiscoveryGroup", "239.255.71.84", true },
+    { "Network", "LanProbeTimeoutMs", "2500", true },
+    { "Network", "CustomBroadcasts", "", true },
+    { "Network", "LocalIP", "", true },
+    { "Network", "NetworkAdapter", "", true },
+    { "Network", "VerboseArbitrationLog", "true", true },
+    { "P2P", "EnableWinsockHooks", "true", true },
+    { "P2P", "EnableSteamSDR", "true", true },
+    { "P2P", "Transport", "sdr", true },
+    { "P2P", "AllowRelay", "true", true },
+    { "P2P", "AutoSyncLobbyPeers", "true", true },
+    { "P2P", "VirtualSubnet", "10.48.0.0", true },
+    { "P2P", "P2PPort", "7777", true },
+    { "P2P", "PreserveLoopback", "true", true },
+    { "P2P", "PeerHandshakeTimeoutMs", "5000", true },
+    { "P2P", "MaxPacketLossTolerance", "40", true },
+    { "P2P", "FastCloudFail", "false", true },
+    { "P2P", "LocalBackend", "auto", true },
+    { "P2P", "LocalBackendHost", "", true },
+    { "P2P", "EnableIL2CPPBridge", "true", true },
+    { "P2P", "OfflineModeType", "auto", true },
+    { "P2P", "OfflineProfileId", "", true },
+    { "P2P", "ForwardGameLog", "false", true },
+    { "Photon", "Backend", "ReFixP2P", true },
+    { "Photon", "HostSuffixes", "photonengine.io;photonengine.com;exitgames.com", true },
+    { "Photon", "SteamChannel", "9", true },
+    { "Photon", "AppIdRealtime", "", true },
+    { "Photon", "AppIdFusion", "", true },
+    { "Photon", "RegionMode", "dynamic", true },
+    { "Photon", "DefaultRegion", "sa", true },
+    { "Photon", "PreserveGameUiRegion", "true", true },
+    { "Photon", "NormalizeRoomTokens", "true", true },
+    { "Photon", "SafeLoaderMode", "true", true },
+    { "Photon", "ForceAnonymous", "true", true },
+    { "Photon", "BypassTicket", "true", true },
+    { "Photon", "BypassCustomAuth", "true", true },
+    { "Fusion", "ForceHost", "false", true },
+    { "Voice", "Backend", "PhotonVoice", true },
+    { "Voice", "AppIdVoice", "", true },
+    { "Voice", "Bitrate", "32000", true },
+    { "Voice", "EnableProximityVoice", "true", true },
+    { "Online", "Mode", "valve", true },
+    { "Steam", "OnlineServices", "auto", true },
+    { "Steam", "MaskAppId", "480", true },
+    { "Steam", "RealAppId", "", true },
+    { "Steam", "Language", "english", true },
+    { "Steam", "BypassLicenseCheck", "true", true },
+    { "Steam", "AppendCommandLine", "", true },
+    { "Steam", "DLCs", "", true },
+    { "User", "IdentityMode", "auto", true },
+    { "User", "Name", "Player", true },
+    { "User", "AutoGenerateSteamId", "true", true },
+    { "User", "SteamId", "", true },
+    { "Overlay", "Enabled", "true", true },
+    { "Overlay", "BlockSteamOverlay", "true", true },
+    { "Overlay", "Sounds", "true", true },
+    { "Overlay", "IsolateSaves", "true", true },
+    { "Overlay", "FirstRunDialog", "true", true },
+    { "Matchmaking", "EnableLobbyFilter", "false", true },
+    { "Matchmaking", "LobbyFilterKey", "game_filter", true },
+    { "Matchmaking", "LobbyFilterValue", "", true },
+    { "Matchmaking", "LobbyDistanceFilter", "worldwide", true },
+    { "Matchmaking", "MaxLobbyResults", "50", true },
+    { "ServerBrowser", "OverrideServerListAppId", "false", true },
+    { "ServerBrowser", "ServerListAppId", "480", true },
+    { "Storage", "LocalSave", "saves", true },
+    { "EOS", "Mode", "passthrough", true },
+    { "EOS", "DeviceIdAuth", "true", true },
+    { "Debug", "EnableLog", "true", true },
+    { "Debug", "EnableConsole", "false", true },
+    { "Debug", "GCTrace", "1", true },
+    { "HTTP", "EnableProxy", "false", true },
+    { "HTTP", "InitCodeOverride", "", true },
+    { "Inventory", "EnableLocalInventory", "false", true },
+    { "Inventory", "InventoryFile", "ReFix_Inventory.json", true },
+    { "Inventory", "DefaultQuantity", "1", true },
+    { "Inventory", "BypassOnlineInventory", "true", true },
+    { "Inventory", "UnlockAll", "true", true },
+    { "Inventory", "SkipFTUE", "true", true },
+    { "Mods", "Enabled", "true", true },
+    { "Mods", "DevMode", "false", true },
+    { "Saves", "Il2CppPlayerPrefsHook", "auto", true },
+    { "PlayFab", "Backend", "auto", true },
+    { "Overlay", "DisplayMode", "0", false },
+    { "Overlay", "OpenBehavior", "0", false },
+    { "Overlay", "Shortcut", "0", false },
+    { "Overlay", "WindowWidth", "1920", false },
+    { "Overlay", "WindowHeight", "1080", false },
+    { "Overlay", "BlockNvidiaReflex", "false", false },
+    { "Steam", "PlayerName", "", false },
+    { "Steam", "IdentityMode", "auto", false },
+    { "User", "UserName", "", false },
+    { "Network", "OnlineServices", "auto", false },
+    { "DLC", "DLCMode", "all", false },
+};
+
+const KnownKey* FindKnownKey(const std::string& secLow, const std::string& keyLow) {
+    for (const auto& k : kKnownKeys) {
+        if (ToLowerAscii(k.section) == secLow && ToLowerAscii(k.key) == keyLow) return &k;
+    }
+    return nullptr;
+}
+
+bool IsAllDigits(const std::string& v) {
+    if (v.empty()) return false;
+    for (char c : v) if (c < '0' || c > '9') return false;
+    return true;
+}
+
+bool IsIpv4(const std::string& v) {
+    int parts = 0;
+    size_t start = 0;
+    while (start <= v.size()) {
+        const size_t dot = v.find('.', start);
+        const std::string part = v.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (!IsAllDigits(part) || part.size() > 3 || std::stoi(part) > 255) return false;
+        ++parts;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    return parts == 4;
+}
+
+// Validates one imported value against its known type and writes the normalised form to `out`.
+bool ValidateValue(const std::string& secLow, const std::string& keyLow, const std::string& def,
+                   const std::string& current, const std::string& value, std::string& out, std::string& err) {
+    const std::string where = "[" + secLow + "] " + keyLow;
+    if (value.size() > 2048) { err = where + ": value is too long (2048 bytes max)."; return false; }
+    for (unsigned char c : value) {
+        if (c < 0x20 && c != '\t') { err = where + ": value contains control characters."; return false; }
+    }
+    const std::string vLow = ToLowerAscii(value);
+    if (secLow == "steam" && keyLow == "dlcs") {   // all/none/custom, empty, or owned AppIDs
+        if (value.empty() || vLow == "all" || vLow == "none" || vLow == "custom") { out = vLow; return true; }
+        std::string joined;
+        size_t start = 0;
+        while (start <= value.size()) {
+            const size_t comma = value.find(',', start);
+            const std::string part = Trim(value.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            if (!IsAllDigits(part)) { err = where + ": expected all, none, custom or a comma list of AppIDs."; return false; }
+            if (!joined.empty()) joined += ",";
+            joined += part;
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        out = joined;
+        return true;
+    }
+    if (const auto* opts = LookupStaticOptions(secLow, keyLow)) {
+        for (const auto& o : *opts) {
+            if (ToLowerAscii(o) == vLow) { out = o; return true; }
+        }
+        err = where + ": '" + value + "' is not one of:";
+        for (const auto& o : *opts) err += " " + o;
+        err += ".";
+        return false;
+    }
+    const std::string defLow = ToLowerAscii(def), curLow = ToLowerAscii(current);
+    if (defLow == "true" || defLow == "false" || curLow == "true" || curLow == "false") {
+        if (vLow == "true" || vLow == "1") { out = "true"; return true; }
+        if (vLow == "false" || vLow == "0") { out = "false"; return true; }
+        err = where + ": expected true or false, got '" + value + "'.";
+        return false;
+    }
+    if (keyLow == "discoverygroup" || keyLow == "virtualsubnet" || keyLow == "localip" ||
+        keyLow == "custombroadcasts") {
+        if (value.empty()) {
+            if (keyLow == "localip" || keyLow == "custombroadcasts") { out.clear(); return true; }
+            err = where + ": an IPv4 address is required.";
+            return false;
+        }
+        size_t start = 0;
+        while (start <= value.size()) {
+            const size_t comma = value.find(',', start);
+            const std::string part = Trim(value.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+            if (!IsIpv4(part)) { err = where + ": '" + part + "' is not an IPv4 address."; return false; }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        out = value;
+        return true;
+    }
+    const bool numeric = IsAllDigits(def) || keyLow == "realappid" || keyLow == "steamid" ||
+                         keyLow == "offlineprofileid";
+    if (numeric) {
+        if (value.empty() && def.empty()) { out.clear(); return true; }
+        if (!IsAllDigits(value)) { err = where + ": expected a number, got '" + value + "'."; return false; }
+        unsigned long long n = 0;
+        try { n = std::stoull(value); } catch (...) { err = where + ": number out of range."; return false; }
+        unsigned long long lo = 0, hi = 2147483647ull;
+        if (keyLow.find("port") != std::string::npos) { lo = 1; hi = 65535; }
+        else if (keyLow == "maxpacketlosstolerance") hi = 100;
+        else if (keyLow == "steamchannel") hi = 255;
+        else if (keyLow == "gctrace") hi = 9;
+        else if (keyLow == "windowwidth") { lo = 320; hi = 16384; }
+        else if (keyLow == "windowheight") { lo = 200; hi = 16384; }
+        else if (keyLow == "steamid" || keyLow == "offlineprofileid") hi = ~0ull;
+        if (n < lo || n > hi) {
+            err = where + ": " + value + " is outside the allowed range " + std::to_string(lo) + "-" +
+                  std::to_string(hi) + ".";
+            return false;
+        }
+        out = value;
+        return true;
+    }
+    if (value.empty() && !def.empty()) { err = where + ": a value is required (default is '" + def + "')."; return false; }
+    if (secLow == "user" && keyLow == "name" && value.size() > 128) {
+        err = where + ": name is too long (128 bytes max).";
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+struct ImportedValue {
+    std::string section, key, value;   // canonical section/key spelling, normalised value
+};
+
+// Strict parse of an import file: comments and blank lines aside, every line is a section header or
+// key = value inside a section, with no duplicates and no unknown section or key.
+bool ParseImport(const IniEditorDoc& current, const std::string& content,
+                 std::map<std::string, ImportedValue>& out, std::string& err) {
+    std::string_view view(content);
+    if (view.size() >= 3 && (unsigned char)view[0] == 0xEF && (unsigned char)view[1] == 0xBB &&
+        (unsigned char)view[2] == 0xBF) view.remove_prefix(3);
+    std::string curSec, curSecLow;
+    size_t start = 0;
+    int lineNo = 0;
+    while (start <= view.size()) {
+        const size_t nl = view.find('\n', start);
+        std::string line(nl == std::string_view::npos ? view.substr(start) : view.substr(start, nl - start));
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        ++lineNo;
+        const std::string t = Trim(line);
+        if (!t.empty() && t[0] != ';' && t[0] != '#') {
+            if (t.front() == '[') {
+                if (t.back() != ']' || t.size() < 3) {
+                    err = "Line " + std::to_string(lineNo) + ": malformed section header.";
+                    return false;
+                }
+                curSec = Trim(t.substr(1, t.size() - 2));
+                curSecLow = ToLowerAscii(curSec);
+                bool known = false;
+                for (const auto& k : kKnownKeys) if (ToLowerAscii(k.section) == curSecLow) { known = true; break; }
+                if (!known) {
+                    for (const auto& e : current.entries) if (e.sectionLower == curSecLow) { known = true; break; }
+                }
+                if (!known) { err = "Line " + std::to_string(lineNo) + ": unknown section [" + curSec + "]."; return false; }
+            } else {
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos || curSec.empty()) {
+                    err = "Line " + std::to_string(lineNo) + ": expected [Section] or Key = Value.";
+                    return false;
+                }
+                const std::string key = Trim(line.substr(0, eq));
+                const std::string keyLow = ToLowerAscii(key);
+                const std::string value = Trim(line.substr(eq + 1));
+                if (key.empty() || key.find_first_of("[]; \t") != std::string::npos) {
+                    err = "Line " + std::to_string(lineNo) + ": malformed key.";
+                    return false;
+                }
+                const KnownKey* known = FindKnownKey(curSecLow, keyLow);
+                const IniEntry* cur = nullptr;
+                for (const auto& e : current.entries) {
+                    if (e.sectionLower == curSecLow && e.keyLower == keyLow) { cur = &e; break; }
+                }
+                if (!known && !cur) {
+                    err = "Line " + std::to_string(lineNo) + ": unknown key [" + curSec + "] " + key + ".";
+                    return false;
+                }
+                const std::string id = curSecLow + "\n" + keyLow;
+                if (out.count(id)) {
+                    err = "Line " + std::to_string(lineNo) + ": duplicate key [" + curSec + "] " + key + ".";
+                    return false;
+                }
+                ImportedValue iv;
+                iv.section = known ? known->section : cur->section;
+                iv.key = known ? known->key : cur->key;
+                if (!ValidateValue(curSecLow, keyLow, known ? known->def : "", cur ? cur->value : "",
+                                   value, iv.value, err)) {
+                    err = "Line " + std::to_string(lineNo) + ": " + err;
+                    return false;
+                }
+                out[id] = iv;
+            }
+        }
+        if (nl == std::string_view::npos) break;
+        start = nl + 1;
+    }
+    if (out.empty()) { err = "The file contains no settings."; return false; }
+    return true;
+}
+
+// Merges values into the current document text. importMode: missing known keys take their default and
+// game-specific keys are preserved. Export mode (imported empty): current values win, missing known
+// keys are filled with defaults so the export is complete.
+bool MergeValues(const IniEditorDoc& current, const std::map<std::string, ImportedValue>& imported,
+                 bool importMode, IniEditorDoc& out, IniImportReport& report) {
+    std::vector<std::string> lines = current.rawLines;
+    for (const auto& e : current.entries) {   // effective values, unsaved edits included
+        if (e.modified && e.lineIndex < lines.size())
+            lines[e.lineIndex] = e.hadSpacesAroundEq ? (e.key + " = " + e.value) : (e.key + "=" + e.value);
+    }
+    std::map<std::string, size_t> lineOf;
+    for (const auto& e : current.entries) lineOf[e.sectionLower + "\n" + e.keyLower] = e.lineIndex;
+    std::map<std::string, std::vector<std::string>> appends;   // section -> "Key = Value" lines
+    std::map<std::string, std::string> appendSectionName;
+    auto apply = [&](const std::string& sec, const std::string& key, const std::string& value) {
+        const std::string id = ToLowerAscii(sec) + "\n" + ToLowerAscii(key);
+        auto it = lineOf.find(id);
+        if (it != lineOf.end() && it->second < lines.size()) {
+            lines[it->second] = key + " = " + value;
+        } else {
+            appends[ToLowerAscii(sec)].push_back(key + " = " + value);
+            appendSectionName[ToLowerAscii(sec)] = sec;
+        }
+    };
+    report = IniImportReport{};
+    for (const auto& k : kKnownKeys) {
+        const std::string id = ToLowerAscii(k.section) + "\n" + ToLowerAscii(k.key);
+        auto it = imported.find(id);
+        if (it != imported.end()) {
+            apply(it->second.section, it->second.key, it->second.value);
+            ++report.imported;
+        } else if (k.fillDefault && (importMode || !lineOf.count(id))) {
+            apply(k.section, k.key, k.def);
+            if (importMode) ++report.defaultsFilled;
+        }
+    }
+    for (const auto& e : current.entries) {
+        if (FindKnownKey(e.sectionLower, e.keyLower)) continue;
+        const std::string id = e.sectionLower + "\n" + e.keyLower;
+        auto it = imported.find(id);
+        if (it != imported.end()) {
+            apply(it->second.section, it->second.key, it->second.value);
+            ++report.imported;
+        } else if (importMode) {
+            ++report.preserved;   // game-specific key: the import does not drop it
+        }
+    }
+    // Insert appended keys at the end of their section when it exists, else as a new section at the end.
+    for (const auto& [secLow, newLines] : appends) {
+        size_t insertAt = lines.size();
+        bool inSection = false;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string t = Trim(lines[i]);
+            if (t.size() >= 3 && t.front() == '[' && t.back() == ']') {
+                if (inSection) { insertAt = i; break; }
+                if (ToLowerAscii(Trim(t.substr(1, t.size() - 2))) == secLow) inSection = true;
+            }
+        }
+        std::vector<std::string> block;
+        if (!inSection) {
+            if (!lines.empty() && !Trim(lines.back()).empty()) block.push_back("");
+            block.push_back("[" + appendSectionName[secLow] + "]");
+        }
+        for (const auto& l : newLines) block.push_back(l);
+        while (insertAt > 0 && Trim(lines[insertAt - 1]).empty() && inSection) --insertAt;
+        lines.insert(lines.begin() + (ptrdiff_t)insertAt, block.begin(), block.end());
+    }
+    const char* eol = current.useCrlf ? "\r\n" : "\n";
+    std::string text;
+    if (current.hasUtf8Bom) text.append("\xEF\xBB\xBF", 3);
+    for (const auto& l : lines) { text += l; text += eol; }
+    std::string err;
+    if (!out.LoadFromString(text, &err)) return false;
+    out.sourceContent = current.sourceContent;
+    out.hasSourceContent = current.hasSourceContent;
     return true;
 }
 
@@ -214,12 +616,14 @@ void IniEditorDoc::Clear() {
     hasUtf8Bom = false;
     hasTrailingNewline = true;
     loaded = false;
+    sourceContent.clear();
+    hasSourceContent = false;
 }
 
 bool IniEditorDoc::LoadFromString(const std::string& content, std::string* outError) {
     Clear();
     if (content.size() > kMaxIniBytes) {
-        if (outError) *outError = "ReFix.ini exceeds the 512 KB editor limit.";
+        if (outError) *outError = "File exceeds the 512 KB limit.";
         return false;
     }
 
@@ -303,7 +707,14 @@ bool IniEditorDoc::LoadFromString(const std::string& content, std::string* outEr
 bool IniEditorDoc::LoadFromFile(const std::wstring& path, std::string* outError) {
     std::string content;
     if (!ReadFileCapped(path, content, outError)) return false;
-    return LoadFromString(content, outError);
+    if (!LoadFromString(content, outError)) return false;
+    sourceContent = content;
+    hasSourceContent = true;
+    return true;
+}
+
+bool ReadIniFileCapped(const std::wstring& path, std::string& out, std::string* outError) {
+    return ReadFileCapped(path, out, outError);
 }
 
 std::string IniEditorDoc::Serialize() const {
@@ -333,12 +744,7 @@ std::string IniEditorDoc::Serialize() const {
     return out;
 }
 
-bool IniEditorDoc::SaveToFileAtomic(const std::wstring& path, std::string* outError) {
-    if (!loaded) {
-        if (outError) *outError = "No configuration loaded.";
-        return false;
-    }
-    const std::string data = Serialize();
+bool WriteIniFileAtomic(const std::wstring& path, const std::string& data, std::string* outError) {
     const std::wstring tmpPath = path + L"." + std::to_wstring(GetCurrentProcessId()) +
                                  L"." + std::to_wstring(GetTickCount64()) + L".tmp";
     HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -361,14 +767,26 @@ bool IniEditorDoc::SaveToFileAtomic(const std::wstring& path, std::string* outEr
     CloseHandle(h);
     if (!ok) {
         DeleteFileW(tmpPath.c_str());
-        if (outError) *outError = "Failed while flushing ReFix.ini.";
+        if (outError) *outError = "Failed while flushing the file.";
         return false;
     }
     if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmpPath.c_str());
-        if (outError) *outError = "Could not replace ReFix.ini (permission denied or file in use).";
+        if (outError) *outError = "Could not replace the file (permission denied or file in use).";
         return false;
     }
+    return true;
+}
+
+bool IniEditorDoc::SaveToFileAtomic(const std::wstring& path, std::string* outError) {
+    if (!loaded) {
+        if (outError) *outError = "No configuration loaded.";
+        return false;
+    }
+    const std::string data = Serialize();
+    if (!WriteIniFileAtomic(path, data, outError)) return false;
+    sourceContent = data;
+    hasSourceContent = true;
     for (auto& e : entries) {
         if (e.modified && e.lineIndex < rawLines.size()) {
             rawLines[e.lineIndex] = e.hadSpacesAroundEq
@@ -377,6 +795,52 @@ bool IniEditorDoc::SaveToFileAtomic(const std::wstring& path, std::string* outEr
             e.origValue = e.value;
             e.modified = false;
         }
+    }
+    return true;
+}
+
+bool IniEditorDoc::SaveToFileAtomicChecked(const std::wstring& path, const std::wstring& backupPath,
+                                           std::string* outError) {
+    if (!loaded) {
+        if (outError) *outError = "No configuration loaded.";
+        return false;
+    }
+    std::string onDisk;
+    std::string readErr;
+    const bool exists = ReadFileCapped(path, onDisk, &readErr);
+    if (exists && hasSourceContent && onDisk != sourceContent) {
+        if (outError) *outError = "ReFix.ini changed on disk since it was loaded. Reload it and import again.";
+        return false;
+    }
+    if (exists && !backupPath.empty() && !WriteIniFileAtomic(backupPath, onDisk, outError)) {
+        if (outError) *outError = "Could not write the backup file: " + *outError;
+        return false;
+    }
+    return SaveToFileAtomic(path, outError);
+}
+
+std::string IniEditorDoc::ExportEffective() const {
+    IniEditorDoc merged;
+    IniImportReport report;
+    if (!MergeValues(*this, {}, false, merged, report)) return Serialize();
+    return merged.Serialize();
+}
+
+bool IniEditorDoc::BuildImport(const std::string& content, IniEditorDoc& out, IniImportReport& report,
+                               std::string* outError) const {
+    if (content.size() > kMaxIniBytes) {
+        if (outError) *outError = "File exceeds the 512 KB limit.";
+        return false;
+    }
+    std::map<std::string, ImportedValue> imported;
+    std::string err;
+    if (!ParseImport(*this, content, imported, err)) {
+        if (outError) *outError = err;
+        return false;
+    }
+    if (!MergeValues(*this, imported, true, out, report)) {
+        if (outError) *outError = "Could not build the merged configuration.";
+        return false;
     }
     return true;
 }
@@ -438,6 +902,7 @@ struct EditorState {
     bool lastShowAll = false;
     bool filterDirty = true;
     bool savedOnce = false;
+    bool importDiscardArmed = false;   // Import clicked once with unsaved edits: next click discards them
     std::vector<size_t> filteredIndices;
     // Measured row heights (incl. the gap below) parallel to filteredIndices, for virtualisation:
     // rows outside the visible band are skipped with one Dummy instead of drawing every widget.
@@ -464,6 +929,7 @@ void EnsureLoaded(EditorState& st) {
 }
 
 void ClearSavedNoticeIfDirty(EditorState& st) {
+    if (st.doc.HasChanges()) st.importDiscardArmed = false;
     if (st.savedOnce && st.doc.HasChanges()) {
         st.savedOnce = false;
         st.statusMsg.clear();
@@ -587,6 +1053,83 @@ void DrawTextEntryRow(EditorState& st, IniEntry& e) {
     ImGui::Dummy(ImVec2(0, 0));
 }
 
+
+std::wstring DirOf(const std::wstring& path) {
+    const size_t sep = path.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? std::wstring() : path.substr(0, sep);
+}
+
+std::string FileNameOf(const std::wstring& path) {
+    const size_t sep = path.find_last_of(L"\\/");
+    const std::wstring name = sep == std::wstring::npos ? path : path.substr(sep + 1);
+    if (name.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, name.c_str(), (int)name.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(n > 0 ? (size_t)n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, name.c_str(), (int)name.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+void ExportConfig(EditorState& st) {
+    std::string pickErr;
+    const std::wstring file = ::refix::overlay::PickIniFile(
+        true, i18n::TW(L"Export ReFix configuration", L"Exportar configuración de ReFix"),
+        L"ReFix-export.ini", DirOf(st.path), pickErr);
+    if (file.empty()) {
+        if (!pickErr.empty()) st.errorMsg = pickErr;
+        return;   // cancelled
+    }
+    std::string err;
+    if (!WriteIniFileAtomic(file, st.doc.ExportEffective(), &err)) {
+        st.errorMsg = std::string(i18n::T("Export failed: ", "La exportación falló: ")) + err;
+        return;
+    }
+    st.errorMsg.clear();
+    st.statusMsg = std::string(i18n::T("Exported the complete configuration to ",
+                                       "Configuración completa exportada a ")) + FileNameOf(file) + ".";
+}
+
+void ImportConfig(EditorState& st) {
+    if (st.doc.HasChanges() && !st.importDiscardArmed) {
+        st.importDiscardArmed = true;
+        st.errorMsg.clear();
+        st.statusMsg = i18n::T("You have unsaved edits. Click Import again to discard them and import.",
+                               "Tienes cambios sin guardar. Haz clic en Importar de nuevo para descartarlos e importar.");
+        return;
+    }
+    st.importDiscardArmed = false;
+    std::string pickErr;
+    const std::wstring file = ::refix::overlay::PickIniFile(
+        false, i18n::TW(L"Import ReFix configuration", L"Importar configuración de ReFix"),
+        L"", DirOf(st.path), pickErr);
+    if (file.empty()) {
+        if (!pickErr.empty()) st.errorMsg = pickErr;
+        return;   // cancelled
+    }
+    std::string content, err;
+    IniEditorDoc merged;
+    IniImportReport report;
+    if (!ReadIniFileCapped(file, content, &err) || !st.doc.BuildImport(content, merged, report, &err)) {
+        st.errorMsg = std::string(i18n::T("Import rejected, nothing changed: ",
+                                          "Importación rechazada, no se cambió nada: ")) + err;
+        return;
+    }
+    if (!merged.SaveToFileAtomicChecked(st.path, st.path + L".bak", &err)) {
+        st.errorMsg = std::string(i18n::T("Import failed, nothing changed: ",
+                                          "La importación falló, no se cambió nada: ")) + err;
+        return;
+    }
+    st.doc = merged;
+    st.errorMsg.clear();
+    st.savedOnce = true;
+    st.filterDirty = true;
+    st.statusMsg = std::string(i18n::T("Imported ", "Importados ")) + std::to_string(report.imported) +
+                   i18n::T(" settings, ", " ajustes, ") + std::to_string(report.defaultsFilled) +
+                   i18n::T(" filled with defaults, ", " completados con valores por defecto, ") +
+                   std::to_string(report.preserved) +
+                   i18n::T(" game-specific kept. Previous file saved as ReFix.ini.bak. Restart the game to apply.",
+                           " propios del juego conservados. El archivo anterior quedó como ReFix.ini.bak. Reinicia el juego para aplicar.");
+}
+
 } // namespace
 
 void IniEditor_Unload() {
@@ -600,6 +1143,7 @@ void IniEditor_Unload() {
     st.lastShowAll = false;
     st.filterDirty = true;
     st.savedOnce = false;
+    st.importDiscardArmed = false;
     st.filteredIndices.clear();
     st.rowHeights.clear();
     st.rowHeightModified.clear();
@@ -691,6 +1235,32 @@ void DrawIniEditorSection(bool* outRequestRestart) {
                                 "Mostrar todas las secciones (incluye [Overlay], [Storage], [Matchmaking])"),
                         &st.showAllSections)) {
         st.filterDirty = true;
+    }
+
+    {
+        const float ioBtnW = ui::S(170);
+        if (ui::SecondaryButton(i18n::T("Export configuration", "Exportar configuración"),
+                                ImVec2(ioBtnW, ui::S(34)))) {
+            ExportConfig(st);
+        }
+        ui::Tooltip(i18n::T("Save the complete effective ReFix.ini (unsaved edits included, missing keys "
+                            "filled with defaults) to a file you choose. Starts in the game folder as "
+                            "ReFix-export.ini.",
+                            "Guarda el ReFix.ini efectivo completo (incluye cambios sin guardar y completa "
+                            "las claves faltantes con sus valores por defecto) en el archivo que elijas. "
+                            "Empieza en la carpeta del juego como ReFix-export.ini."));
+        ImGui::SameLine(0, gap);
+        if (ui::SecondaryButton(i18n::T("Import configuration", "Importar configuración"),
+                                ImVec2(ioBtnW, ui::S(34)))) {
+            ImportConfig(st);
+        }
+        ui::Tooltip(i18n::T("Replace ReFix.ini with a file you choose, after checking its format, sections, "
+                            "keys and values. Missing keys take their defaults, game-specific keys are kept, "
+                            "and the previous file is saved as ReFix.ini.bak. An invalid file changes nothing.",
+                            "Reemplaza ReFix.ini con el archivo que elijas, tras comprobar su formato, "
+                            "secciones, claves y valores. Las claves faltantes toman su valor por defecto, "
+                            "las propias del juego se conservan y el archivo anterior queda como "
+                            "ReFix.ini.bak. Un archivo inválido no cambia nada."));
     }
 
     if (st.showAllSections) {

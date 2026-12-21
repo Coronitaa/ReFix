@@ -34,6 +34,9 @@ int NextEditorImageSerial();
 void RestoreLaunchEnvironment();
 std::wstring PickFolder(const wchar_t* title, std::string& error);   // "" when cancelled (overlay_ui_import.cpp)
 std::wstring PickProfileFile(bool save, const wchar_t* title, const std::wstring& suggested, std::string& error);
+// ReFix.ini export/import picker (overlay_ui_import.cpp); starts in initialDir when given, "" when cancelled.
+std::wstring PickIniFile(bool save, const wchar_t* title, const std::wstring& suggested,
+                         const std::wstring& initialDir, std::string& error);
 
 enum class DialogKind { None, FirstRun, Picker };
 

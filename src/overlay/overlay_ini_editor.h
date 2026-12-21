@@ -42,6 +42,12 @@ struct IniEntry {
     char editBuf[kEditBufSize] = {};
 };
 
+struct IniImportReport {
+    int imported = 0;        // values taken from the imported file
+    int defaultsFilled = 0;  // known keys missing from the file, filled with their default
+    int preserved = 0;       // game-specific keys of the current ini kept as they were
+};
+
 struct IniEditorDoc {
     std::vector<std::string> rawLines;
     std::vector<IniEntry> entries;
@@ -49,6 +55,8 @@ struct IniEditorDoc {
     bool hasUtf8Bom = false;
     bool hasTrailingNewline = true;
     bool loaded = false;
+    std::string sourceContent;   // exact bytes last read from (or written to) disk, for lost-update checks
+    bool hasSourceContent = false;
 
     void Clear();
     bool LoadFromString(const std::string& content, std::string* outError = nullptr);
@@ -57,7 +65,23 @@ struct IniEditorDoc {
     bool SaveToFileAtomic(const std::wstring& path, std::string* outError = nullptr);
     bool HasChanges() const;
     void SetEntryValue(size_t index, const std::string& newVal);
+    // Complete effective configuration (current values, unsaved edits included, known keys that are
+    // missing filled with their defaults), ready to write to an export file.
+    std::string ExportEffective() const;
+    // Validates an imported ini (format, known sections/keys, types, enum values and ranges) and builds
+    // the merged document: imported values win, missing known keys take their default, game-specific
+    // keys of the current ini are preserved. On failure nothing is built and *outError says why.
+    bool BuildImport(const std::string& content, IniEditorDoc& out, IniImportReport& report,
+                     std::string* outError = nullptr) const;
+    // SaveToFileAtomic plus: refuse when the file changed on disk since it was loaded (no lost update),
+    // and keep the previous content at backupPath first.
+    bool SaveToFileAtomicChecked(const std::wstring& path, const std::wstring& backupPath,
+                                 std::string* outError = nullptr);
 };
+
+// Capped read and atomic write shared by the editor UI (import/export files) and the tests.
+bool ReadIniFileCapped(const std::wstring& path, std::string& out, std::string* outError = nullptr);
+bool WriteIniFileAtomic(const std::wstring& path, const std::string& data, std::string* outError = nullptr);
 
 // Pure classification helper reused by both the overlay UI and unit tests.
 FieldSchema ClassifyField(const std::string& sectionLower, const std::string& keyLower, const std::string& value);

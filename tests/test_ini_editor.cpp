@@ -149,12 +149,137 @@ void TestAtomicSaveAndReload() {
     DeleteFileW(path.c_str());
 }
 
+
+void TestExportCompleteAndImportRoundTrip() {
+    IniEditorDoc doc;
+    std::string err;
+    // Current ini: one known key changed, one game-specific key, most known keys missing.
+    assert(doc.LoadFromString("[Network]\r\nMode = force_lan\r\n[Game]\r\nCustomThing = keepme\r\n", &err));
+    const std::string exported = doc.ExportEffective();
+    assert(exported.find("Mode = force_lan") != std::string::npos);        // current value wins
+    assert(exported.find("CustomThing = keepme") != std::string::npos);    // game-specific kept
+    assert(exported.find("[Photon]") != std::string::npos);                 // missing sections filled
+    assert(exported.find("Backend = ReFixP2P") != std::string::npos);       // with defaults
+    assert(exported.find("[Debug]") != std::string::npos);
+    assert(exported.find("EnableLog = true") != std::string::npos);
+
+    // The export imports cleanly back into the same game (which knows its game-specific key).
+    IniEditorDoc other;
+    assert(other.LoadFromString("[Network]\r\nMode = auto\r\n[Game]\r\nCustomThing = other\r\n", &err));
+    IniEditorDoc merged;
+    IniImportReport report;
+    assert(other.BuildImport(exported, merged, report, &err));
+    assert(report.imported > 80);
+    bool sawMode = false, sawCustom = false;
+    for (const auto& e : merged.entries) {
+        if (e.sectionLower == "network" && e.keyLower == "mode") sawMode = e.value == "force_lan";
+        if (e.keyLower == "customthing") sawCustom = e.value == "keepme";
+    }
+    assert(sawMode && sawCustom);
+    assert(!merged.HasChanges());
+}
+
+void TestImportDefaultsPreservedAndNormalisation() {
+    IniEditorDoc doc;
+    std::string err;
+    assert(doc.LoadFromString(
+        "[Network]\r\nMode = force_lan\r\nDiscoveryPort = 1111\r\n[Game]\r\nCustomThing = keepme\r\n", &err));
+    IniEditorDoc merged;
+    IniImportReport report;
+    // Partial import: enum case normalised, bool 1 normalised, missing known keys take defaults
+    // (not the current values), game-specific key preserved.
+    assert(doc.BuildImport("[network]\nmode = FORCE_P2P\n[Debug]\nEnableLog = 1\n", merged, report, &err));
+    assert(report.imported == 2);
+    assert(report.defaultsFilled > 50);
+    assert(report.preserved == 1);
+    bool mode = false, port = false, log = false, custom = false;
+    for (const auto& e : merged.entries) {
+        if (e.keyLower == "mode" && e.sectionLower == "network") mode = e.value == "force_p2p";
+        if (e.keyLower == "discoveryport") port = e.value == "47584";   // default, not current 1111
+        if (e.keyLower == "enablelog") log = e.value == "true";
+        if (e.keyLower == "customthing") custom = e.value == "keepme";
+    }
+    assert(mode && port && log && custom);
+}
+
+void TestImportRejectsInvalid() {
+    IniEditorDoc doc;
+    std::string err;
+    assert(doc.LoadFromString("[Network]\r\nMode = auto\r\n", &err));
+    IniEditorDoc merged;
+    IniImportReport report;
+    const char* bad[] = {
+        "[Nope]\nMode = auto\n",                                  // unknown section
+        "[Network]\nNope = 1\n",                                  // unknown key
+        "[Network]\nMode = sideways\n",                           // bad enum
+        "[Network]\nMode = auto\nMode = offline\n",              // duplicate
+        "Mode = auto\n",                                           // key outside section
+        "[Network]\njust some words\n",                           // malformed line
+        "[Network\nMode = auto\n",                                // malformed header
+        "[Network]\nDiscoveryPort = 70000\n",                     // port range
+        "[Network]\nDiscoveryPort = abc\n",                       // not a number
+        "[Network]\nDiscoveryGroup = 999.1.1.1\n",                // bad IPv4
+        "[Debug]\nEnableLog = maybe\n",                           // bad bool
+        "[User]\nName = \n",                                      // required value empty
+        "[Steam]\nDLCs = 123,abc\n",                              // bad DLC list
+        "",                                                         // empty
+        "; only a comment\n",                                      // no settings
+    };
+    for (const char* content : bad) {
+        err.clear();
+        assert(!doc.BuildImport(content, merged, report, &err));
+        assert(!err.empty());
+    }
+    // Valid DLC forms and a big SteamId pass.
+    assert(doc.BuildImport("[Steam]\nDLCs = 123456, 234567\n[User]\nSteamId = 76561198000000000\n",
+                           merged, report, &err));
+}
+
+void TestImportCheckedSaveBackupAndLostUpdate() {
+    const std::wstring path = TempIniPath();
+    const std::wstring backup = path + L".bak";
+    DeleteFileW(path.c_str());
+    DeleteFileW(backup.c_str());
+    std::string err;
+    assert(WriteIniFileAtomic(path, "[Network]\r\nMode = auto\r\n", &err));
+
+    IniEditorDoc doc;
+    assert(doc.LoadFromFile(path, &err));
+    IniEditorDoc merged;
+    IniImportReport report;
+    assert(doc.BuildImport("[Network]\nMode = offline\n", merged, report, &err));
+    assert(merged.SaveToFileAtomicChecked(path, backup, &err));
+    std::string bak, now;
+    assert(ReadIniFileCapped(backup, bak, &err));
+    assert(bak.find("Mode = auto") != std::string::npos);           // previous content backed up
+    assert(ReadIniFileCapped(path, now, &err));
+    assert(now.find("Mode = offline") != std::string::npos);
+
+    // File changed on disk after load: checked save refuses and leaves the disk file alone.
+    IniEditorDoc stale;
+    assert(stale.LoadFromFile(path, &err));
+    assert(WriteIniFileAtomic(path, "[Network]\r\nMode = force_lan\r\n", &err));
+    IniEditorDoc merged2;
+    assert(stale.BuildImport("[Network]\nMode = auto\n", merged2, report, &err));
+    err.clear();
+    assert(!merged2.SaveToFileAtomicChecked(path, backup, &err));
+    assert(err.find("changed on disk") != std::string::npos);
+    assert(ReadIniFileCapped(path, now, &err));
+    assert(now.find("force_lan") != std::string::npos);
+    DeleteFileW(path.c_str());
+    DeleteFileW(backup.c_str());
+}
+
 } // namespace
 
 int main() {
     TestRoundTripAndCommentsAndAliases();
     TestLfPreservationAndOversizeAndMalformed();
     TestAtomicSaveAndReload();
+    TestExportCompleteAndImportRoundTrip();
+    TestImportDefaultsPreservedAndNormalisation();
+    TestImportRejectsInvalid();
+    TestImportCheckedSaveBackupAndLostUpdate();
     std::printf("[PASS] test_ini_editor\n");
     return 0;
 }

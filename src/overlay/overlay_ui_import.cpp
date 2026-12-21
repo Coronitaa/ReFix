@@ -15,6 +15,7 @@
 #endif
 
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <algorithm>
 #include <cstring>
 
@@ -73,6 +74,49 @@ std::wstring PickProfileFile(bool save, const wchar_t* title, const std::wstring
     dlg->SetDefaultExtension(L"rfxp");
     dlg->SetTitle(title);
     if (save && !suggested.empty()) dlg->SetFileName(suggested.c_str());
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
+    std::wstring path;
+    if (SUCCEEDED(dlg->Show(host::Window()))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
+                path = p;
+                CoTaskMemFree(p);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return path;
+}
+
+std::wstring PickIniFile(bool save, const wchar_t* title, const std::wstring& suggested,
+                         const std::wstring& initialDir, std::string& error) {
+    IFileDialog* dlg = nullptr;
+    const HRESULT hr = save ? CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS((IFileSaveDialog**)&dlg))
+                            : CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS((IFileOpenDialog**)&dlg));
+    if (FAILED(hr)) {
+        error = T("Could not open the file picker.", "No se pudo abrir el selector de archivos.");
+        return L"";
+    }
+    const COMDLG_FILTERSPEC types[] = {
+        { i18n::TW(L"ReFix configuration (.ini)", L"Configuración de ReFix (.ini)"), L"*.ini" },
+        { i18n::TW(L"All files", L"Todos los archivos"), L"*.*" },
+    };
+    dlg->SetFileTypes(2, types);
+    dlg->SetDefaultExtension(L"ini");
+    dlg->SetTitle(title);
+    if (save && !suggested.empty()) dlg->SetFileName(suggested.c_str());
+    if (!initialDir.empty()) {
+        IShellItem* folder = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(initialDir.c_str(), nullptr, IID_PPV_ARGS(&folder))) && folder) {
+            dlg->SetFolder(folder);
+            folder->Release();
+        }
+    }
     DWORD opts = 0;
     dlg->GetOptions(&opts);
     dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | (save ? FOS_OVERWRITEPROMPT : FOS_FILEMUSTEXIST));
