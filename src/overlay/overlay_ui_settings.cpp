@@ -9,7 +9,9 @@
 #include "overlay_app.h"
 #include "nvidia_reflex_block.h"
 #include "overlay_i18n.h"
+#include "overlay_ini_editor.h"
 #include "overlay_settings.h"
+#include "overlay_settings_widgets.h"
 #include "overlay_sound.h"
 #include "overlay_sound_wav.h"
 #include "overlay_ui_appearance.h"
@@ -67,16 +69,22 @@ void Switch(ImDrawList* dl, ImGuiID id, ImVec2 rightCenter, bool on, bool enable
     dl->AddCircleFilled(kc, knobR, enabled ? IM_COL32(245, 248, 252, 255) : IM_COL32(120, 128, 140, 255), 24);
 }
 
+} // namespace
+
+namespace settings_ui {
+
 // One setting: glyph, title, explanation, switch. The whole row toggles (mouse, Enter, controller A).
-bool SettingRow(const char* id, const char* title, const char* desc, bool* value, bool enabled = true, const char* note = nullptr) {
+bool SettingRow(const char* id, const char* title, const char* desc, bool* value, bool enabled, const char* note) {
     const ui::Fonts& f = ui::F();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float width = ImGui::GetContentRegionAvail().x;
     const float pad = ui::S(kRowPad);
-    const float textW = width - pad * 3 - ui::S(kSwitchW);
-    const ImVec2 descSize = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, desc);
-    const ImVec2 noteSize = note ? f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, note) : ImVec2(0, 0);
-    const float h = pad * 2 + f.strong->FontSize + ui::S(4) + descSize.y + (note ? ui::S(6) + noteSize.y : 0.0f);
+    const float textW = std::max(ui::S(100.0f), width - pad * 3 - ui::S(kSwitchW));
+    const char* safeTitle = title ? title : "";
+    const char* safeDesc = desc ? desc : "";
+    const ImVec2 descSize = safeDesc[0] ? f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, safeDesc) : ImVec2(0, 0);
+    const ImVec2 noteSize = (note && note[0]) ? f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, note) : ImVec2(0, 0);
+    const float h = pad * 2 + f.strong->FontSize + (safeDesc[0] ? ui::S(4) + descSize.y : 0.0f) + ((note && note[0]) ? ui::S(6) + noteSize.y : 0.0f);
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + h);
     bool changed = false;
@@ -91,11 +99,16 @@ bool SettingRow(const char* id, const char* title, const char* desc, bool* value
     if (hover && enabled) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     ui::DrawElement(dl, p0, p1, hover && enabled ? ui::color::RowHover : ui::color::Row, ui::S(12));
     float y = p0.y + pad;
-    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, y), enabled ? ui::color::Text : ui::color::Muted, title);
-    y += f.strong->FontSize + ui::S(4);
-    dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, y), ui::color::Muted, desc, nullptr, textW);
-    if (note) {
-        y += descSize.y + ui::S(6);
+    ImGui::PushFont(f.strong);
+    const std::string titleShown = ui::Ellipsize(safeTitle, textW);
+    ImGui::PopFont();
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, y), enabled ? ui::color::Text : ui::color::Muted, titleShown.c_str());
+    if (safeDesc[0]) {
+        y += f.strong->FontSize + ui::S(4);
+        dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, y), ui::color::Muted, safeDesc, nullptr, textW);
+    }
+    if (note && note[0]) {
+        y += (safeDesc[0] ? descSize.y + ui::S(6) : f.strong->FontSize + ui::S(4));
         dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, y), ui::color::Star, note, nullptr, textW);
     }
     Switch(dl, switchId, ImVec2(p1.x - pad, p0.y + h * 0.5f), *value, enabled);
@@ -103,6 +116,112 @@ bool SettingRow(const char* id, const char* title, const char* desc, bool* value
     ImGui::Dummy(ImVec2(0, 0));
     return changed;
 }
+
+void SectionHeader(const char* title, const char* subtitle) {
+    ImGui::PushFont(ui::F().heading);
+    ImGui::TextUnformatted(title);
+    ImGui::PopFont();
+    ImGui::PushFont(ui::F().caption);
+    ImGui::PushTextWrapPos(0.0f);
+    ui::TextColored(ui::color::Muted, subtitle);
+    ImGui::PopTextWrapPos();
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, ui::S(10)));
+}
+
+void SyncSection(const char* glyph, const char* text) {
+    const ui::Fonts& f = ui::F();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGui::Dummy(ImVec2(0, ui::S(10)));
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x;
+    const float h = std::max(f.strong->FontSize, f.body->FontSize);
+    const float cy = p0.y + h * 0.5f;
+    ui::GlyphCentered(dl, f.body, f.body->FontSize, ImVec2(p0.x + ui::S(9), cy), ui::color::Accent, glyph);
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + ui::S(26), cy - f.strong->FontSize * 0.5f), ui::color::Text, text);
+    const float tx = p0.x + ui::S(26) + f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, text).x + ui::S(12);
+    dl->AddLine(ImVec2(tx, cy), ImVec2(p0.x + w, cy), ui::color::Border);
+    ImGui::Dummy(ImVec2(w, h + ui::S(8)));
+}
+
+bool ComboRow(const char* id, const char* title, const char* desc, const char* currentLabel,
+              const std::vector<std::string>& items, int* selectedIndex) {
+    if (items.empty() || !selectedIndex) return false;
+    *selectedIndex = std::clamp(*selectedIndex, 0, (int)items.size() - 1);
+
+    const ui::Fonts& f = ui::F();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float pad = ui::S(kRowPad);
+    const float comboW = ui::S(220);
+    const float textW = std::max(ui::S(100.0f), width - comboW - pad * 3);
+    const char* safeTitle = title ? title : "";
+    const char* safeDesc = desc ? desc : "";
+    const ImVec2 descSize = safeDesc[0] ? f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, safeDesc) : ImVec2(0, 0);
+    const float textH = pad * 2 + f.strong->FontSize + (safeDesc[0] ? ui::S(4) + descSize.y : 0.0f);
+    const float comboH = ui::S(36);
+    const float h = std::max(textH, pad * 2 + comboH);
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + width, p0.y + h);
+
+    ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
+    float y = p0.y + pad;
+    ImGui::PushFont(f.strong);
+    const std::string titleShown = ui::Ellipsize(safeTitle, textW);
+    ImGui::PopFont();
+    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, y), ui::color::Text, titleShown.c_str());
+    if (safeDesc[0]) {
+        y += f.strong->FontSize + ui::S(4);
+        dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, y), ui::color::Muted, safeDesc, nullptr, textW);
+    }
+
+    bool changed = false;
+    const float comboY = p0.y + (h - comboH) * 0.5f;
+    ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - comboW, comboY));
+    ImGui::SetNextItemWidth(comboW);
+
+    ImGui::PushID(id);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui::color::AccentSoft);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
+    ImGui::PushStyleColor(ImGuiCol_Header, ui::color::AccentSoft);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::color::RowHover);
+    ImGui::PushStyleColor(ImGuiCol_Text, ui::color::Text);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(12), ui::S(7)));
+
+    if (ImGui::BeginCombo("##combo", currentLabel ? currentLabel : "")) {
+        for (int i = 0; i < (int)items.size(); ++i) {
+            const bool isSelected = (*selectedIndex == i);
+            if (ImGui::Selectable(items[i].c_str(), isSelected)) {
+                *selectedIndex = i;
+                changed = true;
+            }
+            if (isSelected) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(8);
+    ImGui::PopID();
+
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + ui::S(kRowGap)));
+    ImGui::Dummy(ImVec2(0, 0));
+    return changed;
+}
+
+} // namespace settings_ui
+
+namespace {
+
+using settings_ui::SectionHeader;
+using settings_ui::SyncSection;
+using settings_ui::SettingRow;
+using settings_ui::ComboRow;
 
 // One option of a set (a radio row): the chosen one carries a check.
 bool ChoiceRow(const char* id, const char* title, const char* desc, bool selected) {
@@ -129,18 +248,6 @@ bool ChoiceRow(const char* id, const char* title, const char* desc, bool selecte
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + ui::S(kRowGap)));
     ImGui::Dummy(ImVec2(0, 0));
     return clicked && !selected;
-}
-
-void SectionHeader(const char* title, const char* subtitle) {
-    ImGui::PushFont(ui::F().heading);
-    ImGui::TextUnformatted(title);
-    ImGui::PopFont();
-    ImGui::PushFont(ui::F().caption);
-    ImGui::PushTextWrapPos(0.0f);
-    ui::TextColored(ui::color::Muted, subtitle);
-    ImGui::PopTextWrapPos();
-    ImGui::PopFont();
-    ImGui::Dummy(ImVec2(0, ui::S(10)));
 }
 
 struct NavEntry { int id; const char* glyph; const char* en; const char* es; };
@@ -180,6 +287,9 @@ static bool g_overlayWarn2Open = false;
 static bool g_officialWarnOpen = false;
 static bool g_restoreConfirmOpen = false;
 static bool g_adapterRestartHint = false;
+static bool g_iniDiscardConfirmOpen = false;
+static int g_pendingSettingsTab = -1;
+static bool g_pendingSettingsClose = false;
 static float g_overlayHoldTime = 0.0f;
 
 void DrawSpinner(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
@@ -188,94 +298,6 @@ void DrawSpinner(ImDrawList* dl, ImVec2 c, float r, ImU32 col) {
     dl->PathClear();
     dl->PathArcTo(c, r, a0, a0 + span, 20);
     dl->PathStroke(col, ImDrawFlags_None, ui::S(2.0f));
-}
-
-void SyncSection(const char* glyph, const char* text) {
-    const ui::Fonts& f = ui::F();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImGui::Dummy(ImVec2(0, ui::S(10)));
-    const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const float w = ImGui::GetContentRegionAvail().x;
-    const float h = std::max(f.strong->FontSize, f.body->FontSize);
-    const float cy = p0.y + h * 0.5f;
-    ui::GlyphCentered(dl, f.body, f.body->FontSize, ImVec2(p0.x + ui::S(9), cy), ui::color::Accent, glyph);
-    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + ui::S(26), cy - f.strong->FontSize * 0.5f), ui::color::Text, text);
-    const float tx = p0.x + ui::S(26) + f.strong->CalcTextSizeA(f.strong->FontSize, FLT_MAX, 0, text).x + ui::S(12);
-    dl->AddLine(ImVec2(tx, cy), ImVec2(p0.x + w, cy), ui::color::Border);
-    ImGui::Dummy(ImVec2(w, h + ui::S(8)));
-}
-
-bool ComboRow(const char* id, const char* title, const char* desc, const char* currentLabel,
-              const std::vector<std::string>& items, int* selectedIndex) {
-    const ui::Fonts& f = ui::F();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float width = ImGui::GetContentRegionAvail().x;
-    const float pad = ui::S(kRowPad);
-    const float comboW = ui::S(220);
-    const float textW = width - comboW - pad * 3;
-    const ImVec2 descSize = f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, desc);
-    const float textH = pad * 2 + f.strong->FontSize + ui::S(4) + descSize.y;
-    const float comboH = ui::S(36);
-    const float h = std::max(textH, pad * 2 + comboH);
-    const ImVec2 p0 = ImGui::GetCursorScreenPos();
-    const ImVec2 p1(p0.x + width, p0.y + h);
-
-    ui::DrawElement(dl, p0, p1, ui::color::Row, ui::S(12));
-    float y = p0.y + pad;
-    dl->AddText(f.strong, f.strong->FontSize, ImVec2(p0.x + pad, y), ui::color::Text, title);
-    y += f.strong->FontSize + ui::S(4);
-    dl->AddText(f.caption, f.caption->FontSize, ImVec2(p0.x + pad, y), ui::color::Muted, desc, nullptr, textW);
-
-    bool changed = false;
-    const float comboY = p0.y + (h - comboH) * 0.5f;
-    ImGui::SetCursorScreenPos(ImVec2(p1.x - pad - comboW, comboY));
-    ImGui::SetNextItemWidth(comboW);
-
-    ImGui::PushID(id);
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, ui::color::PanelRaised);
-    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ui::color::RowHover);
-    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ui::color::AccentSoft);
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, ui::color::Popup);
-    ImGui::PushStyleColor(ImGuiCol_Border, ui::color::Border);
-    ImGui::PushStyleColor(ImGuiCol_Header, ui::color::AccentSoft);
-    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::color::RowHover);
-    ImGui::PushStyleColor(ImGuiCol_Text, ui::color::Text);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ui::S(8));
-    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, ui::S(8));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ui::S(12), ui::S(7)));
-
-    if (ImGui::BeginCombo("##combo", currentLabel)) {
-        // Direct keyboard & gamepad navigation inside combo popup
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown)) {
-            if (*selectedIndex < (int)items.size() - 1) {
-                (*selectedIndex)++;
-                changed = true;
-            }
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp)) {
-            if (*selectedIndex > 0) {
-                (*selectedIndex)--;
-                changed = true;
-            }
-        }
-        for (int i = 0; i < (int)items.size(); ++i) {
-            const bool isSelected = (*selectedIndex == i);
-            if (ImGui::Selectable(items[i].c_str(), isSelected)) {
-                *selectedIndex = i;
-                changed = true;
-            }
-            if (isSelected) ImGui::SetItemDefaultFocus();
-        }
-        ImGui::EndCombo();
-    }
-
-    ImGui::PopStyleVar(3);
-    ImGui::PopStyleColor(8);
-    ImGui::PopID();
-
-    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + ui::S(kRowGap)));
-    ImGui::Dummy(ImVec2(0, 0));
-    return changed;
 }
 
 void DrawFormattedNotice(const char* text, float wrapWidth = 0.0f) {
@@ -447,6 +469,10 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         anim.Reset();
         settingsOpen_ = false;
         g_restoreConfirmOpen = false;
+        g_iniDiscardConfirmOpen = false;
+        g_pendingSettingsTab = -1;
+        g_pendingSettingsClose = false;
+        ini_editor::IniEditor_Unload();
         return;
     }
     if (anim.Animating()) host::Wake();
@@ -466,6 +492,10 @@ void App::DrawSettingsModal(ImVec2 viewport) {
     if (!open) {
         settingsOpen_ = false;
         g_restoreConfirmOpen = false;
+        g_iniDiscardConfirmOpen = false;
+        g_pendingSettingsTab = -1;
+        g_pendingSettingsClose = false;
+        ini_editor::IniEditor_Unload();
         anim.Reset();
         return;
     }
@@ -512,7 +542,10 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                                                   { kSettingsSound, ui::icon::Volume, "Sound", "Sonido" },
                                                   { kSettingsBlu, ui::icon::StarFill, "BLU membership", "Membresía BLU" } }, 3 },
 #if REFIX_STEAM_LINK
-        { "GAME", "JUEGO", { { kSettingsEmulation, ui::icon::Switch, "Emulation", "Emulación" } }, 1 },
+        { "GAME", "JUEGO", { { kSettingsEmulation, ui::icon::Switch, "Emulation", "Emulación" },
+                             { kSettingsGameConfig, ui::icon::Edit, "Configuration", "Configuración" } }, 2 },
+#else
+        { "GAME", "JUEGO", { { kSettingsGameConfig, ui::icon::Edit, "Configuration", "Configuración" } }, 1 },
 #endif
         { "PROFILES", "PERFILES", { { kSettingsSync, ui::icon::Refresh, "Syncing", "Sincronización" } }, 1 },
     };
@@ -534,8 +567,18 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         ui::TextColored(ui::color::Muted, i18n::T(g.en, g.es));
         ImGui::PopFont();
         ImGui::Dummy(ImVec2(0, ui::S(2)));
-        for (int i = 0; i < g.count; ++i)
-            if (NavItem(g.items[i], settingsSection_ == g.items[i].id, navW)) settingsSection_ = g.items[i].id;
+        for (int i = 0; i < g.count; ++i) {
+            if (NavItem(g.items[i], settingsSection_ == g.items[i].id, navW)) {
+                const int target = g.items[i].id;
+                if (target != settingsSection_ && settingsSection_ == kSettingsGameConfig && ini_editor::IniEditor_IsDirty()) {
+                    g_pendingSettingsTab = target;
+                    g_pendingSettingsClose = false;
+                    g_iniDiscardConfirmOpen = true;
+                } else {
+                    settingsSection_ = target;
+                }
+            }
+        }
         ImGui::Dummy(ImVec2(0, ui::S(10)));
     }
     // Restore defaults sits at the bottom of the sidebar and asks for confirmation before resetting.
@@ -920,12 +963,29 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         DrawEmulationSettings();
         if (langRestartPending_ || g_officialWarnOpen) closeImmediate = true;
         break;
+    case kSettingsGameConfig: {
+        bool requestRestart = false;
+        ini_editor::DrawIniEditorSection(&requestRestart);
+        if (requestRestart) {
+            closeImmediate = true;
+            RestartGame();
+        }
+        break;
+    }
     default:
         DrawSyncSettings();
         break;
     }
     ImGui::EndChild();
-    if (TakeBluRequest()) settingsSection_ = kSettingsBlu;
+    if (TakeBluRequest()) {
+        if (settingsSection_ == kSettingsGameConfig && ini_editor::IniEditor_IsDirty()) {
+            g_pendingSettingsTab = kSettingsBlu;
+            g_pendingSettingsClose = false;
+            g_iniDiscardConfirmOpen = true;
+        } else {
+            settingsSection_ = kSettingsBlu;
+        }
+    }
 
     bool doRestore = false;
     if (g_restoreConfirmOpen) {
@@ -1030,15 +1090,73 @@ void App::DrawSettingsModal(ImVec2 viewport) {
         if (settingsSection_ == kSettingsAppearance) ui::ApplyStyle(ui::F().scale);
     }
 
-    if (!g_restoreConfirmOpen && !ImGui::IsPopupOpen("##confirm_restore_defaults") &&
+    if (!g_restoreConfirmOpen && !g_iniDiscardConfirmOpen &&
+        !ImGui::IsPopupOpen("##confirm_restore_defaults") && !ImGui::IsPopupOpen("##confirm_ini_discard") &&
         (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {
         close = true;
+    }
+    if (close && !closeImmediate && settingsSection_ == kSettingsGameConfig && ini_editor::IniEditor_IsDirty()) {
+        g_pendingSettingsTab = -1;
+        g_pendingSettingsClose = true;
+        g_iniDiscardConfirmOpen = true;
+        close = false;
+    }
+    if (g_iniDiscardConfirmOpen) {
+        if (!ImGui::IsPopupOpen("##confirm_ini_discard")) ImGui::OpenPopup("##confirm_ini_discard");
+        ImGui::SetNextWindowPos(ImVec2(viewport.x * 0.5f, viewport.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(std::min(ui::S(460.0f), viewport.x - ui::S(24.0f)), 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::S(24), ui::S(22)));
+        if (ImGui::BeginPopupModal("##confirm_ini_discard", nullptr,
+                                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+            ui::WindowDecor();
+            DrawModalHeading(ui::icon::Warning, ui::color::SyncPending,
+                             i18n::T("Unsaved ReFix.ini changes", "Cambios sin guardar en ReFix.ini"));
+            ImGui::Dummy(ImVec2(0, ui::S(8)));
+            ImGui::PushFont(f.body);
+            ImGui::PushTextWrapPos(0.0f);
+            ui::TextColored(ui::color::Muted,
+                            i18n::T("You have unsaved changes in ReFix.ini. Discard them and leave this section?",
+                                    "Tienes cambios sin guardar en ReFix.ini. ¿Descartarlos y salir de esta sección?"));
+            ImGui::PopTextWrapPos();
+            ImGui::PopFont();
+            ImGui::Dummy(ImVec2(0, ui::S(16)));
+            const float gap = ui::S(10);
+            const float btnW = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+            const ImVec2 bs(btnW, ui::S(40));
+            if (ui::DangerButton(i18n::T("Discard changes", "Descartar cambios"), bs)) {
+                ini_editor::IniEditor_DiscardChanges();
+                g_iniDiscardConfirmOpen = false;
+                if (g_pendingSettingsClose) {
+                    close = true;
+                } else if (g_pendingSettingsTab >= 0) {
+                    settingsSection_ = g_pendingSettingsTab;
+                }
+                g_pendingSettingsTab = -1;
+                g_pendingSettingsClose = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine(0, gap);
+            if (ui::SecondaryButton(i18n::T("Keep editing", "Seguir editando"), bs) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+                ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)) {
+                g_iniDiscardConfirmOpen = false;
+                g_pendingSettingsTab = -1;
+                g_pendingSettingsClose = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar();
     }
     if (disabledForExit) {
         ImGui::EndDisabled();
     }
     if (closeImmediate) {
         settingsOpen_ = false;
+        g_iniDiscardConfirmOpen = false;
+        g_pendingSettingsTab = -1;
+        g_pendingSettingsClose = false;
+        ini_editor::IniEditor_Unload();
         anim.Reset();
         ImGui::CloseCurrentPopup();
     } else if (!disabledForExit && close) {

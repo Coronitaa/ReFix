@@ -120,6 +120,9 @@ bool ReplaceWithSteamOverlay();
 // Disable overlay completely: writes Enabled=false, BlockSteamOverlay=true to ReFix.ini
 bool DisableOverlayCompletely();
 
+// Wide-char lookup for the active game's ReFix.ini (safe for non-ASCII Windows/Wine paths).
+std::wstring FindReFixIniPath();
+
 // Preferred Windows network adapter name (empty = automatic following Windows default route / metrics).
 std::string PreferredNetworkAdapter();
 void SetPreferredNetworkAdapter(const std::string& adapter);

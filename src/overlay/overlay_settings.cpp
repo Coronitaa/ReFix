@@ -92,34 +92,36 @@ void SaveSoundValues(const std::wstring& ini) {
 void LoadAppearanceValues(const std::wstring& ini) { g_values.appearance = ui::LoadAppearance(ini); }
 void SaveAppearanceValues(const std::wstring& ini) { ui::SaveAppearance(ini, g_values.appearance); }
 
-std::string FindReFixIni() {
-    char exe[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string dir = exe;
-    dir = dir.substr(0, dir.find_last_of("\\/") + 1);
-    std::string up;
-    for (int i = 0; i < 5; ++i, up += "..\\") {
-        const std::string cand = dir + up + "ReFix.ini";
-        if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+} // namespace
+
+std::wstring FindReFixIniPath() {
+    wchar_t exe[MAX_PATH] = {};
+    const DWORD exeLen = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = (exeLen > 0) ? std::wstring(exe, exeLen) : L"";
+    const size_t sep = dir.find_last_of(L"\\/");
+    dir = (sep != std::wstring::npos) ? dir.substr(0, sep + 1) : L".\\";
+    std::wstring up;
+    for (int i = 0; i < 5; ++i, up += L"..\\") {
+        const std::wstring cand = dir + up + L"ReFix.ini";
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
     }
     HMODULE hm = nullptr;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           (LPCSTR)&FindReFixIni, &hm) && hm) {
-        char dllBuf[MAX_PATH] = {};
-        if (GetModuleFileNameA(hm, dllBuf, MAX_PATH) > 0) {
-            std::string dllDir = dllBuf;
-            size_t dpos = dllDir.find_last_of("\\/");
-            if (dpos != std::string::npos) {
-                const std::string cand = dllDir.substr(0, dpos + 1) + "ReFix.ini";
-                if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)&FindReFixIniPath, &hm) && hm) {
+        wchar_t dllBuf[MAX_PATH] = {};
+        const DWORD dllLen = GetModuleFileNameW(hm, dllBuf, MAX_PATH);
+        if (dllLen > 0) {
+            std::wstring dllDir(dllBuf, dllLen);
+            const size_t dpos = dllDir.find_last_of(L"\\/");
+            if (dpos != std::wstring::npos) {
+                const std::wstring cand = dllDir.substr(0, dpos + 1) + L"ReFix.ini";
+                if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
             }
         }
     }
-    if (GetFileAttributesA(".\\ReFix.ini") != INVALID_FILE_ATTRIBUTES) return ".\\ReFix.ini";
-    return dir + "ReFix.ini";
+    if (GetFileAttributesW(L".\\ReFix.ini") != INVALID_FILE_ATTRIBUTES) return L".\\ReFix.ini";
+    return dir + L"ReFix.ini";
 }
-
-} // namespace
 
 const Values& Get() {
     if (!g_loaded) {
@@ -528,16 +530,16 @@ bool BlockReflexEarly(bool iniDefault) {
 }
 
 bool ReplaceWithSteamOverlay() {
-    const std::string ini = FindReFixIni();
-    WritePrivateProfileStringA("Overlay", "Enabled", "false", ini.c_str());
-    WritePrivateProfileStringA("Overlay", "BlockSteamOverlay", "false", ini.c_str());
+    const std::wstring ini = FindReFixIniPath();
+    WritePrivateProfileStringW(L"Overlay", L"Enabled", L"false", ini.c_str());
+    WritePrivateProfileStringW(L"Overlay", L"BlockSteamOverlay", L"false", ini.c_str());
     return true;
 }
 
 bool DisableOverlayCompletely() {
-    const std::string ini = FindReFixIni();
-    WritePrivateProfileStringA("Overlay", "Enabled", "false", ini.c_str());
-    WritePrivateProfileStringA("Overlay", "BlockSteamOverlay", "true", ini.c_str());
+    const std::wstring ini = FindReFixIniPath();
+    WritePrivateProfileStringW(L"Overlay", L"Enabled", L"false", ini.c_str());
+    WritePrivateProfileStringW(L"Overlay", L"BlockSteamOverlay", L"true", ini.c_str());
     return true;
 }
 

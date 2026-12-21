@@ -1,6 +1,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -56,7 +59,7 @@ namespace refix::overlay {
         std::vector<CloudFolder> CloudFolders() { return {}; }
         std::wstring ChosenFolder() { return L""; }
         std::wstring EffectiveFolder() { return L""; }
-        void SetFolder(const std::wstring&) {}
+        void SetFolder(const std::wstring&, bool) {}
         bool AutoSync() { return false; }
         void SetAutoSync(bool) {}
         bool SyncLocalProfiles() { return false; }
@@ -112,6 +115,7 @@ namespace UnrealSteamEmu {
 }
 
 #include "../src/overlay/overlay_ui_settings.cpp"
+#include "../src/overlay/overlay_ini_editor.cpp"
 
 void SaveTextureToBmp(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, ID3D11Texture2D* staging, int w, int h, const char* filename) {
     ctx->CopyResource(staging, tex);
