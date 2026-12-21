@@ -310,6 +310,121 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     Assert-True (-not (Test-IsSteamStubProtected -ExePath $c8Truncated)) "Case 8 truncated/non-PE file must return false cleanly"
     Write-Output "[PASS] Case 8: SteamStub PE .bind section-header detection"
 
+    # ------------------------------------------------------------------
+    # Case 9: Uninstall removes only known ReFix BepInEx files; user mods
+    # survive with or without the .refix_bepinex marker, and without the
+    # marker only plugins deploy recorded in .refix_installed are removed
+    # ------------------------------------------------------------------
+    $c9User = Join-Path $tmpRoot "user_bepinex_case"
+    New-Item -ItemType Directory -Path (Join-Path $c9User "BepInEx\plugins") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $c9User "BepInEx\config") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $c9User "ReFix.ini"), "[Steam]`r`nRealAppId = 480`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "doorstop_config.ini"), "[General]`r`nenabled=true`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "winhttp.dll"), "USER_DOORSTOP_BINARY")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\plugins\UserMod.dll"), "USER_MOD_BYTES")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\config\UserMod.cfg"), "key=val")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\plugins\UniversalPhotonFix.dll"), "REFIX_PLUGIN")
+    [System.IO.File]::WriteAllText((Join-Path $c9User "BepInEx\plugins\NekogiriFix.dll"), "USER_PLUGIN_BYTES")
+    # Deploy added UniversalPhotonFix to the user's BepInEx and recorded it;
+    # NekogiriFix was never recorded, so it is the user's and must stay.
+    [System.IO.File]::WriteAllText((Join-Path $c9User ".refix_installed"), "BepInEx\plugins\UniversalPhotonFix.dll`r`n")
+
+    $env:REFIX_NON_INTERACTIVE = "1"
+    cmd /c "`"$uninstallBat`" `"$c9User`"" | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9User "ReFix.ini"))) "Case 9a must remove ReFix.ini"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\plugins\UniversalPhotonFix.dll"))) "Case 9a must remove the recorded ReFix UniversalPhotonFix.dll"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\plugins\NekogiriFix.dll")) "Case 9a must preserve unrecorded user NekogiriFix.dll without marker"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\plugins\UserMod.dll")) "Case 9a must preserve user BepInEx plugins"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "BepInEx\config\UserMod.cfg")) "Case 9a must preserve user BepInEx config"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "doorstop_config.ini")) "Case 9a must preserve user doorstop_config.ini"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9User "winhttp.dll")) "Case 9a must preserve user winhttp.dll"
+
+    # Marker present, but the user added mods after ReFix installed BepInEx:
+    # only the known core/plugin/marker files go, user files stay.
+    $c9Owned = Join-Path $tmpRoot "refix_bepinex_case"
+    New-Item -ItemType Directory -Path (Join-Path $c9Owned "BepInEx\plugins") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $c9Owned "BepInEx\core") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $c9Owned "BepInEx\config") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "ReFix.ini"), "[Steam]`r`nRealAppId = 480`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "doorstop_config.ini"), "[General]`r`nenabled=true`r`ntarget_assembly=BepInEx\core\BepInEx.Preloader.dll`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\.refix_bepinex"), "refix")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\core\BepInEx.dll"), "REFIX_CORE")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\core\Mono.Cecil.dll"), "REFIX_CORE")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\core\UserCore.dll"), "USER_BYTES")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\plugins\UniversalPhotonFix.dll"), "REFIX_PLUGIN")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\plugins\UserMod.dll"), "USER_MOD_BYTES")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned "BepInEx\config\UserMod.cfg"), "key=val")
+    [System.IO.File]::WriteAllText((Join-Path $c9Owned ".refix_installed"), "BepInEx\plugins\UniversalPhotonFix.dll`r`n")
+
+    cmd /c "`"$uninstallBat`" `"$c9Owned`"" | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\core\BepInEx.dll"))) "Case 9b must remove known ReFix core files"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\core\Mono.Cecil.dll"))) "Case 9b must remove known ReFix core files"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\plugins\UniversalPhotonFix.dll"))) "Case 9b must remove ReFix plugin"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\.refix_bepinex"))) "Case 9b must remove the marker"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned "doorstop_config.ini"))) "Case 9b must remove doorstop_config.ini still pointing at the ReFix preloader"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Owned ".refix_installed"))) "Case 9b must remove .refix_installed manifest"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\plugins\UserMod.dll")) "Case 9b must preserve user mods added after ReFix installed BepInEx"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\config\UserMod.cfg")) "Case 9b must preserve user config added after ReFix installed BepInEx"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9Owned "BepInEx\core\UserCore.dll")) "Case 9b must preserve unknown files even in core"
+
+    # Marker present and nothing but ReFix files: the tree goes entirely,
+    # but a doorstop config retargeted by the user is preserved.
+    $c9Only = Join-Path $tmpRoot "refix_bepinex_only_case"
+    New-Item -ItemType Directory -Path (Join-Path $c9Only "BepInEx\plugins") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $c9Only "BepInEx\core") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $c9Only "doorstop_config.ini"), "[General]`r`nenabled=true`r`ntarget_assembly=UserLoader.dll`r`n")
+    [System.IO.File]::WriteAllText((Join-Path $c9Only "BepInEx\.refix_bepinex"), "refix")
+    [System.IO.File]::WriteAllText((Join-Path $c9Only "BepInEx\core\BepInEx.Preloader.dll"), "REFIX_CORE")
+    [System.IO.File]::WriteAllText((Join-Path $c9Only "BepInEx\plugins\UniversalPhotonFix.dll"), "REFIX_PLUGIN")
+
+    cmd /c "`"$uninstallBat`" `"$c9Only`"" | Out-Null
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $c9Only "BepInEx"))) "Case 9c must remove a BepInEx tree holding only ReFix files"
+    Assert-True (Test-Path -LiteralPath (Join-Path $c9Only "doorstop_config.ini")) "Case 9c must preserve doorstop_config.ini retargeted by the user"
+    Write-Output "[PASS] Case 9: Uninstall removes only known ReFix BepInEx files and preserves user mods"
+
+    # ------------------------------------------------------------------
+    # Case 10: Re-deploy respects explicit [EOS] Mode/DeviceIdAuth (with a
+    # warning), while a fresh ini still gets the LAN/mixed defaults
+    # ------------------------------------------------------------------
+    $c10 = Join-Path $tmpRoot "eos_redeploy_respect_case"
+    $c10EosDir = Join-Path $c10 "Engine\Binaries\Win64"
+    New-Item -ItemType Directory -Path $c10EosDir -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c10 "Game.exe")
+    [System.IO.File]::WriteAllBytes((Join-Path $c10 "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_VALVE_DLL_PLACEHOLDER"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c10EosDir "EOSSDK-Win64-Shipping.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_EOSSDK_PLACEHOLDER"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c10EosDir "EOSSDK_original.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_EOSSDK_PLACEHOLDER"))
+    [System.IO.File]::WriteAllText((Join-Path $c10 "ReFix.ini"), "[Online]`r`nMode = goldberg`r`n[EOS]`r`nMode = passthrough`r`nDeviceIdAuth = true`r`nUnlockDLCs = true`r`n")
+
+    $deployOut10 = & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c10 -BinDir $binDir -ExeDir $c10 `
+        -OnlineMode "goldberg" -OverlayMode "refix" -GameName "TestEosRespect" -RealAppId "3161310" -MaskAppId "3161310" -PortableRuntime "N" 2>&1 | Out-String
+    Assert-True ($LASTEXITCODE -eq 0) "Case 10 deploy_helper exited with $LASTEXITCODE"
+    $ini10 = Get-Content (Join-Path $c10 "ReFix.ini") -Raw
+    Assert-True ($ini10 -match "(?m)^Mode\s*=\s*passthrough\s*$") "Case 10 must respect explicit EOS Mode=passthrough"
+    Assert-True ($ini10 -notmatch "(?m)^Mode\s*=\s*emulated\s*$") "Case 10 must not silently rewrite explicit EOS Mode to emulated"
+    Assert-True ($ini10 -match "(?m)^DeviceIdAuth\s*=\s*true\s*$") "Case 10 must respect explicit EOS DeviceIdAuth=true"
+    Assert-True ($deployOut10 -match "WARNING.*Keeping explicit \[EOS\] Mode=passthrough") "Case 10 must warn clearly that explicit EOS Mode=passthrough is kept"
+    $expectedEosSize = (Get-Item -LiteralPath (Join-Path $binDir "lan\EOSSDK-Win64-Shipping.dll")).Length
+    $actualEosSize = (Get-Item -LiteralPath (Join-Path $c10EosDir "EOSSDK-Win64-Shipping.dll")).Length
+    Assert-True ($actualEosSize -eq $expectedEosSize) "Case 10 must deploy ReFix EOSSDK proxy (expected $expectedEosSize, got $actualEosSize)"
+
+    $c10Fresh = Join-Path $tmpRoot "eos_fresh_defaults_case"
+    $c10FreshEosDir = Join-Path $c10Fresh "Engine\Binaries\Win64"
+    New-Item -ItemType Directory -Path $c10FreshEosDir -Force | Out-Null
+    Write-MinimalPe64 (Join-Path $c10Fresh "Game.exe")
+    [System.IO.File]::WriteAllBytes((Join-Path $c10Fresh "steam_api64.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_VALVE_DLL_PLACEHOLDER"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c10FreshEosDir "EOSSDK-Win64-Shipping.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_EOSSDK_PLACEHOLDER"))
+    [System.IO.File]::WriteAllBytes((Join-Path $c10FreshEosDir "EOSSDK_original.dll"), [System.Text.Encoding]::ASCII.GetBytes("ORIGINAL_EOSSDK_PLACEHOLDER"))
+
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $deployScript `
+        -TargetDir $c10Fresh -BinDir $binDir -ExeDir $c10Fresh `
+        -OnlineMode "goldberg" -OverlayMode "refix" -GameName "TestEosDefaults" -RealAppId "3161310" -MaskAppId "3161310" -PortableRuntime "N" | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "Case 10 fresh deploy_helper exited with $LASTEXITCODE"
+    $ini10Fresh = Get-Content (Join-Path $c10Fresh "ReFix.ini") -Raw
+    Assert-True ($ini10Fresh -match "(?m)^Mode\s*=\s*emulated\s*$") "Case 10 fresh ini must default EOS Mode=emulated in goldberg mode"
+    Assert-True ($ini10Fresh -match "(?m)^DeviceIdAuth\s*=\s*false\s*$") "Case 10 fresh ini must default EOS DeviceIdAuth=false in goldberg mode"
+    Write-Output "[PASS] Case 10: EOS re-deploy respects explicit Mode/DeviceIdAuth with warning; fresh ini gets LAN defaults"
+
     Write-Output "`nALL DEPLOY & EAC TESTS PASSED."
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {

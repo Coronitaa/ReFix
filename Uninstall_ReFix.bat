@@ -175,7 +175,7 @@ for /f "delims=" %%X in ('dir /s /b "%TARGET_DIR%\XGameRuntime_o.dll" 2^>nul') d
 for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\winmm.dll" "%TARGET_DIR%\winhttp.dll" "%TARGET_DIR%\steam_api64.dll" "%TARGET_DIR%\steam_api.dll" "%TARGET_DIR%\EOSSDK-Win64-Shipping.dll" 2^>nul') do (
     findstr /m /c:"ReFix" "%%F" >nul 2>&1 && del /f /q "%%F" && echo [OK] Removed ReFix file: %%F
 )
-for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\doorstop_config.ini" "%TARGET_DIR%\Kirigiri.ini" "%TARGET_DIR%\ReFix.ini" "%TARGET_DIR%\ReFix.log" "%TARGET_DIR%\ReFixFusionShared.log" "%TARGET_DIR%\refix_steamlink64.dll" "%TARGET_DIR%\refix_steamlink.dll" "%TARGET_DIR%\refix_steamhost64.exe" "%TARGET_DIR%\refix_steamhost.exe" "%TARGET_DIR%\refixmod.exe" "%TARGET_DIR%\steam_appid.txt" "%TARGET_DIR%\local_save.txt" "%TARGET_DIR%\steam_interfaces.txt" "%TARGET_DIR%\add_steam_shortcut.ps1" "%TARGET_DIR%\add_steam_shortcut.py" "%TARGET_DIR%\Install_ReFix_Steam_Shortcut.bat" "%TARGET_DIR%\Configure_LAN_Firewall.bat" "%TARGET_DIR%\Configurar_Firewall_LAN.bat" "%TARGET_DIR%\cream_api.ini" "%TARGET_DIR%\SmokeAPI.config.json" "%TARGET_DIR%\SmokeAPI.json" "%TARGET_DIR%\SmokeAPI.log" "%TARGET_DIR%\SmokeAPI.cache.json" "%TARGET_DIR%\smoke.config.zon" "%TARGET_DIR%\smoke.log.jsonl" "%TARGET_DIR%\xstore_unlocker.ini" "%TARGET_DIR%\xstore_unlocker.log" "%TARGET_DIR%\ScreamAPI.config.json" "%TARGET_DIR%\ScreamAPI.log" 2^>nul') do (
+for /f "delims=" %%F in ('dir /s /b "%TARGET_DIR%\Kirigiri.ini" "%TARGET_DIR%\ReFix.ini" "%TARGET_DIR%\ReFix.log" "%TARGET_DIR%\ReFixFusionShared.log" "%TARGET_DIR%\refix_steamlink64.dll" "%TARGET_DIR%\refix_steamlink.dll" "%TARGET_DIR%\refix_steamhost64.exe" "%TARGET_DIR%\refix_steamhost.exe" "%TARGET_DIR%\refixmod.exe" "%TARGET_DIR%\steam_appid.txt" "%TARGET_DIR%\local_save.txt" "%TARGET_DIR%\steam_interfaces.txt" "%TARGET_DIR%\add_steam_shortcut.ps1" "%TARGET_DIR%\add_steam_shortcut.py" "%TARGET_DIR%\Install_ReFix_Steam_Shortcut.bat" "%TARGET_DIR%\Configure_LAN_Firewall.bat" "%TARGET_DIR%\Configurar_Firewall_LAN.bat" "%TARGET_DIR%\cream_api.ini" "%TARGET_DIR%\SmokeAPI.config.json" "%TARGET_DIR%\SmokeAPI.json" "%TARGET_DIR%\SmokeAPI.log" "%TARGET_DIR%\SmokeAPI.cache.json" "%TARGET_DIR%\smoke.config.zon" "%TARGET_DIR%\smoke.log.jsonl" "%TARGET_DIR%\xstore_unlocker.ini" "%TARGET_DIR%\xstore_unlocker.log" "%TARGET_DIR%\ScreamAPI.config.json" "%TARGET_DIR%\ScreamAPI.log" 2^>nul') do (
     del /f /q "%%F"
     echo [OK] Removed ReFix file: %%F
 )
@@ -196,13 +196,19 @@ for /f "delims=" %%O in ('dir /s /b /a-d "%TARGET_DIR%\*.refix_orig" 2^>nul') do
     move /y "%%O" "%%~dpnO" >nul && echo [OK] Restored %%~dpnO
 )
 
-:: 7. Remove ReFix directories recursively (steam_settings, saves, BepInEx, refix_mods)
-for /d /r "%TARGET_DIR%" %%D in (steam_settings saves BepInEx refix_mods) do (
+:: 7. Remove ReFix directories recursively (steam_settings, saves, refix_mods)
+for /d /r "%TARGET_DIR%" %%D in (steam_settings saves refix_mods) do (
     if exist "%%D" (
         rmdir /s /q "%%D"
         echo [OK] Removed directory: %%D
     )
 )
+:: 7c. BepInEx: remove only the files ReFix is known to install. With the
+:: .refix_bepinex marker that is the bundled core + ReFix plugins below;
+:: anything else in the tree (mods/config the user added later) stays.
+:: Without the marker the BepInEx is the user's: its plugins stay too, and
+:: only files deploy recorded in .refix_installed (step 7b) were removed.
+for /d /r "%TARGET_DIR%" %%D in (BepInEx) do if exist "%%D" call :CleanBepInEx "%%D"
 :: ReFix support tools (Photon Fusion Shared server, ReFix\FusionShared): only a folder that holds ReFix's own
 :: server, then its ReFix parent if nothing else is left in it.
 for /d /r "%TARGET_DIR%" %%D in (FusionShared) do (
@@ -225,5 +231,37 @@ echo:
 if "%REFIX_NON_INTERACTIVE%"=="" (
     echo Press any key to exit...
     pause >nul
+)
+exit /b 0
+
+:CleanBepInEx
+set "BEP_DIR=%~1"
+if not exist "%BEP_DIR%\.refix_bepinex" (
+    echo [SKIP] Preserved BepInEx directory not installed by ReFix: %BEP_DIR%
+    echo        ^(only files listed in .refix_installed were removed^)
+    exit /b 0
+)
+:: ReFix installed this BepInEx, but the user may have added mods since:
+:: delete the known bundled core files and ReFix plugins by name, never
+:: the whole tree. Empty directories are removed only if nothing remains.
+for %%F in (0Harmony.dll 0Harmony.xml 0Harmony20.dll BepInEx.dll BepInEx.Harmony.dll BepInEx.Harmony.xml BepInEx.Preloader.dll BepInEx.Preloader.xml BepInEx.xml HarmonyXInterop.dll Mono.Cecil.dll Mono.Cecil.Mdb.dll Mono.Cecil.Pdb.dll Mono.Cecil.Rocks.dll MonoMod.RuntimeDetour.dll MonoMod.RuntimeDetour.xml MonoMod.Utils.dll MonoMod.Utils.xml) do if exist "%BEP_DIR%\core\%%F" del /f /q "%BEP_DIR%\core\%%F"
+for %%F in (UniversalPhotonFix.dll NekogiriFix.dll) do if exist "%BEP_DIR%\plugins\%%F" del /f /q "%BEP_DIR%\plugins\%%F"
+if exist "%BEP_DIR%\LogOutput.log" del /f /q "%BEP_DIR%\LogOutput.log"
+del /f /q "%BEP_DIR%\.refix_bepinex"
+:: doorstop_config.ini only when it still points at the BepInEx preloader
+:: ReFix deployed (step 7b already removed it if .refix_installed listed
+:: it); a config the user retargeted at something else is theirs.
+set "BEP_PARENT=%~dp1"
+if exist "%BEP_PARENT%doorstop_config.ini" (
+    findstr /i /c:"BepInEx\core\BepInEx.Preloader.dll" /c:"BepInEx/core/BepInEx.Preloader.dll" "%BEP_PARENT%doorstop_config.ini" >nul 2>&1 && del /f /q "%BEP_PARENT%doorstop_config.ini" && echo [OK] Removed ReFix file: %BEP_PARENT%doorstop_config.ini
+)
+rd "%BEP_DIR%\core" 2>nul
+rd "%BEP_DIR%\plugins" 2>nul
+rd "%BEP_DIR%\config" 2>nul
+rd "%BEP_DIR%" 2>nul
+if exist "%BEP_DIR%" (
+    echo [OK] Removed ReFix BepInEx files from %BEP_DIR%; preserved other files ^(user mods/config^) there
+) else (
+    echo [OK] Removed ReFix-installed BepInEx directory: %BEP_DIR%
 )
 exit /b 0
