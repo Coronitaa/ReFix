@@ -55,6 +55,8 @@ struct Environment {
     std::function<std::string()> newRoomName;                         // name for CreateGame without a name
     std::function<std::vector<std::string>()> joinableRooms;          // candidates for JoinRandomGame
     std::function<void(const std::string& room, bool open)> roomHosted; // host-side room created / closed
+    std::function<void(const std::string& room, bool open)> roomJoined; // local client joined / left a remote room
+    std::function<void()> roomLeft;                                      // local client back in lobby / Master gone
     std::function<std::map<std::string, PnProto18::Table>()> publicLobbies; // remote public rooms announced by peers; optional
     std::function<std::map<std::string, std::string>()> friendRooms;      // peer userId -> room name (empty = online, not in room); optional
     std::function<std::unique_ptr<PnShared::Link>()> startFusionShared; // Fusion Shared-mode server; optional

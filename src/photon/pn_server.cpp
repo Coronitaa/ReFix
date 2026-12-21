@@ -14,6 +14,7 @@ namespace {
 
 // Message types (ExitGames.Client.Photon.EgMessageType); 0x80 marks an encrypted body.
 constexpr uint8_t kMagic = 0xF3;
+constexpr uint8_t kInitV3Magic = 0xF5;
 constexpr uint8_t MT_INIT = 0, MT_INIT_RESPONSE = 1, MT_OPERATION = 2, MT_RESPONSE = 3, MT_EVENT = 4,
                   MT_INTERNAL = 6, MT_INTERNAL_RESPONSE = 7, MT_ENCRYPTED = 0x80;
 constexpr size_t kInitAppIdOffset = 9, kInitAppIdSize = 32;
@@ -91,6 +92,157 @@ std::string Message(uint8_t type, const Bytes& body) {
     return std::string{ (char)kMagic, (char)type } + body;
 }
 
+// Clamp to classic MT_INIT's 32-byte field and drop control chars (e.g. '\n') so room keys match across init encodings.
+std::string NormalizeAppId(std::string appId) {
+    for (size_t i = 0; i < appId.size(); ++i) {
+        if ((unsigned char)appId[i] < 0x20) {
+            appId.resize(i);
+            break;
+        }
+    }
+    if (appId.size() > kInitAppIdSize) appId.resize(kInitAppIdSize);
+    return appId;
+}
+
+int HexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::string UrlDecodeQueryValue(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '+') {
+            out.push_back(' ');
+        } else if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = HexDigit(s[i + 1]);
+            int lo = HexDigit(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back((char)((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(s[i]);
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+// Photon PeerBase.WriteInitRequest sends HTTP POST /?init&app=... when AuthOnce carries a token.
+bool TryParseHttpInit(const std::string& message, std::string& outAppId, bool& outHasToken) {
+    constexpr const char kPrefix[] = "POST /?";
+    if (message.rfind(kPrefix, 0) != 0) return false;
+    size_t crlf = message.find("\r\n\r\n");
+    size_t lf = message.find("\n\n");
+    size_t headerEnd = std::string::npos;
+    size_t bodyStart = std::string::npos;
+    if (crlf != std::string::npos && (lf == std::string::npos || crlf <= lf)) {
+        headerEnd = crlf;
+        bodyStart = crlf + 4;
+    } else if (lf != std::string::npos) {
+        headerEnd = lf;
+        bodyStart = lf + 2;
+    } else {
+        return false;
+    }
+    size_t qStart = sizeof(kPrefix) - 1;
+    size_t qEnd = message.find_first_of(" \r\n", qStart);
+    if (qEnd == std::string::npos || qEnd > headerEnd) return false;
+    std::string query = message.substr(qStart, qEnd - qStart);
+
+    bool isInit = false;
+    outAppId.clear();
+    size_t pos = 0;
+    while (pos <= query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string part = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+        if (part == "init" || part.rfind("init=", 0) == 0) {
+            isInit = true;
+        } else if (part.rfind("app=", 0) == 0) {
+            outAppId = NormalizeAppId(UrlDecodeQueryValue(part.substr(4)));
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    if (!isInit) return false;
+
+    bool hasContentLength = false;
+    size_t contentLength = 0;
+    size_t linePos = message.find('\n', qEnd);
+    while (linePos != std::string::npos && linePos < headerEnd) {
+        ++linePos;
+        size_t lineEnd = message.find('\n', linePos);
+        if (lineEnd == std::string::npos || lineEnd > headerEnd) lineEnd = headerEnd;
+        std::string header = message.substr(linePos, lineEnd - linePos);
+        if (!header.empty() && header.back() == '\r') header.pop_back();
+        size_t colon = header.find(':');
+        if (colon != std::string::npos) {
+            std::string name = header.substr(0, colon);
+            for (char& c : name) {
+                if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            }
+            if (name == "content-length") {
+                size_t valStart = colon + 1;
+                while (valStart < header.size() && (header[valStart] == ' ' || header[valStart] == '\t')) ++valStart;
+                size_t parsed = 0;
+                bool valid = (valStart < header.size());
+                for (size_t i = valStart; i < header.size(); ++i) {
+                    if (header[i] >= '0' && header[i] <= '9') {
+                        parsed = parsed * 10 + (size_t)(header[i] - '0');
+                    } else if (header[i] == ' ' || header[i] == '\t') {
+                        break;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) {
+                    hasContentLength = true;
+                    contentLength = parsed;
+                }
+            }
+        }
+        if (lineEnd >= headerEnd) break;
+        linePos = lineEnd;
+    }
+
+    size_t availBody = (bodyStart < message.size()) ? (message.size() - bodyStart) : 0;
+    if (hasContentLength) {
+        if (contentLength == 0 || availBody < contentLength) {
+            outHasToken = false;
+            return true;
+        }
+        availBody = contentLength;
+    }
+    bool nonWhitespace = false;
+    for (size_t i = 0; i < availBody; ++i) {
+        unsigned char ch = (unsigned char)message[bodyStart + i];
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            nonWhitespace = true;
+            break;
+        }
+    }
+    outHasToken = nonWhitespace;
+    return true;
+}
+
+// Photon PeerBase.WriteInitV3 binary frame: [0xF5][flags:2][proto:1][ver:4][sdk:1][0:1][appLen:1][app][tokLen:2][tok].
+bool TryParseInitV3(const std::string& message, std::string& outAppId, bool& outHasToken) {
+    if (message.size() < 13 || (uint8_t)message[0] != kInitV3Magic) return false;
+    size_t appIdLen = (uint8_t)message[10];
+    if (11u + appIdLen + 2u > message.size()) return false;
+    size_t tokLen = ((size_t)(uint8_t)message[11 + appIdLen] << 8) | (uint8_t)message[12 + appIdLen];
+    if (13u + appIdLen + tokLen > message.size()) return false;
+    outAppId = NormalizeAppId(message.substr(11, appIdLen));
+    outHasToken = (tokLen > 0);
+    return true;
+}
+
 } // namespace
 
 Emulator::Emulator(Environment env) : m_env(std::move(env)) {}
@@ -152,22 +304,38 @@ void Emulator::OnConnect(uint64_t peerKey, Role role, const std::string& userId,
 }
 
 void Emulator::OnDisconnect(uint64_t peerKey) {
+    auto it = m_peers.find(peerKey);
+    const bool masterGone = it != m_peers.end() && it->second.role == Role::Master;
     LeaveRoom(peerKey, false);
     m_peers.erase(peerKey);
+    if (masterGone && m_env.roomLeft) m_env.roomLeft();
 }
 
 void Emulator::OnMessage(uint64_t peerKey, const std::string& message, bool reliable, uint8_t channel) {
     auto it = m_peers.find(peerKey);
-    if (it == m_peers.end() || message.size() < 2 || (uint8_t)message[0] != kMagic) return;
+    if (it == m_peers.end() || message.size() < 2) return;
     Peer& peer = it->second;
+
+    std::string initAppId;
+    bool hasInitToken = false;
+    if (TryParseHttpInit(message, initAppId, hasInitToken) || TryParseInitV3(message, initAppId, hasInitToken)) {
+        if (!initAppId.empty()) peer.appId = initAppId;
+        peer.send(Message(MT_INIT_RESPONSE, std::string(1, '\0')), true, 0);
+        // AuthOnce skips OP_AUTHENTICATE after MT_INIT_RESPONSE on Master/Game and waits for op 231.
+        if (hasInitToken && (peer.role == Role::Master || peer.role == Role::Game)) {
+            HandleOperation(peer, peerKey, OP_AUTHENTICATE_ONCE, {}, true, 0);
+        }
+        return;
+    }
+
+    if ((uint8_t)message[0] != kMagic) return;
     uint8_t type = (uint8_t)message[1] & 0x7F;
     bool encrypted = ((uint8_t)message[1] & MT_ENCRYPTED) != 0;
     Bytes body = message.substr(2);
 
     if (type == MT_INIT) {
         if (message.size() >= kInitAppIdOffset + kInitAppIdSize) {
-            std::string appId = message.substr(kInitAppIdOffset, kInitAppIdSize);
-            peer.appId = appId.substr(0, appId.find('\0'));
+            peer.appId = NormalizeAppId(message.substr(kInitAppIdOffset, kInitAppIdSize));
         }
         peer.send(Message(MT_INIT_RESPONSE, std::string(1, '\0')), true, 0);
         return;
@@ -175,7 +343,7 @@ void Emulator::OnMessage(uint64_t peerKey, const std::string& message, bool reli
     if (encrypted) {
         Bytes plain;
         if (peer.aesKey.empty() || !PnCrypto::AesCbcDecrypt(peer.aesKey, body, plain)) {
-            m_env.log("[Photon] Could not decrypt a type %u message (%zu bytes)", type, body.size());
+            if (m_env.log) m_env.log("[Photon] Could not decrypt a type %u message (%zu bytes)", type, body.size());
             return;
         }
         body = plain;
@@ -183,7 +351,7 @@ void Emulator::OnMessage(uint64_t peerKey, const std::string& message, bool reli
     uint8_t op;
     Params params;
     if (!ParseOperationRequest(body, op, params)) {
-        m_env.log("[Photon] Malformed request (type %u, %zu bytes)", type, body.size());
+        if (m_env.log) m_env.log("[Photon] Malformed request (type %u, %zu bytes)", type, body.size());
         return;
     }
     if (type == MT_INTERNAL) HandleInternal(peer, op, params);
@@ -197,7 +365,7 @@ void Emulator::HandleInternal(Peer& peer, uint8_t op, const Params& params) {
         PnDiffieHellman dh;
         if (!ByteArrayParam(params, 1, clientKey) ||
             !dh.DeriveKey(std::string(clientKey.begin(), clientKey.end()), peer.aesKey)) {
-            m_env.log("[Photon] InitEncryption without a usable client key");
+            if (m_env.log) m_env.log("[Photon] InitEncryption without a usable client key");
         }
         out[1] = ByteArray(dh.PublicKey());
     } else if (op == OPI_PING) {
@@ -209,7 +377,7 @@ void Emulator::HandleInternal(Peer& peer, uint8_t op, const Params& params) {
 }
 
 void Emulator::HandleOperation(Peer& peer, uint64_t key, uint8_t op, const Params& params, bool reliable, uint8_t channel) {
-    if (peer.role != Role::Game || (op != OP_RAISE_EVENT && op != OP_SET_PROPERTIES)) {
+    if (m_env.log && (peer.role != Role::Game || (op != OP_RAISE_EVENT && op != OP_SET_PROPERTIES))) {
         static const char* const kRoleNames[] = { "NameServer", "Master", "Game" };
         m_env.log("[Photon] %s op %u from %s (%zu params)", kRoleNames[(int)peer.role], op, peer.userId.c_str(), params.size());
     }
@@ -240,6 +408,8 @@ void Emulator::HandleMaster(Peer& peer, uint8_t op, const Params& params) {
             Respond(peer, op, 0, { { P_USER_ID, Str(peer.userId) }, { P_TOKEN, Str("refix") } });
             return;
         case OP_JOIN_LOBBY: {
+            // Back in the lobby means no longer in a gameplay room: clear stale same-room presence.
+            if (m_env.roomLeft) m_env.roomLeft();
             Respond(peer, op, 0);
             Table gameList = LocalPublicRooms();
             if (m_env.publicLobbies) {
@@ -312,6 +482,7 @@ void Emulator::HandleMaster(Peer& peer, uint8_t op, const Params& params) {
                 Respond(peer, op, ERR_GAME_MISSING, {}, "Game does not exist");
                 return;
             }
+            if (m_env.roomJoined && address != m_env.localGameAddress) m_env.roomJoined(name, true);
             Respond(peer, op, 0, { { P_ADDRESS, Str(address) }, { P_ROOM_NAME, Str(name) } });
             return;
         }
@@ -319,6 +490,7 @@ void Emulator::HandleMaster(Peer& peer, uint8_t op, const Params& params) {
             for (const std::string& name : m_env.joinableRooms()) {
                 std::string address = m_env.gameAddress(name);
                 if (address.empty()) continue;
+                if (m_env.roomJoined && address != m_env.localGameAddress) m_env.roomJoined(name, true);
                 Respond(peer, op, 0, { { P_ADDRESS, Str(address) }, { P_ROOM_NAME, Str(name) } });
                 return;
             }
