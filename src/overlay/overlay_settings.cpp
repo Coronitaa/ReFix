@@ -101,7 +101,7 @@ void SaveAppearanceValues(const std::wstring& ini) { ui::SaveAppearance(ini, g_v
 
 } // namespace
 
-std::wstring FindReFixIniPath() {
+std::wstring FindReFixIniPath(); static std::string FindReFixIni(); std::wstring FindReFixIniPath() {
     wchar_t exe[MAX_PATH] = {};
     const DWORD exeLen = GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring dir = (exeLen > 0) ? std::wstring(exe, exeLen) : L"";
@@ -428,6 +428,46 @@ void SetSteamOnline(bool on) {
 
 namespace {
 
+// The Emulation/General tabs read these from ini files (plus a DPAPI decrypt for the tunnel
+// secret) on every frame. Cache each for half a second; setters invalidate their slot at once,
+// so a change made in the overlay is never masked, and an external ini edit shows within 500 ms.
+constexpr ULONGLONG kIniCacheMs = 500;
+std::mutex g_iniCacheMutex;
+template <typename T>
+struct IniCacheSlot {
+    T value{};
+    ULONGLONG at = 0;
+    bool valid = false;
+};
+template <typename T, typename Load>
+T CachedIni(IniCacheSlot<T>& slot, Load&& load) {
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(g_iniCacheMutex);
+        if (slot.valid && now - slot.at < kIniCacheMs) return slot.value;
+    }
+    T fresh = load();
+    std::lock_guard<std::mutex> lock(g_iniCacheMutex);
+    slot.value = fresh;
+    slot.at = now;
+    slot.valid = true;
+    return fresh;
+}
+template <typename T>
+void InvalidateIni(IniCacheSlot<T>& slot) {
+    std::lock_guard<std::mutex> lock(g_iniCacheMutex);
+    slot.valid = false;
+}
+IniCacheSlot<BridgeSettings> g_bridgeCache;
+IniCacheSlot<std::string> g_adapterCache;
+IniCacheSlot<EosSettings> g_eosCache;
+IniCacheSlot<MsStoreMode> g_msStoreCache;
+IniCacheSlot<EosTunnelConfig> g_eosTunnelCache;
+
+} // namespace
+
+namespace {
+
 std::wstring BridgeSectionForGame() {
     const std::wstring gk = profiles::GameKey();
     return gk.empty() ? std::wstring(L"SteamBridge") : (std::wstring(L"SteamBridge.") + gk);
@@ -443,6 +483,7 @@ std::atomic<bool> g_officialAllowedForInstance{ true };
 } // namespace
 
 BridgeSettings GetBridgeSettings() {
+    return CachedIni(g_bridgeCache, [] {
     const std::wstring ini = Ini();
     const std::wstring sec = BridgeSectionForGame();
     BridgeSettings b;
@@ -454,6 +495,7 @@ BridgeSettings GetBridgeSettings() {
     const int off = ReadBool(ini, sec.c_str(), L"OfficialServers");
     b.officialServers = (off == 1);
     return b;
+    });
 }
 
 void SetBridgeSettings(const BridgeSettings& b) {
@@ -463,6 +505,7 @@ void SetBridgeSettings(const BridgeSettings& b) {
     WritePrivateProfileStringW(sec.c_str(), L"Mode", std::to_wstring((int)b.mode).c_str(), ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"CustomAppId", std::to_wstring(b.customAppId).c_str(), ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"OfficialServers", b.officialServers ? L"1" : L"0", ini.c_str());
+    InvalidateIni(g_bridgeCache);
 }
 
 bool IsOfficialServersActive() {
@@ -551,9 +594,11 @@ bool DisableOverlayCompletely() {
 }
 
 std::string PreferredNetworkAdapter() {
-    wchar_t buf[256] = {};
-    GetPrivateProfileStringW(L"Network", L"PreferredAdapter", L"", buf, 256, Ini().c_str());
-    return ToUtf8(Trim(buf));
+    return CachedIni(g_adapterCache, [] {
+        wchar_t buf[256] = {};
+        GetPrivateProfileStringW(L"Network", L"PreferredAdapter", L"", buf, 256, Ini().c_str());
+        return ToUtf8(Trim(buf));
+    });
 }
 
 void SetPreferredNetworkAdapter(const std::string& adapter) {
@@ -561,6 +606,7 @@ void SetPreferredNetworkAdapter(const std::string& adapter) {
     const std::wstring wval = FromUtf8(adapter);
     WritePrivateProfileStringW(L"Network", L"PreferredAdapter", wval.empty() ? nullptr : wval.c_str(), Ini().c_str());
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, Ini().c_str());
+    InvalidateIni(g_adapterCache);
 }
 
 namespace {
@@ -757,6 +803,7 @@ const PlatformCapabilities& DetectPlatforms() {
 }
 
 EosSettings GetEosSettings() {
+    return CachedIni(g_eosCache, [] {
     EosSettings s;
     const std::string ini = FindReFixIni();
     std::string mode = ReadIniStrA(ini, "EOS", "Mode", "emulated");
@@ -776,6 +823,7 @@ EosSettings GetEosSettings() {
     s.embedSteamIdInIdToken = readBoolA("EmbedSteamIdInIdToken", true);
     s.fallbackAntiCheatClient = readBoolA("FallbackAntiCheatClient", false);
     return s;
+    });
 }
 
 void SetEosSettings(const EosSettings& s) {
@@ -801,21 +849,26 @@ void SetEosSettings(const EosSettings& s) {
         WritePrivateProfileStringA("EOS", "FallbackAntiCheatClient", s.fallbackAntiCheatClient ? "true" : "false", ini.c_str());
     }
     WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini.c_str());
+    InvalidateIni(g_eosCache);
 }
 
 MsStoreMode GetMsStoreMode() {
-    const std::string ini = FindReFixIni();
-    std::string mode = ReadIniStrA(ini, "MicrosoftStore", "Mode", "emulated");
-    return (_stricmp(mode.c_str(), "official") == 0) ? MsStoreMode::Official : MsStoreMode::Emulated;
+    return CachedIni(g_msStoreCache, [] {
+        const std::string ini = FindReFixIni();
+        std::string mode = ReadIniStrA(ini, "MicrosoftStore", "Mode", "emulated");
+        return (_stricmp(mode.c_str(), "official") == 0) ? MsStoreMode::Official : MsStoreMode::Emulated;
+    });
 }
 
 void SetMsStoreMode(MsStoreMode mode) {
     const std::string ini = FindReFixIni();
     WritePrivateProfileStringA("MicrosoftStore", "Mode", mode == MsStoreMode::Official ? "official" : "emulated", ini.c_str());
     WritePrivateProfileStringA(nullptr, nullptr, nullptr, ini.c_str());
+    InvalidateIni(g_msStoreCache);
 }
 
 EosTunnelConfig GetEosTunnelConfig() {
+    return CachedIni(g_eosTunnelCache, [] {
     EosTunnelConfig cfg;
     const std::wstring pIni = Ini();
     const int tm = ReadInt(pIni, L"EosTunnel", L"TunnelMode", (int)OnlineTunnelMode::Steam);
@@ -858,6 +911,7 @@ EosTunnelConfig GetEosTunnelConfig() {
         else if (_stricmp(gMode.c_str(), "steam") == 0) cfg.tunnelMode = OnlineTunnelMode::Steam;
     }
     return cfg;
+    });
 }
 
 namespace {
@@ -867,6 +921,7 @@ std::atomic<ULONGLONG> g_hasEosTunnelTick{ 0 };
 } // namespace
 
 void SetEosTunnelConfig(const EosTunnelConfig& cfg) {
+    InvalidateIni(g_eosTunnelCache);
     g_hasEosTunnelValid.store(false, std::memory_order_release);
     CreateDirectoryW(profiles::RootDir().c_str(), nullptr);
     const std::wstring pIni = Ini();
@@ -920,4 +975,6 @@ bool HasConfiguredEosTunnel() {
     return ok;
 }
 
+static std::string FindReFixIni() { std::wstring w = FindReFixIniPath(); return std::string(w.begin(), w.end()); }
 } // namespace refix::overlay::settings
+

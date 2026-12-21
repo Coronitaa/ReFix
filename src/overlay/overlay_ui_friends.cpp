@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <set>
 
 namespace refix::overlay {
@@ -30,6 +31,13 @@ constexpr float kAvatarR = 17.0f;
 constexpr float kPi = 3.14159265f;
 
 using i18n::T;
+
+// Rows scrolled out of their list (plus a margin) skip all widget/decor/text work.
+bool RowVisible(ImVec2 p0, ImVec2 p1) {
+    const float top = ImGui::GetWindowPos().y - ui::S(160.0f);
+    const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y + ui::S(160.0f);
+    return p1.y >= top && p0.y <= bottom;
+}
 #if REFIX_STEAM_LINK
 using steamlink::State;
 
@@ -109,6 +117,16 @@ std::string PersonaLabel(const steamlink::Friend& f, uint32_t appId, const std::
     case 4: return T("Snooze", "Inactivo");
     default: return T("Online", "Conectado");
     }
+}
+
+const std::string& LocalGameNameUtf8(const std::wstring& title) {
+    static std::wstring cachedTitle;
+    static std::string cached;
+    if (cachedTitle != title) {
+        cachedTitle = title;
+        cached = ToUtf8(title);
+    }
+    return cached;
 }
 
 ui::AvatarRef FriendAvatar(const steamlink::Friend& f) {
@@ -394,6 +412,13 @@ std::vector<const PlayerRow*> App::LinkedProfilesFor(const steamlink::Friend& fr
 }
 
 void App::DrawLinkedProfileRow(const steamlink::Friend* fr, const PlayerRow& row, float width, bool isSubList) {
+    {
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        if (!RowVisible(p0, ImVec2(p0.x + width, p0.y + ui::S(kRowH)))) {
+            ImGui::Dummy(ImVec2(width, ui::S(kRowH) + ui::S(4)));
+            return;
+        }
+    }
     ImGui::PushID((int)(row.p.steamId & 0x7FFFFFFF));
     ImGui::PushID("sub_row");
     ImGui::PushID((int)row.p.port);
@@ -499,7 +524,7 @@ void App::DrawLinkedProfileRow(const steamlink::Friend* fr, const PlayerRow& row
     } else if (!row.p.game.empty()) {
         statusText = std::string(T("Playing ", "Jugando a ")) + row.p.game;
     } else if (fr) {
-        statusText = PersonaLabel(*fr, appId_, ToUtf8(gameTitle_));
+        statusText = PersonaLabel(*fr, appId_, LocalGameNameUtf8(gameTitle_));
     } else {
         statusText = T("Playing with ReFix", "Jugando con ReFix");
     }
@@ -518,6 +543,13 @@ void App::DrawLinkedProfileRow(const steamlink::Friend* fr, const PlayerRow& row
 }
 
 void App::DrawFriendRow(const steamlink::Friend& fr, float width) {
+    {
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        if (!RowVisible(p0, ImVec2(p0.x + width, p0.y + ui::S(kRowH)))) {
+            ImGui::Dummy(ImVec2(width, ui::S(kRowH) + ui::S(6)));
+            return;
+        }
+    }
     ImGui::PushID((int)(fr.steamId & 0x7FFFFFFF));
     ImGui::PushID("fr_row");
 
@@ -573,7 +605,7 @@ void App::DrawFriendRow(const steamlink::Friend& fr, float width) {
     const std::string name = ui::Ellipsize(fr.name, textW);
     ImGui::PopFont();
     // In ReFix per Steam, but no presence through the tunnel yet: say why there is no invite or join.
-    std::string label = PersonaLabel(fr, appId_, ToUtf8(gameTitle_));
+    std::string label = PersonaLabel(fr, appId_, LocalGameNameUtf8(gameTitle_));
     ImU32 statusCol = col;
     auto wait = friendWait_.find(fr.steamId);
     if (!row && wait != friendWait_.end()) {
@@ -616,12 +648,26 @@ void App::DrawFriends(ImVec2 pos, ImVec2 size) {
         return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
     });
     int online = (int)std::count_if(friends.begin(), friends.end(), [](const steamlink::Friend& x) { return x.personaState != 0; });
+    // Linked profiles / own row per ReFix friend, computed once and reused by every pass below
+    // (each LinkedProfilesFor scans all rows and allocates).
+    std::map<uint64_t, std::vector<const PlayerRow*>> linkedByFriend;
+    std::map<uint64_t, const PlayerRow*> rowByFriend;
     for (const auto& fr : friends) {
         if (fr.refix) {
-            auto linked = LinkedProfilesFor(fr);
+            auto& linked = linkedByFriend[fr.steamId] = LinkedProfilesFor(fr);
+            rowByFriend[fr.steamId] = FriendRow(fr);
             online += (int)linked.size();
         }
     }
+    auto linkedFor = [&](const steamlink::Friend& fr) -> const std::vector<const PlayerRow*>& {
+        static const std::vector<const PlayerRow*> kEmpty;
+        auto it = linkedByFriend.find(fr.steamId);
+        return it == linkedByFriend.end() ? kEmpty : it->second;
+    };
+    auto rowFor = [&](const steamlink::Friend& fr) -> const PlayerRow* {
+        auto it = rowByFriend.find(fr.steamId);
+        return it == rowByFriend.end() ? nullptr : it->second;
+    };
 
     ui::BeginCard("##friends", pos, size);
     const ImVec2 hp = ImGui::GetCursorScreenPos();
@@ -682,8 +728,8 @@ void App::DrawFriends(ImVec2 pos, ImVec2 size) {
         int n = 0;
         for (const auto& fr : friends) {
             if (!fr.refix) continue;
-            const PlayerRow* frRow = FriendRow(fr);
-            auto linked = LinkedProfilesFor(fr);
+            const PlayerRow* frRow = rowFor(fr);
+            const auto& linked = linkedFor(fr);
             if (frRow != nullptr && !linked.empty()) {
                 ++n; // parent fr
                 n += (int)linked.size(); // children
@@ -715,8 +761,8 @@ void App::DrawFriends(ImVec2 pos, ImVec2 size) {
 
             for (const auto& fr : friends) {
                 if (!fr.refix) continue;
-                const PlayerRow* frRow = FriendRow(fr);
-                auto linked = LinkedProfilesFor(fr);
+                const PlayerRow* frRow = rowFor(fr);
+                const auto& linked = linkedFor(fr);
 
                 if (frRow != nullptr && !linked.empty()) {
                     // Parent + children hierarchy ONLY when Steam profile is used AND other LAN profiles are active

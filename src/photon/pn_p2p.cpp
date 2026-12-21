@@ -1140,34 +1140,26 @@ std::string LocalRoom() {
 bool PeerInLocalRoom(uint64_t steamId) {
     const std::string local = LocalRoom();
     if (local.empty() || !steamId) return false;
-    // Overlay calls this per row per frame: cache the presence snapshot briefly.
+    // Overlay calls this per row per frame (invite state, status, can-join): one rich-presence
+    // enumeration per TTL builds the whole same-room set, instead of one enumeration per peer.
     static std::mutex cacheMutex;
     static DWORD cacheAt = 0;
     static std::string cacheRoom;
-    static std::map<uint64_t, bool> cache;
+    static std::set<uint64_t> cacheSameRoom;
     const DWORD now = GetTickCount();
-    {
-        std::lock_guard<std::mutex> lock(cacheMutex);
-        if (cacheRoom == local && now - cacheAt < 300) {
-            auto it = cache.find(steamId);
-            if (it != cache.end()) return it->second;
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    if (cacheRoom != local || now - cacheAt >= 300) {
+        cacheSameRoom.clear();
+        const std::string canon = PnServer::CanonicalRoomCode(local);
+        for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(kPresenceKey)) {
+            if (!entry.steamID || entry.value.empty()) continue;
+            if (entry.value == local || (!canon.empty() && PnServer::CanonicalRoomCode(entry.value) == canon))
+                cacheSameRoom.insert(entry.steamID);
         }
+        cacheRoom = local;
+        cacheAt = now;
     }
-    const std::string canon = PnServer::CanonicalRoomCode(local);
-    bool same = false;
-    for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(kPresenceKey)) {
-        if (entry.steamID != steamId || entry.value.empty()) continue;
-        if (entry.value == local) { same = true; break; }
-        const std::string entryCanon = PnServer::CanonicalRoomCode(entry.value);
-        same = !canon.empty() && entryCanon == canon;
-        break;
-    }
-    {
-        std::lock_guard<std::mutex> lock(cacheMutex);
-        if (cacheRoom != local || now - cacheAt >= 300) { cache.clear(); cacheRoom = local; cacheAt = now; }
-        cache[steamId] = same;
-    }
-    return same;
+    return cacheSameRoom.count(steamId) != 0;
 }
 
 } // namespace ReFixPhotonP2P

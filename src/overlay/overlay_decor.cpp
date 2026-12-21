@@ -12,6 +12,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <map>
+#include <utility>
+#include <vector>
 
 namespace refix::overlay::ui {
 namespace {
@@ -213,15 +217,62 @@ void AddClipped(ImDrawList* dst, const ImDrawList& src, const ImVector<ImVec2>& 
 
 } // namespace
 
+namespace {
+
+// Clipped preview geometry, relative to the tile corner, replayed instead of re-running the style's
+// backdrop/panel hooks and the per-triangle outline clip every frame for every tile. Animated
+// previews are rebuilt at most every 100 ms (time is quantised to that bucket); still ones once.
+struct PreviewCacheEntry {
+    std::vector<ImDrawVert> verts;   // triangles, positions relative to the tile's min corner
+};
+struct PreviewCacheKey {
+    int index;
+    int w, h;                        // tile size in whole pixels
+    ImU32 primary, secondary;
+    int scaleMilli;
+    int64_t timeBucket;              // 100 ms steps when animated, -1 when still
+    uintptr_t fontTex;               // baked UVs are only valid for this atlas
+    bool operator<(const PreviewCacheKey& o) const {
+        return std::tie(index, w, h, primary, secondary, scaleMilli, timeBucket, fontTex) <
+               std::tie(o.index, o.w, o.h, o.primary, o.secondary, o.scaleMilli, o.timeBucket, o.fontTex);
+    }
+};
+std::map<PreviewCacheKey, PreviewCacheEntry>& PreviewCache() {
+    static std::map<PreviewCacheKey, PreviewCacheEntry> cache;
+    return cache;
+}
+void ReplayPreview(ImDrawList* dl, ImVec2 mn, const PreviewCacheEntry& e) {
+    if (e.verts.empty()) return;
+    dl->PrimReserve((int)e.verts.size(), (int)e.verts.size());
+    const unsigned base = dl->_VtxCurrentIdx;
+    for (size_t i = 0; i < e.verts.size(); ++i) dl->PrimWriteIdx((ImDrawIdx)(base + i));
+    for (const ImDrawVert& v : e.verts) dl->PrimWriteVtx(ImVec2(mn.x + v.pos.x, mn.y + v.pos.y), v.uv, v.col);
+}
+
+} // namespace
+
 // A miniature of style `index` with the given colours: its backdrop in the whole rect, a small panel on top.
 void DrawStylePreview(ImDrawList* dl, ImVec2 mn, ImVec2 mx, int index, ImU32 primary, ImU32 secondary, bool animated) {
     const StyleDef& d = StyleAt(index);
+    const bool animate = animated && d.animated;
+    PreviewCacheKey key{ index, (int)std::lround(mx.x - mn.x), (int)std::lround(mx.y - mn.y), primary, secondary,
+                         (int)std::lround(S(1) * 1000.0f),
+                         animate ? (int64_t)(ImGui::GetTime() * 10.0) : (int64_t)-1,
+                         (uintptr_t)ImGui::GetIO().Fonts->TexID };
+    auto& cache = PreviewCache();
+    auto cached = cache.find(key);
+    if (cached != cache.end()) {
+        ReplayPreview(dl, mn, cached->second);
+        dl->AddRect(mn, mx, IM_COL32(255, 255, 255, 28), S(kPreviewRounding));
+        return;
+    }
     Appearance a;
     a.style = index;
     a.primary = primary;
     a.secondary = secondary;
     const Palette pal = MakePalette(a);
-    LookCtx look = MakeLook(d, pal, primary, secondary, 1.0f, animated && d.animated);
+    LookCtx look = MakeLook(d, pal, primary, secondary, 1.0f, animate);
+    if (animate) look.time = (double)key.timeBucket / 10.0;   // quantised: matches the cache bucket
     look.solid = true;
     // The whole miniature is drawn aside, then cut to the tile's rounded corners (backdrops and shadows reach them).
     // Reuse scratch draw lists per thread so the Appearance grid does not heap-allocate every frame.
@@ -253,7 +304,29 @@ void DrawStylePreview(ImDrawList* dl, ImVec2 mn, ImVec2 mx, int index, ImU32 pri
     outline._Data = ImGui::GetDrawListSharedData();
     outline._ResetForNewFrame();
     outline.PathRect(mn, mx, corner);
-    AddClipped(dl, square, outline._Path);
+    // Clip into a scratch list, keep the triangles for replay, then draw them here.
+    struct ClipScratch {
+        ImDrawList list;
+        explicit ClipScratch(ImDrawListSharedData* data) : list(data) {}
+    };
+    static thread_local ClipScratch clipScratch(ImGui::GetDrawListSharedData());
+    ImDrawList& clipped = clipScratch.list;
+    clipped._Data = ImGui::GetDrawListSharedData();
+    clipped._ResetForNewFrame();
+    clipped.PushTextureID(ImGui::GetIO().Fonts->TexID);
+    clipped.PushClipRect(mn, mx);
+    AddClipped(&clipped, square, outline._Path);
+    PreviewCacheEntry entry;
+    entry.verts.reserve(clipped.IdxBuffer.Size);
+    for (ImDrawIdx idx : clipped.IdxBuffer) {
+        ImDrawVert v = clipped.VtxBuffer[idx];
+        v.pos.x -= mn.x;
+        v.pos.y -= mn.y;
+        entry.verts.push_back(v);
+    }
+    if (cache.size() > 256) cache.clear();   // colour drags mint keys; keep the cache bounded
+    auto inserted = cache.emplace(key, std::move(entry));
+    ReplayPreview(dl, mn, inserted.first->second);
     dl->AddRect(mn, mx, IM_COL32(255, 255, 255, 28), corner);   // anti-aliases the cut edge
 }
 

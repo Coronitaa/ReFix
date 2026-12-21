@@ -39,10 +39,20 @@ std::string Lower(std::string s) {
     return s;
 }
 
-bool Matches(const net::RemotePlayer& p, const char* filter) {
-    if (!filter || !filter[0]) return true;
-    const std::string f = Lower(filter);
-    return Lower(p.name).find(f) != std::string::npos || Lower(p.game).find(f) != std::string::npos;
+bool ContainsNoCase(const std::string& hay, const std::string& needleLower) {
+    if (needleLower.empty()) return true;
+    if (hay.size() < needleLower.size()) return false;
+    for (size_t i = 0; i + needleLower.size() <= hay.size(); ++i) {
+        size_t j = 0;
+        while (j < needleLower.size() &&
+               tolower((unsigned char)hay[i + j]) == (unsigned char)needleLower[j]) ++j;
+        if (j == needleLower.size()) return true;
+    }
+    return false;
+}
+
+bool Matches(const net::RemotePlayer& p, const std::string& filterLower) {
+    return ContainsNoCase(p.name, filterLower) || ContainsNoCase(p.game, filterLower);
 }
 
 // Real AppID with a public Steam page (0 = unknown, 480 = Spacewar, the emulator's fallback).
@@ -428,15 +438,16 @@ void App::DrawPlayers(ImVec2 pos, ImVec2 size, bool pickerStyle) {
 
     ImGui::BeginChild("##list", ImVec2(0, 0), ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground);
     const float width = ImGui::GetContentRegionAvail().x;
+    const std::string filterLower = Lower(filter_);
     int shown = 0;
     auto section = [&](const char* label, auto&& pick) {
         int n = 0;
-        for (const PlayerRow& r : rows_) n += pick(r) && Matches(r.p, filter_) ? 1 : 0;
+        for (const PlayerRow& r : rows_) n += pick(r) && Matches(r.p, filterLower) ? 1 : 0;
         if (n == 0) return;
         if (shown) ImGui::Dummy(ImVec2(0, ui::S(8)));
         ui::SectionLabel(label, n);
         for (const PlayerRow& r : rows_) {
-            if (pick(r) && Matches(r.p, filter_)) DrawPlayerRow(r, width, pickerStyle);
+            if (pick(r) && Matches(r.p, filterLower)) DrawPlayerRow(r, width, pickerStyle);
         }
         shown += n;
     };
@@ -488,6 +499,14 @@ void App::DrawPlayerRow(const PlayerRow& row, float width, bool pickerStyle) {
     const float d = ui::S(kIconButton);
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     const ImVec2 p1(p0.x + width, p0.y + h);
+    if (highlight_ != p.steamId) {   // scrolled out: advance only, no decor/avatar/text work
+        const float top = ImGui::GetWindowPos().y - ui::S(160.0f);
+        const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y + ui::S(160.0f);
+        if (p1.y < top || p0.y > bottom) {
+            ImGui::Dummy(ImVec2(width, h + ui::S(kRowGap)));
+            return;
+        }
+    }
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGui::PushID((int)(p.steamId & 0x7FFFFFFF));
     ImGui::PushID(pickerStyle ? "pick_row" : "lan_row");

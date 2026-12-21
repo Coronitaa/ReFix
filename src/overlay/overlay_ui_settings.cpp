@@ -608,10 +608,15 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                               "Atajo del overlay, modo de pantalla, comportamiento del juego y opciones."));
 
         SyncSection(ui::icon::Settings, i18n::T("Overlay Shortcut", "Atajo del Overlay"));
-        std::vector<std::string> scItems;
-        for (int i = 0; i <= (int)settings::OverlayShortcut::Insert; ++i) {
-            auto info = settings::GetShortcutInfo((settings::OverlayShortcut)i);
-            scItems.push_back(i18n::Current() == i18n::Lang::Es ? info.labelEs : info.label);
+        static std::vector<std::string> scItems;
+        static int scItemsLang = -1;
+        if (scItemsLang != (int)i18n::Current()) {
+            scItemsLang = (int)i18n::Current();
+            scItems.clear();
+            for (int i = 0; i <= (int)settings::OverlayShortcut::Insert; ++i) {
+                auto info = settings::GetShortcutInfo((settings::OverlayShortcut)i);
+                scItems.push_back(i18n::Current() == i18n::Lang::Es ? info.labelEs : info.label);
+            }
         }
         int curSc = (int)v.shortcut;
         auto curInfo = settings::GetShortcutInfo(v.shortcut);
@@ -745,11 +750,20 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                 s_lastIfaceRefresh = nowMs;
             }
             const std::string curPref = settings::PreferredNetworkAdapter();
-            std::vector<std::string> adLabels;
-            std::vector<std::string> adValues;
+            static std::vector<std::string> adLabels;
+            static std::vector<std::string> adValues;
+            static std::string adCachePref;
+            static ULONGLONG adCacheRefresh = 0;
+            static int adCacheLang = -1;
+            static int adCacheIdx = 0;
+            const bool adCacheHit = adCacheRefresh == s_lastIfaceRefresh && adCachePref == curPref &&
+                                    adCacheLang == (int)i18n::Current() && !adLabels.empty();
+            int curAdIdx = adCacheHit ? adCacheIdx : 0;
+            if (!adCacheHit) {
+            adLabels.clear();
+            adValues.clear();
             adLabels.push_back(i18n::T("Automatic (Windows preferred)", "Automático (preferido de Windows)"));
             adValues.push_back("");
-            int curAdIdx = 0;
 
             for (const auto& iface : s_ifaces) {
                 if (iface.friendlyName.empty() || iface.ipHostOrder == 0) continue;
@@ -790,6 +804,11 @@ void App::DrawSettingsModal(ImVec2 viewport) {
                 adLabels.push_back(curPref + i18n::T(" (Not connected)", " (Desconectado)"));
                 adValues.push_back(curPref);
                 curAdIdx = static_cast<int>(adLabels.size()) - 1;
+            }
+            adCachePref = curPref;
+            adCacheRefresh = s_lastIfaceRefresh;
+            adCacheLang = (int)i18n::Current();
+            adCacheIdx = curAdIdx;
             }
             if (ComboRow("net_adapter_combo",
                          i18n::T("Preferred network adapter", "Adaptador de red preferido"),

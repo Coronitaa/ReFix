@@ -51,6 +51,7 @@ bool StyleTile(int index, ImVec2 p0, float width, bool selected, const ui::Appea
     ImGui::PopID();
     if (hover && !selected) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     const ImVec2 p1(p0.x + width, p0.y + h);
+    if (!ImGui::IsRectVisible(p0, ImVec2(p1.x, p1.y + labelH))) return clicked && !selected;   // scrolled out: no preview work
     ui::DrawStylePreview(dl, p0, p1, index, ui::PrimaryOf(a), ui::SecondaryOf(a), a.animated);
     const float ring = ui::S(3), r = ui::S(ui::kPreviewRounding) + ring;
     if (selected) dl->AddRect(Offset(p0, -ring, -ring), Offset(p1, ring, ring), ui::color::Accent, r, 0, ui::S(2));
@@ -196,7 +197,9 @@ bool ColorRow(const char* id, const char* title, uint32_t* custom, uint32_t styl
     for (int i = 0; i < count; ++i) {
         const bool selected = SameRgb(current, presets[i]);
         onPreset |= selected;
-        if (Swatch(std::to_string(i).c_str(), presets[i], selected) && !selected) {
+        char swatchId[8];
+        snprintf(swatchId, sizeof(swatchId), "%d", i);
+        if (Swatch(swatchId, presets[i], selected) && !selected) {
             *custom = presets[i];
             changed = true;
         }

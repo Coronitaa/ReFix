@@ -439,6 +439,13 @@ struct EditorState {
     bool filterDirty = true;
     bool savedOnce = false;
     std::vector<size_t> filteredIndices;
+    // Measured row heights (incl. the gap below) parallel to filteredIndices, for virtualisation:
+    // rows outside the visible band are skipped with one Dummy instead of drawing every widget.
+    std::vector<float> rowHeights;
+    std::vector<char> rowHeightModified;   // bool rows grow by the "Modified" note
+    float rowHeightWidth = 0.0f;
+    float rowHeightScale = 0.0f;
+    int rowHeightLang = -1;
 };
 
 EditorState& State() {
@@ -479,9 +486,43 @@ void RebuildFilter(EditorState& st) {
         }
         st.filteredIndices.push_back(i);
     }
+    st.rowHeights.clear();   // positions now mean different entries
+    st.rowHeightModified.clear();
     std::memcpy(st.lastSearchBuf, st.searchBuf, sizeof(st.searchBuf));
     st.lastShowAll = st.showAllSections;
     st.filterDirty = false;
+}
+
+// Height a row will occupy (incl. gap), mirroring SettingRow/ComboRow/DrawTextEntryRow layout.
+float RowHeight(const IniEntry& e, float width) {
+    const ui::Fonts& f = ui::F();
+    const float pad = ui::S(14.0f);
+    const char* desc = e.readOnlyTooLong
+        ? i18n::T("Value exceeds 255 bytes; edit in ReFix.ini directly.",
+                  "El valor supera 255 bytes; edítalo directamente en ReFix.ini.")
+        : e.comment.c_str();
+    float textW, h;
+    if (e.cachedKind == ControlKind::BoolToggle) {
+        textW = std::max(ui::S(100.0f), width - pad * 3 - ui::S(46.0f));
+        const float descH = desc[0] ? ui::S(4) + f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, desc).y : 0.0f;
+        const float noteH = e.modified ? ui::S(6) + f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, "Modified").y : 0.0f;
+        h = pad * 2 + f.strong->FontSize + descH + noteH;
+    } else if (e.cachedKind == ControlKind::EnumCombo && e.cachedOptions) {
+        textW = std::max(ui::S(100.0f), width - ui::S(220.0f) - pad * 3);
+        const float descH = desc[0] ? ui::S(4) + f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, desc).y : 0.0f;
+        h = std::max(pad * 2 + f.strong->FontSize + descH, pad * 2 + ui::S(36.0f));
+    } else {
+        textW = std::max(ui::S(120.0f), width - ui::S(240.0f) - pad * 3);
+        const float descH = desc[0] ? ui::S(4) + f.caption->CalcTextSizeA(f.caption->FontSize, FLT_MAX, textW, desc).y : 0.0f;
+        h = std::max(pad * 2 + f.strong->FontSize + descH, pad * 2 + ui::S(34.0f));
+    }
+    return h + ui::S(6.0f) + ImGui::GetStyle().ItemSpacing.y;   // Dummy(0,0) after each row
+}
+
+float SectionHeaderHeight() {   // SyncSection: dummy + line + dummy
+    const ui::Fonts& f = ui::F();
+    return ui::S(10.0f) + std::max(f.strong->FontSize, f.body->FontSize) + ui::S(8.0f) +
+           2.0f * ImGui::GetStyle().ItemSpacing.y;   // its two Dummies
 }
 
 void DrawTextEntryRow(EditorState& st, IniEntry& e) {
@@ -560,6 +601,9 @@ void IniEditor_Unload() {
     st.filterDirty = true;
     st.savedOnce = false;
     st.filteredIndices.clear();
+    st.rowHeights.clear();
+    st.rowHeightModified.clear();
+    st.rowHeightWidth = 0.0f;
 }
 
 bool IniEditor_IsDirty() {
@@ -695,14 +739,45 @@ void DrawIniEditorSection(bool* outRequestRestart) {
         return;
     }
 
+    // Virtualised list: only rows in (or near) the visible band get widgets; the rest advance
+    // the cursor by their cached height in one Dummy, so a big ini costs ~a screenful per frame.
+    const float listWidth = ImGui::GetContentRegionAvail().x;
+    if (st.rowHeights.size() != st.filteredIndices.size() || st.rowHeightWidth != listWidth ||
+        st.rowHeightScale != ui::S(1.0f) || st.rowHeightLang != (int)i18n::Current()) {
+        st.rowHeights.assign(st.filteredIndices.size(), 0.0f);
+        st.rowHeightModified.assign(st.filteredIndices.size(), 0);
+        st.rowHeightWidth = listWidth;
+        st.rowHeightScale = ui::S(1.0f);
+        st.rowHeightLang = (int)i18n::Current();
+    }
+    const float bandTop = ImGui::GetWindowPos().y - ui::S(240.0f);
+    const float bandBottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y + ui::S(240.0f);
+    const float sectionH = SectionHeaderHeight();
     std::string lastSec;
     char rowId[32] = {};
-    for (size_t idx : st.filteredIndices) {
-        IniEntry& e = st.doc.entries[idx];
-        if (e.sectionLower != lastSec) {
-            lastSec = e.sectionLower;
-            settings_ui::SyncSection(ui::icon::Settings, e.section.c_str());
+    float skipped = 0.0f;
+    auto flushSkipped = [&] {
+        if (skipped > 0.0f) {
+            ImGui::Dummy(ImVec2(0, std::max(0.0f, skipped - ImGui::GetStyle().ItemSpacing.y)));
+            skipped = 0.0f;
         }
+    };
+    for (size_t pos = 0; pos < st.filteredIndices.size(); ++pos) {
+        const size_t idx = st.filteredIndices[pos];
+        IniEntry& e = st.doc.entries[idx];
+        const bool newSection = e.sectionLower != lastSec;
+        if (newSection) lastSec = e.sectionLower;
+        if (st.rowHeights[pos] <= 0.0f || st.rowHeightModified[pos] != (char)e.modified) {
+            st.rowHeights[pos] = RowHeight(e, listWidth);
+            st.rowHeightModified[pos] = (char)e.modified;
+        }
+        const float rowTop = ImGui::GetCursorScreenPos().y + skipped + (newSection ? sectionH : 0.0f);
+        if (rowTop + st.rowHeights[pos] < bandTop || rowTop > bandBottom) {
+            skipped += (newSection ? sectionH : 0.0f) + st.rowHeights[pos];
+            continue;
+        }
+        flushSkipped();
+        if (newSection) settings_ui::SyncSection(ui::icon::Settings, e.section.c_str());
         if (e.cachedKind == ControlKind::BoolToggle) {
             bool b = (e.valueLower == "true");
             snprintf(rowId, sizeof(rowId), "ini_%zu", e.lineIndex);
@@ -724,6 +799,7 @@ void DrawIniEditorSection(bool* outRequestRestart) {
             DrawTextEntryRow(st, e);
         }
     }
+    flushSkipped();
 }
 
 #endif // REFIX_INI_EDITOR_NO_UI
