@@ -15,6 +15,7 @@
 #include "../steam_link/steam_link.h"
 #endif
 #include "../mods/mod_host.h"
+#include "../photon/pn_p2p.h"
 
 #include <algorithm>
 #include <cmath>
@@ -480,7 +481,9 @@ void App::DrawLinkedProfileRow(const steamlink::Friend* fr, const PlayerRow& row
     // Game / Lobby status as subtitle (WITHOUT "via ..." tag inside it)
     std::string statusText;
     if (row.sameGame) {
-        if (row.p.lobbyId != 0) {
+        if (ReFixPhotonP2P::PeerInLocalRoom(row.p.steamId)) {
+            statusText = T("In your lobby", "En tu sala");
+        } else if (row.p.lobbyId != 0) {
             statusText = row.p.joinable ? T("In an open lobby", "En una sala abierta")
                                         : T("In a private lobby", "En una sala cerrada");
         } else {

@@ -44,6 +44,7 @@ enum SettingsTab {
     kSettingsSound,
     kSettingsBlu,
     kSettingsEmulation,
+    kSettingsGameConfig,
     kSettingsSync,
 };
 

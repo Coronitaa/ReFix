@@ -23,6 +23,12 @@ namespace ReFixPhotonP2P {
     // True when the local Photon client is currently hosting or connected to any room.
     bool InRoom();
 
+    // Gameplay room the local player is in (hosted or joined), empty when none.
+    std::string LocalRoom();
+
+    // True when that peer advertises the same gameplay Photon room as the local player.
+    bool PeerInLocalRoom(uint64_t steamId);
+
     // True when the local Photon P2P emulator is enabled and listening.
     bool IsActive();
 }

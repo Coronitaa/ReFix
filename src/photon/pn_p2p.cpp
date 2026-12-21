@@ -75,6 +75,9 @@ struct Forwarder {
 std::atomic<bool> g_started{ false };
 std::atomic<bool> g_stopRequested{ false };
 std::atomic<bool> g_inRoom{ false };
+std::mutex g_localRoomMutex;
+std::string g_localRoom;  // gameplay room hosted/joined locally, for overlay same-room status
+DWORD g_localRoomAt = 0;
 HANDLE g_thread = nullptr;
 std::atomic<bool> g_photonActive{ false };  // true once the game actually uses Photon (hit our
                                             // loopback listeners or hosts a room); gates all background
@@ -459,12 +462,37 @@ std::vector<std::string> JoinableRooms() {
     return std::vector<std::string>(rooms.begin(), rooms.end());
 }
 
+void RoomJoined(const std::string& name, bool open) {
+    // Guests must advertise the room too: the overlay detects "same room"
+    // from refix_photon_room presence, which only the host set before.
+    bool isVoice = false;
+    PnServer::StripVoiceSuffix(name, &isVoice);
+    if (!isVoice) {
+        bool suppressClose = false;
+        {
+            std::lock_guard<std::mutex> lock(g_localRoomMutex);
+            if (open) { g_localRoom = name; g_localRoomAt = GetTickCount(); }
+            else if (g_localRoom == name && GetTickCount() - g_localRoomAt < 15000) suppressClose = true;
+            else if (g_localRoom == name) g_localRoom.clear();
+        }
+        if (!suppressClose) ReFixSteamFlat::SetRichPresence(kPresenceKey, open ? name : std::string());
+        Log("[Photon] RoomJoined presence '%s' open=%d", name.c_str(), (int)open);
+    }
+}
+
 void RoomHosted(const std::string& name, bool open) {
     if (open) g_photonActive.store(true, std::memory_order_relaxed);
     bool isVoice = false;
     PnServer::StripVoiceSuffix(name, &isVoice);
     if (!isVoice) {
-        ReFixSteamFlat::SetRichPresence(kPresenceKey, open ? name : std::string());
+        bool suppressClose = false;
+        {
+            std::lock_guard<std::mutex> lock(g_localRoomMutex);
+            if (open) { g_localRoom = name; g_localRoomAt = GetTickCount(); }
+            else if (g_localRoom == name && GetTickCount() - g_localRoomAt < 15000) suppressClose = true;
+            else if (g_localRoom == name) g_localRoom.clear();
+        }
+        if (!suppressClose) ReFixSteamFlat::SetRichPresence(kPresenceKey, open ? name : std::string());
     } else {
         ReFixSteamFlat::SetRichPresence("refix_photon_voice", open ? name : std::string());
     }
@@ -845,6 +873,25 @@ DWORD WINAPI Thread(LPVOID) {
     env.newRoomName = NewRoomName;
     env.joinableRooms = JoinableRooms;
     env.roomHosted = RoomHosted;
+    env.roomJoined = RoomJoined;
+    env.roomLeft = [] {
+        // Some clients JoinLobby right after JoinGame (PEAK: 12 ms later) while
+        // staying in the room; only a later lobby return means the player left.
+        {
+            std::lock_guard<std::mutex> lock(g_localRoomMutex);
+            if (!g_localRoom.empty() && GetTickCount() - g_localRoomAt < 15000) return;
+        }
+        std::string room;
+        {
+            std::lock_guard<std::mutex> lock(g_localRoomMutex);
+            room = g_localRoom;
+            g_localRoom.clear();
+        }
+        if (!room.empty()) {
+            ReFixSteamFlat::SetRichPresence(kPresenceKey, std::string());
+            Log("[Photon] RoomLeft presence cleared ('%s')", room.c_str());
+        }
+    };
     env.peerRttMs = [](uint64_t peerKey) -> int32_t {
         auto it = g_connections.find(peerKey);
         return (it != g_connections.end() && it->second.enet) ? it->second.enet->RttMs() : 1;
@@ -1083,6 +1130,44 @@ bool InRoom() {
 
 bool IsActive() {
     return g_localEmulatorActive;
+}
+
+std::string LocalRoom() {
+    std::lock_guard<std::mutex> lock(g_localRoomMutex);
+    return g_localRoom;
+}
+
+bool PeerInLocalRoom(uint64_t steamId) {
+    const std::string local = LocalRoom();
+    if (local.empty() || !steamId) return false;
+    // Overlay calls this per row per frame: cache the presence snapshot briefly.
+    static std::mutex cacheMutex;
+    static DWORD cacheAt = 0;
+    static std::string cacheRoom;
+    static std::map<uint64_t, bool> cache;
+    const DWORD now = GetTickCount();
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cacheRoom == local && now - cacheAt < 300) {
+            auto it = cache.find(steamId);
+            if (it != cache.end()) return it->second;
+        }
+    }
+    const std::string canon = PnServer::CanonicalRoomCode(local);
+    bool same = false;
+    for (const auto& entry : ReFixSteamFlat::FriendsWithRichPresence(kPresenceKey)) {
+        if (entry.steamID != steamId || entry.value.empty()) continue;
+        if (entry.value == local) { same = true; break; }
+        const std::string entryCanon = PnServer::CanonicalRoomCode(entry.value);
+        same = !canon.empty() && entryCanon == canon;
+        break;
+    }
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        if (cacheRoom != local || now - cacheAt >= 300) { cache.clear(); cacheRoom = local; cacheAt = now; }
+        cache[steamId] = same;
+    }
+    return same;
 }
 
 } // namespace ReFixPhotonP2P

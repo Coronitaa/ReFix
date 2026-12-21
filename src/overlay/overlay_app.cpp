@@ -936,6 +936,7 @@ void App::Join(const net::RemotePlayer& p) {
 }
 
 InviteState App::InviteStateFor(const PlayerRow& row) const {
+    if (ReFixPhotonP2P::PeerInLocalRoom(row.p.steamId)) return InviteState::InLobby;
     const uint64_t room = refix::rooms::Current();
     if (room != 0) {
         if (refix::rooms::PeerRoom(row.p.steamId) == room) return InviteState::InLobby;

@@ -19,6 +19,7 @@ extern void ReFixLog(const char* fmt, ...);
 #include "avatar_image.h"
 #include "overlay_host.h"
 #include "../gc/lan_rooms.h"
+#include "../photon/pn_p2p.h"
 #include <vector>
 
 namespace refix::overlay {
@@ -52,6 +53,7 @@ std::string StatusLine(const PlayerRow& r, uint64_t localLobby, InviteState invi
     if (invite == InviteState::Fresh || invite == InviteState::Pending)
         return i18n::T("Invited · waiting for them to join", "Invitado · esperando a que se una");
     if (!r.sameGame) return r.p.game.empty() ? i18n::T("In another game", "En otro juego") : r.p.game;
+    if (ReFixPhotonP2P::PeerInLocalRoom(r.p.steamId)) return i18n::T("In your lobby", "En tu sala");
     if (!r.p.lobbyId) return i18n::T("In this game", "En este juego");
     if (r.p.lobbyId == localLobby) return i18n::T("In your lobby", "En tu sala");
     if (r.p.joinable && r.p.maxMembers) {
@@ -112,6 +114,7 @@ void TextAt(ImDrawList* dl, ImFont* font, ImVec2 pos, ImU32 col, const std::stri
 
 bool CanJoin(const PlayerRow& r, uint64_t localLobby) {
     if (!r.sameGame) return false;
+    if (ReFixPhotonP2P::PeerInLocalRoom(r.p.steamId)) return false;
     uint64_t curRoom = refix::rooms::Current();
     if (curRoom != 0 && refix::rooms::PeerRoom(r.p.steamId) == curRoom) return false;
     if (refix::rooms::OwnsRoom(r.p.steamId)) return true;
