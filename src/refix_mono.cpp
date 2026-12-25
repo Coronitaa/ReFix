@@ -5,6 +5,7 @@
 #include "minhook/MinHook.h"
 #include <windows.h>
 #include <string>
+#include <vector>
 #include <unordered_map>
 #include <atomic>
 #include <mutex>
@@ -152,7 +153,98 @@ static const CatalogDef kCatalogDefs[] = {
     { "ca.sadpanda.crushcrush.steam.bonchovyspectrum", 200, 1, 0 }
 };
 
+
+// Generic config-driven Mono bool getter override, e.g. forcing a game's
+// compiled-in platform/identity flag so an alternate sign-in provider that
+// already ships in the build can be selected without the store client.
+// ReFix.ini: [Mono] ForceBoolGetter = Assembly|Namespace.Class|get_Method|true
+//            [Mono] ResetStaticFields = Assembly|Namespace.Class|field;Assembly|Namespace.Class|field
+static bool g_forcedBoolValue = true;
+static bool __cdecl Hook_ForcedBoolGetter() { return g_forcedBoolValue; }
+
+static std::vector<std::string> SplitMonoSpec(const std::string& spec, char sep) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= spec.size()) {
+        size_t pos = spec.find(sep, start);
+        if (pos == std::string::npos) { parts.push_back(spec.substr(start)); break; }
+        parts.push_back(spec.substr(start, pos - start));
+        start = pos + 1;
+    }
+    for (auto& part : parts) {
+        size_t b = part.find_first_not_of(" \t\r\n");
+        size_t e = part.find_last_not_of(" \t\r\n");
+        part = (b == std::string::npos) ? "" : part.substr(b, e - b + 1);
+    }
+    return parts;
+}
+
+static void* FindMonoClass(const std::unordered_map<std::string, void*>& images,
+                           const std::string& assembly, const std::string& fullClass) {
+    auto it = images.find(assembly);
+    if (it == images.end() || !g_pfn_class_from_name) return nullptr;
+    size_t dot = fullClass.find_last_of('.');
+    std::string ns = (dot == std::string::npos) ? "" : fullClass.substr(0, dot);
+    std::string name = (dot == std::string::npos) ? fullClass : fullClass.substr(dot + 1);
+    return g_pfn_class_from_name(it->second, ns.c_str(), name.c_str());
+}
+
+static void ApplyMonoConfigOverrides(const std::unordered_map<std::string, void*>& images, void* domain) {
+    char exePath[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    std::string iniPath(exePath);
+    size_t slash = iniPath.find_last_of("\\/");
+    iniPath = (slash == std::string::npos) ? "ReFix.ini" : iniPath.substr(0, slash + 1) + "ReFix.ini";
+
+    char buf[1024] = {0};
+    GetPrivateProfileStringA("Mono", "ForceBoolGetter", "", buf, sizeof(buf), iniPath.c_str());
+    std::string spec(buf);
+    if (!spec.empty()) {
+        auto parts = SplitMonoSpec(spec, '|');
+        if (parts.size() == 4) {
+            void* klass = FindMonoClass(images, parts[0], parts[1]);
+            void* method = (klass && g_pfn_class_get_method_from_name)
+                               ? g_pfn_class_get_method_from_name(klass, parts[2].c_str(), 0) : nullptr;
+            void* native = (method && g_pfn_compile_method) ? g_pfn_compile_method(method) : nullptr;
+            if (native) {
+                g_forcedBoolValue = !(parts[3] == "false" || parts[3] == "0" || parts[3] == "no" || parts[3] == "off");
+                MH_Initialize();
+                void* orig = nullptr;
+                if (MH_CreateHook(native, (void*)&Hook_ForcedBoolGetter, &orig) == MH_OK && MH_EnableHook(native) == MH_OK) {
+                    ReFixLog("[ReFixMono] ForceBoolGetter: %s.%s -> %s", parts[1].c_str(), parts[2].c_str(),
+                             g_forcedBoolValue ? "true" : "false");
+                } else {
+                    ReFixLog("[ReFixMono] ForceBoolGetter: hook failed for %s.%s", parts[1].c_str(), parts[2].c_str());
+                }
+            } else {
+                ReFixLog("[ReFixMono] ForceBoolGetter: %s in %s not found (assembly loaded?)", parts[1].c_str(), parts[0].c_str());
+            }
+        }
+    }
+
+    char bufReset[1024] = {0};
+    GetPrivateProfileStringA("Mono", "ResetStaticFields", "", bufReset, sizeof(bufReset), iniPath.c_str());
+    for (const auto& entry : SplitMonoSpec(bufReset, ';')) {
+        if (entry.empty()) continue;
+        auto parts = SplitMonoSpec(entry, '|');
+        if (parts.size() != 3) continue;
+        void* klass = FindMonoClass(images, parts[0], parts[1]);
+        void* field = (klass && g_pfn_class_get_field_from_name)
+                          ? g_pfn_class_get_field_from_name(klass, parts[2].c_str()) : nullptr;
+        void* vtable = (klass && domain && g_pfn_class_vtable) ? g_pfn_class_vtable(domain, klass) : nullptr;
+        if (field && vtable && g_pfn_field_static_set_value) {
+            void* nullValue = nullptr;
+            g_pfn_field_static_set_value(vtable, field, &nullValue);
+            ReFixLog("[ReFixMono] ResetStaticFields: %s.%s = null", parts[1].c_str(), parts[2].c_str());
+        } else {
+            ReFixLog("[ReFixMono] ResetStaticFields: %s.%s not reset (class/field/vtable missing)",
+                     parts[1].c_str(), parts[2].c_str());
+        }
+    }
+}
+
 struct MonoAssemblySet {
+    std::unordered_map<std::string, void*> images;
     void* assemblyCSharp = nullptr;
     void* photonRealtime = nullptr;
     void* photonRealtimeLegacy = nullptr;
@@ -165,6 +257,7 @@ static void FindAssemblyCallback(void* assembly, void* userData) {
     if (!img) return;
     const char* name = g_pfn_image_get_name(img);
     if (!name) return;
+    out->images[name] = img;
     if (strcmp(name, "Assembly-CSharp") == 0 || strstr(name, "Assembly-CSharp.dll")) {
         out->assemblyCSharp = img;
     } else if (strcmp(name, "Photon.Realtime") == 0 || strstr(name, "Photon.Realtime.dll")) {
@@ -764,6 +857,7 @@ void ReFixMono_Init() {
 
     MonoAssemblySet assemblies;
     g_pfn_assembly_foreach(FindAssemblyCallback, &assemblies);
+    ApplyMonoConfigOverrides(assemblies.images, domain);
 
     if (assemblies.photonRealtime) {
         PatchPhotonRealtimeImage(assemblies.photonRealtime, "RealtimeClient",
