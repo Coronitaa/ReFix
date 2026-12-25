@@ -24,7 +24,7 @@ jobs:
       - name: Package test build with full logging
         shell: pwsh
         run: |
-          $stage = "stage/ReFix_v2.8.1-test-issue78"
+          $stage = "stage/ReFix_v2.8.1-test-issue78-itch"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item AutoDeploy.bat, AutoDeploy.sh, Uninstall_ReFix.bat, Uninstall_ReFix.sh, ReFix.ini $stage
           Copy-Item bin "$stage/bin" -Recurse
@@ -39,8 +39,10 @@ jobs:
               Set-Content $ini $c -NoNewline
             }
           }
-          Compress-Archive -Path "$stage/*" -DestinationPath ReFix_v2.8.1-test-issue78.zip
-          Get-FileHash ReFix_v2.8.1-test-issue78.zip -Algorithm SHA256 | Format-List
+          Add-Content "$stage/ReFix.ini" "`n[Mono]`nForceBoolGetter = Foxtail|Foxtail.PlatformCapabilities|get_IsCompiledItch|true`nResetStaticFields = Foxtail|Foxtail.PlatformCapabilities|current;Foxtail|AllFoxtail.Identity.HostIdentity|current`n"
+          Add-Content "$stage/bin/ReFix.ini" "`n[Mono]`nForceBoolGetter = Foxtail|Foxtail.PlatformCapabilities|get_IsCompiledItch|true`nResetStaticFields = Foxtail|Foxtail.PlatformCapabilities|current;Foxtail|AllFoxtail.Identity.HostIdentity|current`n"
+          Compress-Archive -Path "$stage/*" -DestinationPath ReFix_v2.8.1-test-issue78-itch.zip
+          Get-FileHash ReFix_v2.8.1-test-issue78-itch.zip -Algorithm SHA256 | Format-List
       - name: Publish prerelease with asset
         shell: pwsh
         env:
@@ -53,5 +55,5 @@ jobs:
           - GetAppID returns the AppID the game declares.
           - Full logging is enabled in the packaged ReFix.ini; please attach ReFix.log after testing.
           "@
-          gh release delete v2.8.1-test-issue78 --yes --cleanup-tag 2>$null
-          gh release create v2.8.1-test-issue78 ReFix_v2.8.1-test-issue78.zip --prerelease --target $env:GITHUB_SHA --title "ReFix v2.8.1 test build (issue #78)" --notes $notes
+          gh release delete v2.8.1-test-issue78-itch --yes --cleanup-tag 2>$null
+          gh release create v2.8.1-test-issue78-itch ReFix_v2.8.1-test-issue78-itch.zip --prerelease --target $env:GITHUB_SHA --title "ReFix v2.8.1 test build (issue #78)" --notes $notes
