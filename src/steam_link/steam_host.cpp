@@ -1570,13 +1570,20 @@ int Run(int argc, wchar_t** argv) {
     }
     g_api.RegisterCallback(&g_statsReceivedCb, g_statsReceivedCb.Id());
     if (g_maskMode) {
+        // The mask also serves genuine auth tickets for the game (Mixed mode backends
+        // that validate against Steam); without these, ticket requests never complete.
+        g_api.RegisterCallback(&g_authTicketCb, g_authTicketCb.Id());
+        g_api.RegisterCallback(&g_webApiTicketCb, g_webApiTicketCb.Id());
         Report(kOnline);
         while (Wait(20)) {
             g_api.RunCallbacks();
             FlushPendingStatOps();
+            CleanupLobbyCalls();
         }
         FlushPendingStatOps();
         g_api.RunCallbacks();
+        g_api.UnregisterCallback(&g_webApiTicketCb);
+        g_api.UnregisterCallback(&g_authTicketCb);
         g_api.UnregisterCallback(&g_statsReceivedCb);
         g_api.Shutdown();
         return 0;

@@ -119,8 +119,16 @@ bool AvatarRgba(int image, int& width, int& height, std::vector<uint8_t>& rgba);
 
 // Requests a genuine Valve auth ticket from the running Steam helper (for official servers).
 bool RequestRealAuthTicket(bool webApi, const char* identity, std::vector<uint8_t>& outTicket, uint32_t& outHostHandle);
+// Genuine ticket for a specific game AppID: served by the primary helper when it runs as the
+// game (official servers), else by the mask helper, started on demand as the game in Mixed mode
+// so backends that validate the ticket against Steam accept it. False when no helper can issue
+// one (Steam offline, no license, another mask selected); caller falls back to the emulated ticket.
+bool RequestRealAuthTicketForApp(uint32_t gameAppId, bool webApi, const char* identity,
+                                 std::vector<uint8_t>& outTicket, uint32_t& outHostHandle);
 void CancelRealAuthTicket(uint32_t hostHandle);
 bool RequestRealEncryptedAppTicket(const void* dataToInclude, int cbDataToInclude, std::vector<uint8_t>& outTicket, int32_t& outResult);
+bool RequestRealEncryptedAppTicketForApp(uint32_t gameAppId, const void* dataToInclude, int cbDataToInclude,
+                                         std::vector<uint8_t>& outTicket, int32_t& outResult);
 
 // Forward achievement & stat progress to Valve Steam via the active masked/official helper.
 void ForwardStatSetAchievement(const char* name);

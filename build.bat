@@ -157,6 +157,11 @@ cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tests\test_sound_packs.cp
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_sound_packs.exe & exit /b 1 )
 bin\test_sound_packs.exe
 if %ERRORLEVEL% neq 0 ( echo [!] test_sound_packs failed & exit /b 1 )
+echo [*] Building test_genuine_auth_ticket.exe ^(genuine auth ticket routing^)...
+cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Fobuild\ tests\test_genuine_auth_ticket.cpp /Febin\test_genuine_auth_ticket.exe
+if %ERRORLEVEL% neq 0 ( echo [!] Error building test_genuine_auth_ticket.exe & exit /b 1 )
+bin\test_genuine_auth_ticket.exe
+if %ERRORLEVEL% neq 0 ( echo [!] test_genuine_auth_ticket failed & exit /b 1 )
 echo [*] Building test_blu.exe ^(BLU licences^)...
 cl /nologo /std:c++17 /EHsc /utf-8 /W3 /Isrc /Itests /Fobuild\ tests\test_blu.cpp src\overlay\blu_license.cpp /Febin\test_blu.exe
 if %ERRORLEVEL% neq 0 ( echo [!] Error building test_blu.exe & exit /b 1 )

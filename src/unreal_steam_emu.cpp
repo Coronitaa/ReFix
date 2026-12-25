@@ -148,6 +148,7 @@ namespace UnrealSteamEmu {
     static std::string g_basePersonaName = "Player";
     static bool g_autoIdentity = true;
     static uint32_t g_appID = 0; // resolved by LoadConfig (falls back to 480)
+    static bool g_genuineAuthTicket = true; // [Steam] GenuineAuthTicket in ReFix.ini
     static std::string g_language = "english";
     static std::string g_activeIniPath = "";
 
@@ -530,6 +531,11 @@ namespace UnrealSteamEmu {
 
         // 2. Multi-instance slot allocation (supports up to 16 concurrent instances per machine)
         int slot = AcquireInstanceSlot(g_appID);
+
+        char bufGenuine[16] = { 0 };
+        GetPrivateProfileStringA("Steam", "GenuineAuthTicket", "", bufGenuine, sizeof(bufGenuine), iniPath.c_str());
+        g_genuineAuthTicket = !(_stricmp(bufGenuine, "false") == 0 || _stricmp(bufGenuine, "no") == 0 ||
+                                _stricmp(bufGenuine, "off") == 0 || strcmp(bufGenuine, "0") == 0);
 
         // 3. Read SteamID configuration flags
         char bufAutoGen[16] = { 0 };
@@ -4146,12 +4152,34 @@ namespace UnrealSteamEmu {
         std::mutex m_realTicketMu;
         std::unordered_map<HAuthTicket, uint32_t> m_realTicketHandles;
 
+        // A backend that validates the ticket against Steam (Firebase, PlayFab official,
+        // custom web auth) rejects the emulated ticket. In Mixed mode with a real Steam
+        // session, ask SteamLink for a genuine ticket under the game's AppID first; the
+        // emulated ticket stays the fallback for LAN-only play. EOS keeps the emulated
+        // ticket unless official servers are on, matching the emulated EOS backend.
+        bool WantGenuineTicket(const char* identity, bool webApi) {
+#if REFIX_STEAM_LINK
+            if (refix::overlay::settings::IsOfficialServersActive()) return true;
+            if (!g_genuineAuthTicket) return false;
+            if (identity && _stricmp(identity, "epiconlineservices") == 0) return false;
+            const auto state = refix::steamlink::SteamState();
+            // WebAPI tickets go to a validating backend, so they may wait for the link
+            // to finish starting; session/encrypted tickets only ride an online link.
+            return state == refix::steamlink::State::Online ||
+                   (webApi && state == refix::steamlink::State::Starting);
+#else
+            (void)identity;
+            (void)webApi;
+            return false;
+#endif
+        }
+
         virtual HAuthTicket GetAuthSessionTicket(void *pTicket, int cbMaxTicket, uint32 *pcbTicket, const SteamNetworkingIdentity *pSteamNetworkingIdentity) override {
 #if REFIX_STEAM_LINK
             if (refix::overlay::settings::IsOfficialServersActive()) {
                 std::vector<uint8_t> realTicket;
                 uint32_t hostHandle = 0;
-                if (refix::steamlink::RequestRealAuthTicket(false, nullptr, realTicket, hostHandle) &&
+                if (refix::steamlink::RequestRealAuthTicketForApp(g_appID, false, nullptr, realTicket, hostHandle) &&
                     pTicket && cbMaxTicket >= (int)realTicket.size()) {
                     memcpy(pTicket, realTicket.data(), realTicket.size());
                     if (pcbTicket) *pcbTicket = (uint32)realTicket.size();
@@ -4261,7 +4289,7 @@ namespace UnrealSteamEmu {
 
         virtual SteamAPICall_t RequestEncryptedAppTicket(void *pDataToInclude, int cbDataToInclude) override {
 #if REFIX_STEAM_LINK
-            if (refix::overlay::settings::IsOfficialServersActive()) {
+            if (WantGenuineTicket(nullptr, false)) {
                 std::vector<uint8_t> reqData;
                 if (pDataToInclude && cbDataToInclude > 0) {
                     const size_t n = (std::min)((size_t)cbDataToInclude, (size_t)4096);
@@ -4288,15 +4316,19 @@ namespace UnrealSteamEmu {
                     if (g_shuttingDown.load(std::memory_order_acquire)) return;
                     std::vector<uint8_t> ticket;
                     int32_t eResult = 2;
-                    const bool ok = refix::steamlink::RequestRealEncryptedAppTicket(
-                        reqData.empty() ? nullptr : reqData.data(), (int)reqData.size(), ticket, eResult);
+                    const bool ok = refix::steamlink::RequestRealEncryptedAppTicketForApp(
+                        g_appID, reqData.empty() ? nullptr : reqData.data(), (int)reqData.size(), ticket, eResult);
                     if (g_shuttingDown.load(std::memory_order_acquire)) return;
                     if (ok && !ticket.empty()) {
                         std::lock_guard<std::mutex> lock(m_realEncryptedMu);
                         m_realEncryptedTicket = std::move(ticket);
                     }
                     EncryptedAppTicketResponse_t resp = {};
-                    resp.m_eResult = ok ? k_EResultOK : (EResult)(eResult ? eResult : k_EResultFail);
+                    // Outside official servers a genuine failure falls back to the
+                    // emulated ticket instead of failing the game's request.
+                    const bool official = refix::overlay::settings::IsOfficialServersActive();
+                    resp.m_eResult = (ok || !official) ? k_EResultOK
+                                                       : (EResult)(eResult ? eResult : k_EResultFail);
                     std::lock_guard<std::recursive_mutex> lock(g_emuMutex);
                     if (g_shuttingDown.load(std::memory_order_acquire)) return;
                     auto it = g_callResultMap.find(hCall);
@@ -4310,6 +4342,10 @@ namespace UnrealSteamEmu {
                 return hCall;
             }
 #endif
+            {
+                std::lock_guard<std::mutex> lock(m_realEncryptedMu);
+                m_realEncryptedTicket.clear();  // emulated answer: never serve a stale genuine ticket
+            }
             EncryptedAppTicketResponse_t resp = {};
             resp.m_eResult = k_EResultOK;
             return PostCallResult(EncryptedAppTicketResponse_t::k_iCallback, &resp, sizeof(resp));
@@ -4317,8 +4353,10 @@ namespace UnrealSteamEmu {
 
         virtual bool GetEncryptedAppTicket(void *pTicket, int cbMaxTicket, uint32 *pcbTicket) override {
 #if REFIX_STEAM_LINK
-            if (refix::overlay::settings::IsOfficialServersActive()) {
+            {
                 std::lock_guard<std::mutex> lock(m_realEncryptedMu);
+                if (!m_realEncryptedTicket.empty() ||
+                    refix::overlay::settings::IsOfficialServersActive()) {
                 if (m_realEncryptedTicket.empty()) {
                     if (pcbTicket) *pcbTicket = 0;
                     return false;
@@ -4335,6 +4373,7 @@ namespace UnrealSteamEmu {
                 memcpy(pTicket, m_realEncryptedTicket.data(), need);
                 if (pcbTicket) *pcbTicket = need;
                 return true;
+                }
             }
 #endif
             const uint32 kTicketSize = 128;
@@ -4367,11 +4406,14 @@ namespace UnrealSteamEmu {
 
         virtual HAuthTicket GetAuthTicketForWebApi(const char *pchIdentity) override {
 #if REFIX_STEAM_LINK
-            if (refix::overlay::settings::IsOfficialServersActive()) {
+            if (WantGenuineTicket(pchIdentity, true)) {
                 std::vector<uint8_t> realTicket;
                 uint32_t hostHandle = 0;
-                if (refix::steamlink::RequestRealAuthTicket(true, pchIdentity, realTicket, hostHandle) &&
-                    realTicket.size() <= (size_t)GetTicketForWebApiResponse_t::k_nCubTicketMaxLength) {
+                const bool gotGenuine = refix::steamlink::RequestRealAuthTicketForApp(
+                    g_appID, true, pchIdentity, realTicket, hostHandle);
+                if (gotGenuine && realTicket.size() > (size_t)GetTicketForWebApiResponse_t::k_nCubTicketMaxLength) {
+                    refix::steamlink::CancelRealAuthTicket(hostHandle);
+                } else if (gotGenuine) {
                     HAuthTicket hTicket = ++g_nextAuthTicket;
                     {
                         std::lock_guard<std::mutex> lock(m_realTicketMu);
@@ -4388,6 +4430,10 @@ namespace UnrealSteamEmu {
                              hTicket, pchIdentity ? pchIdentity : "null", realTicket.size());
                     return hTicket;
                 }
+                ReFixLog("[UnrealSteam] GetAuthTicketForWebApi: no genuine ticket for '%s' "
+                         "(Steam offline, no license, or mask unavailable); emulated ticket will "
+                         "be rejected by backends that validate against Steam",
+                         pchIdentity ? pchIdentity : "null");
             }
 #endif
             HAuthTicket hTicket = ++g_nextAuthTicket;

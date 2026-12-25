@@ -2555,7 +2555,10 @@ static uint32_t GetResolvedAppID() {
     if (_stricmp(g_config.getAppIdMode.c_str(), "mask") == 0) {
         targetApp = (g_config.maskAppIdNum != 0) ? g_config.maskAppIdNum : g_config.realAppIdNum;
     } else if (_stricmp(g_config.getAppIdMode.c_str(), "real") == 0) {
-        targetApp = (g_config.realAppIdNum != 0) ? g_config.realAppIdNum : g_config.maskAppIdNum;
+        const uint32_t adopted = UnrealSteamEmu::GetAppID();
+        targetApp = (adopted != 0 && adopted != 480)
+                        ? adopted
+                        : ((g_config.realAppIdNum != 0) ? g_config.realAppIdNum : g_config.maskAppIdNum);
     } else { // "auto"
         if (!ReFix::NetworkModeManager::IsGoldbergBackendActive()) {
             // In Valve Online mode (Spacewar 480):
@@ -2571,8 +2574,15 @@ static uint32_t GetResolvedAppID() {
                 targetApp = (g_config.maskAppIdNum != 0) ? g_config.maskAppIdNum : 480;
             }
         } else {
-            // In Goldberg LAN/emulator mode, always return RealAppId
-            targetApp = (g_config.realAppIdNum != 0) ? g_config.realAppIdNum : g_config.maskAppIdNum;
+            // In Goldberg LAN/emulator mode, return the game's own AppID. The AppID the
+            // game states itself (RestartAppIfNecessary, adopted by the emulator) wins
+            // over a stale RealAppId in the ini (e.g. a demo AppID next to the full game).
+            const uint32_t adopted = UnrealSteamEmu::GetAppID();
+            if (adopted != 0 && adopted != 480) {
+                targetApp = adopted;
+            } else {
+                targetApp = (g_config.realAppIdNum != 0) ? g_config.realAppIdNum : g_config.maskAppIdNum;
+            }
         }
     }
     if (targetApp == 0) targetApp = 480;

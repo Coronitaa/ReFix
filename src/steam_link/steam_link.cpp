@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include "steam_link.h"
+#include "auth_ticket_routing.h"
 #include "steam_host_proto.h"
 #include "eos_tunnel.h"
 #include "../mods/mod_host.h"
@@ -53,9 +54,13 @@ sockaddr_in g_host{};                              // helper's address, set by i
 std::atomic<bool> g_hostKnown{ false };
 SOCKET g_maskIpc = INVALID_SOCKET;                 // loopback socket to companion --mask helper
 sockaddr_in g_maskHost{};
-bool g_maskHostKnown = false;
+std::atomic<bool> g_maskHostKnown{ false };
 std::atomic<bool> g_maskOnline{ false };
 std::atomic<uint32_t> g_maskAppId{ 0 };
+std::atomic<uint32_t> g_maskFailedAppId{ 0 };  // mask start failed for this AppID (usually no license)
+std::atomic<uint32_t> g_runningMaskAppId{ 0 }; // AppID the live mask helper actually runs as
+std::atomic<uint32_t> g_authTicketFailedAppId{ 0 }; // genuine ticket request timed out for this AppID
+std::mutex g_maskIpcMu;                        // guards g_maskIpc + g_maskHost against game-thread sends
 std::mutex g_statMu;
 std::vector<std::vector<uint8_t>> g_statQueue;
 std::atomic<int> g_step{ 0 };                      // proto::Step while Starting
@@ -81,11 +86,13 @@ struct AuthWaiter {
     bool done = false;
     int32_t eResult = 0;
     uint32_t hostHandle = 0;
+    bool viaMask = false;
     std::vector<uint8_t> ticket;
 };
 std::mutex g_authMu;
 std::condition_variable g_authCv;
 std::unordered_map<uint32_t, AuthWaiter> g_authWaiters;
+constexpr uint32_t kMaskHandleBit = 0x80000000u;  // encodes the issuing helper in the returned handle
 std::atomic<uint32_t> g_nextAuthReqId{ 1 };
 
 struct LobbyWaiter {
@@ -207,6 +214,54 @@ uint32_t EosVirtualIpLocked(uint64_t peerId) {
 void ToHost(const proto::Writer& w) {
     if (g_hostKnown && w.b.size() <= proto::kMaxDatagram)
         sendto(g_ipc, (const char*)w.b.data(), (int)w.b.size(), 0, (const sockaddr*)&g_host, sizeof(g_host));
+}
+
+void ToMaskHost(const proto::Writer& w) {
+    std::lock_guard<std::mutex> lock(g_maskIpcMu);
+    if (g_maskHostKnown && g_maskIpc != INVALID_SOCKET && w.b.size() <= proto::kMaxDatagram)
+        sendto(g_maskIpc, (const char*)w.b.data(), (int)w.b.size(), 0,
+               (const sockaddr*)&g_maskHost, sizeof(g_maskHost));
+}
+
+void OnAuthTicketData(proto::Reader& r, bool viaMask) {
+    const uint32_t reqId = r.Get<uint32_t>();
+    const uint32_t hostHandle = r.Get<uint32_t>();
+    const int32_t eResult = r.Get<int32_t>();
+    const uint32_t len = r.Get<uint32_t>();
+    if (!r.ok || r.Left() < len) return;
+    std::vector<uint8_t> bytes;
+    if (len) bytes.assign(r.p, r.p + len);
+    {
+        std::lock_guard<std::mutex> lock(g_authMu);
+        auto it = g_authWaiters.find(reqId);
+        if (it != g_authWaiters.end()) {
+            it->second.eResult = eResult;
+            it->second.hostHandle = hostHandle;
+            it->second.viaMask = viaMask;
+            it->second.ticket = std::move(bytes);
+            it->second.done = true;
+        }
+    }
+    g_authCv.notify_all();
+}
+
+void OnEncryptedTicketData(proto::Reader& r) {
+    const uint32_t reqId = r.Get<uint32_t>();
+    const int32_t eResult = r.Get<int32_t>();
+    const uint32_t len = r.Get<uint32_t>();
+    if (!r.ok || r.Left() < len) return;
+    std::vector<uint8_t> bytes;
+    if (len) bytes.assign(r.p, r.p + len);
+    {
+        std::lock_guard<std::mutex> lock(g_authMu);
+        auto it = g_authWaiters.find(reqId);
+        if (it != g_authWaiters.end()) {
+            it->second.eResult = eResult;
+            it->second.ticket = std::move(bytes);
+            it->second.done = true;
+        }
+    }
+    g_authCv.notify_all();
 }
 
 void PublishPresence() {
@@ -608,46 +663,8 @@ void HandleHost(const uint8_t* buf, size_t n, const std::string& token, const so
         g_appLicCv.notify_all();
         break;
     }
-    case proto::kAuthTicketData: {
-        const uint32_t reqId = r.Get<uint32_t>();
-        const uint32_t hostHandle = r.Get<uint32_t>();
-        const int32_t eResult = r.Get<int32_t>();
-        const uint32_t len = r.Get<uint32_t>();
-        if (!r.ok || r.Left() < len) break;
-        std::vector<uint8_t> bytes;
-        if (len) bytes.assign(r.p, r.p + len);
-        {
-            std::lock_guard<std::mutex> lock(g_authMu);
-            auto it = g_authWaiters.find(reqId);
-            if (it != g_authWaiters.end()) {
-                it->second.eResult = eResult;
-                it->second.hostHandle = hostHandle;
-                it->second.ticket = std::move(bytes);
-                it->second.done = true;
-            }
-        }
-        g_authCv.notify_all();
-        break;
-    }
-    case proto::kEncryptedAppTicketData: {
-        const uint32_t reqId = r.Get<uint32_t>();
-        const int32_t eResult = r.Get<int32_t>();
-        const uint32_t len = r.Get<uint32_t>();
-        if (!r.ok || r.Left() < len) break;
-        std::vector<uint8_t> bytes;
-        if (len) bytes.assign(r.p, r.p + len);
-        {
-            std::lock_guard<std::mutex> lock(g_authMu);
-            auto it = g_authWaiters.find(reqId);
-            if (it != g_authWaiters.end()) {
-                it->second.eResult = eResult;
-                it->second.ticket = std::move(bytes);
-                it->second.done = true;
-            }
-        }
-        g_authCv.notify_all();
-        break;
-    }
+    case proto::kAuthTicketData: OnAuthTicketData(r, false); break;
+    case proto::kEncryptedAppTicketData: OnEncryptedTicketData(r); break;
     case proto::kLobbySnapshot: {
         const uint32_t reqId = r.Get<uint32_t>();
         OfficialLobbySnapshot snap;
@@ -783,6 +800,7 @@ void HandleMaskHost(const uint8_t* buf, size_t n, const std::string& token, cons
     proto::Reader r(buf + 1, n - 1);
     if (buf[0] == proto::kHello) {
         if (!g_maskHostKnown && n - 1 == token.size() && memcmp(buf + 1, token.data(), token.size()) == 0) {
+            std::lock_guard<std::mutex> lock(g_maskIpcMu);
             g_maskHost = from;
             g_maskHostKnown = true;
         }
@@ -801,6 +819,7 @@ void HandleMaskHost(const uint8_t* buf, size_t n, const std::string& token, cons
             }
         } else if (step == proto::kFailed) {
             g_maskOnline = false;
+            g_maskFailedAppId = maskApp;
             maskFailed = true;
             ReFixLog("[SteamLink] Mask helper (AppID %u) failed: %s", maskApp, err.c_str());
         }
@@ -811,27 +830,36 @@ void HandleMaskHost(const uint8_t* buf, size_t n, const std::string& token, cons
         if (r.ok) ReFixLog("[SteamMask] %s", line.c_str());
         break;
     }
+    case proto::kAuthTicketData: OnAuthTicketData(r, true); break;
+    case proto::kEncryptedAppTicketData: OnEncryptedTicketData(r); break;
     default: break;
     }
 }
 
 void StopMaskHelper(HANDLE& maskProc) {
     g_maskOnline = false;
+    g_runningMaskAppId = 0;
     if (maskProc) {
-        if (g_maskHostKnown && g_maskIpc != INVALID_SOCKET) {
-            const uint8_t q = proto::kQuit;
-            sendto(g_maskIpc, (const char*)&q, 1, 0, (const sockaddr*)&g_maskHost, sizeof(g_maskHost));
+        {
+            std::lock_guard<std::mutex> lock(g_maskIpcMu);
+            if (g_maskHostKnown && g_maskIpc != INVALID_SOCKET) {
+                const uint8_t q = proto::kQuit;
+                sendto(g_maskIpc, (const char*)&q, 1, 0, (const sockaddr*)&g_maskHost, sizeof(g_maskHost));
+            }
         }
         if (WaitForSingleObject(maskProc, 2000) != WAIT_OBJECT_0) TerminateProcess(maskProc, 0);
         CloseHandle(maskProc);
         maskProc = nullptr;
     }
-    if (g_maskIpc != INVALID_SOCKET) {
-        if (auto cb = g_sockCb.load()) cb((uintptr_t)g_maskIpc, false);
-        closesocket(g_maskIpc);
-        g_maskIpc = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> lock(g_maskIpcMu);
+        if (g_maskIpc != INVALID_SOCKET) {
+            if (auto cb = g_sockCb.load()) cb((uintptr_t)g_maskIpc, false);
+            closesocket(g_maskIpc);
+            g_maskIpc = INVALID_SOCKET;
+        }
+        g_maskHostKnown = false;
     }
-    g_maskHostKnown = false;
 }
 
 void FlushStatQueue(uint32_t runningMaskApp) {
@@ -849,7 +877,9 @@ void FlushStatQueue(uint32_t runningMaskApp) {
     for (const auto& pkt : batch) {
         if (pkt.empty() || pkt.size() > proto::kMaxDatagram) continue;
         if (useMask) {
-            sendto(g_maskIpc, (const char*)pkt.data(), (int)pkt.size(), 0, (const sockaddr*)&g_maskHost, sizeof(g_maskHost));
+            std::lock_guard<std::mutex> lock(g_maskIpcMu);
+            if (g_maskHostKnown && g_maskIpc != INVALID_SOCKET)
+                sendto(g_maskIpc, (const char*)pkt.data(), (int)pkt.size(), 0, (const sockaddr*)&g_maskHost, sizeof(g_maskHost));
         } else {
             sendto(g_ipc, (const char*)pkt.data(), (int)pkt.size(), 0, (const sockaddr*)&g_host, sizeof(g_host));
         }
@@ -892,7 +922,10 @@ void LinkThread() {
             const uint32_t bridgeNow = g_bridgeAppId.load() ? g_bridgeAppId.load() : 480;
             const uint32_t rawMask = g_maskAppId.load();
             const uint32_t desiredMask = (g_state == State::Online && bridgeNow == 480 && rawMask != 0 && rawMask != 480) ? rawMask : 0;
-            if (desiredMask != failedMaskApp) failedMaskApp = 0;
+            if (desiredMask != failedMaskApp) {
+                failedMaskApp = 0;
+                if (g_maskFailedAppId.load() != desiredMask) g_maskFailedAppId = 0;
+            }
             const uint32_t effectiveMask = (desiredMask == failedMaskApp) ? 0 : desiredMask;
 
             if (effectiveMask != runningMaskApp) {
@@ -907,6 +940,7 @@ void LinkThread() {
                         g_activeMaskProc.store(maskProc, std::memory_order_release);
                         if (maskProc) {
                             runningMaskApp = effectiveMask;
+                            g_runningMaskAppId = effectiveMask;
                         } else {
                             StopMaskHelper(maskProc);
                             failedMaskApp = effectiveMask;
@@ -940,8 +974,10 @@ void LinkThread() {
             }
             if (maskProc && (maskFailed || WaitForSingleObject(maskProc, 0) != WAIT_TIMEOUT)) {
                 failedMaskApp = runningMaskApp;
+                g_maskFailedAppId = runningMaskApp;
                 StopMaskHelper(maskProc);
                 runningMaskApp = 0;
+                g_runningMaskAppId = 0;
             }
             FlushStatQueue(runningMaskApp);
             PumpBridges();
@@ -1593,24 +1629,71 @@ uint64_t SteamIdOf(uint32_t virtIp) {
     return 0;
 }
 
-bool RequestRealAuthTicket(bool webApi, const char* identity, std::vector<uint8_t>& outTicket, uint32_t& outHostHandle) {
-    outTicket.clear();
-    outHostHandle = 0;
-    // If steamlink is still starting right at boot, wait briefly for Online state.
+namespace {
+
+// Waits for the primary helper, then decides which helper can issue a genuine
+// ticket for gameAppId, starting the mask helper as the game when needed.
+AuthTicketSource ResolveAuthTicketSource(uint32_t gameAppId) {
     const ULONGLONG startWait = GetTickCount64();
     while (g_state == State::Starting && GetTickCount64() - startWait < 3500) {
         Sleep(20);
     }
-    if (g_state != State::Online || !g_hostKnown) return false;
+    if (g_state != State::Online || !g_hostKnown) return AuthTicketSource::None;
+    if (g_authTicketFailedAppId.load() == gameAppId) return AuthTicketSource::None;
+    const uint32_t bridge = g_bridgeAppId.load() ? g_bridgeAppId.load() : 480;
+    AuthTicketSource src = DecideAuthTicketSource(gameAppId, bridge, g_maskAppId.load(),
+                                                  g_runningMaskAppId.load(), g_maskOnline.load(),
+                                                  g_maskFailedAppId.load(),
+                                                  refix::overlay::settings::IsOfficialServersAllowedForInstance());
+    if (src != AuthTicketSource::ClaimMask) return src;
+    uint32_t expectedMask = 0;
+    if (g_maskAppId.compare_exchange_strong(expectedMask, gameAppId)) {
+        ReFixLog("[SteamLink] Game asked for a Steam auth ticket; starting mask helper as AppID %u "
+                 "so the ticket is genuine (official backend validation). Steam will show the "
+                 "game as running while the helper is up", gameAppId);
+    } else if (expectedMask != gameAppId) {
+        return AuthTicketSource::None;  // player picked a mask in the meantime; respect it
+    }
+    const ULONGLONG claimStart = GetTickCount64();
+    while (GetTickCount64() - claimStart < 9000) {
+        if (g_state != State::Online) return AuthTicketSource::None;
+        if (g_maskOnline.load() && g_runningMaskAppId.load() == gameAppId && g_maskHostKnown)
+            return AuthTicketSource::Mask;
+        if (g_maskAppId.load() != gameAppId) return AuthTicketSource::None;
+        if (g_maskFailedAppId.load() == gameAppId) {
+            ReFixLog("[SteamLink] No genuine ticket for AppID %u (mask helper rejected by Steam, "
+                     "usually no license on the active account); using the emulated ticket", gameAppId);
+            return AuthTicketSource::None;
+        }
+        Sleep(25);
+    }
+    ReFixLog("[SteamLink] Mask helper for AppID %u did not come online in time; using the emulated ticket",
+             gameAppId);
+    return AuthTicketSource::None;
+}
+
+void SendToSource(AuthTicketSource src, const proto::Writer& w) {
+    if (src == AuthTicketSource::Mask) ToMaskHost(w);
+    else ToHost(w);
+}
+
+}  // namespace
+
+bool RequestRealAuthTicketForApp(uint32_t gameAppId, bool webApi, const char* identity,
+                                 std::vector<uint8_t>& outTicket, uint32_t& outHostHandle) {
+    outTicket.clear();
+    outHostHandle = 0;
+    const AuthTicketSource src = ResolveAuthTicketSource(gameAppId);
+    if (src == AuthTicketSource::None) return false;
     const uint32_t reqId = g_nextAuthReqId.fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(g_authMu);
         g_authWaiters[reqId] = AuthWaiter{};
     }
-    ToHost(proto::Writer(proto::kRequestAuthTicket)
-               .Put<uint32_t>(reqId)
-               .Put<uint8_t>(webApi ? 1 : 0)
-               .Str(identity ? identity : ""));
+    SendToSource(src, proto::Writer(proto::kRequestAuthTicket)
+                          .Put<uint32_t>(reqId)
+                          .Put<uint8_t>(webApi ? 1 : 0)
+                          .Str(identity ? identity : ""));
     bool ok = false;
     {
         std::unique_lock<std::mutex> lock(g_authMu);
@@ -1622,8 +1705,10 @@ bool RequestRealAuthTicket(bool webApi, const char* identity, std::vector<uint8_
         if (it != g_authWaiters.end()) {
             if (it->second.done && it->second.eResult == 1 && !it->second.ticket.empty()) {
                 outTicket = std::move(it->second.ticket);
-                outHostHandle = it->second.hostHandle;
+                outHostHandle = it->second.hostHandle | (it->second.viaMask ? kMaskHandleBit : 0);
                 ok = true;
+            } else if (!it->second.done && src == AuthTicketSource::Mask) {
+                g_authTicketFailedAppId = gameAppId;  // do not stall every retry on a dead helper
             }
             g_authWaiters.erase(it);
         }
@@ -1631,21 +1716,24 @@ bool RequestRealAuthTicket(bool webApi, const char* identity, std::vector<uint8_
     return ok;
 }
 
-void CancelRealAuthTicket(uint32_t hostHandle) {
-    if (hostHandle && g_state == State::Online && g_hostKnown) {
-        ToHost(proto::Writer(proto::kCancelAuthTicket).Put<uint32_t>(hostHandle));
-    }
+bool RequestRealAuthTicket(bool webApi, const char* identity, std::vector<uint8_t>& outTicket, uint32_t& outHostHandle) {
+    return RequestRealAuthTicketForApp(BridgeAppId(), webApi, identity, outTicket, outHostHandle);
 }
 
-bool RequestRealEncryptedAppTicket(const void* dataToInclude, int cbDataToInclude,
-                                   std::vector<uint8_t>& outTicket, int32_t& outResult) {
+void CancelRealAuthTicket(uint32_t hostHandle) {
+    if (!hostHandle || g_state != State::Online) return;
+    const bool viaMask = (hostHandle & kMaskHandleBit) != 0;
+    const proto::Writer w = proto::Writer(proto::kCancelAuthTicket).Put<uint32_t>(hostHandle & ~kMaskHandleBit);
+    if (viaMask) ToMaskHost(w);
+    else if (g_hostKnown) ToHost(w);
+}
+
+bool RequestRealEncryptedAppTicketForApp(uint32_t gameAppId, const void* dataToInclude, int cbDataToInclude,
+                                         std::vector<uint8_t>& outTicket, int32_t& outResult) {
     outTicket.clear();
     outResult = 2;
-    const ULONGLONG startWait = GetTickCount64();
-    while (g_state == State::Starting && GetTickCount64() - startWait < 3500) {
-        Sleep(20);
-    }
-    if (g_state != State::Online || !g_hostKnown) return false;
+    const AuthTicketSource src = ResolveAuthTicketSource(gameAppId);
+    if (src == AuthTicketSource::None) return false;
     const uint32_t len = (dataToInclude && cbDataToInclude > 0) ? (uint32_t)(std::min)(cbDataToInclude, 4096) : 0;
     const uint32_t reqId = g_nextAuthReqId.fetch_add(1);
     {
@@ -1655,7 +1743,7 @@ bool RequestRealEncryptedAppTicket(const void* dataToInclude, int cbDataToInclud
     proto::Writer w(proto::kRequestEncryptedAppTicket);
     w.Put<uint32_t>(reqId).Put<uint32_t>(len);
     if (len > 0) w.Raw(dataToInclude, len);
-    ToHost(w);
+    SendToSource(src, w);
     bool ok = false;
     {
         std::unique_lock<std::mutex> lock(g_authMu);
@@ -1676,6 +1764,11 @@ bool RequestRealEncryptedAppTicket(const void* dataToInclude, int cbDataToInclud
         }
     }
     return ok;
+}
+
+bool RequestRealEncryptedAppTicket(const void* dataToInclude, int cbDataToInclude,
+                                   std::vector<uint8_t>& outTicket, int32_t& outResult) {
+    return RequestRealEncryptedAppTicketForApp(BridgeAppId(), dataToInclude, cbDataToInclude, outTicket, outResult);
 }
 
 void SetOfficialLobbyCallbacks(LobbyUpdateCb onSnap, LobbyDataChangedCb onData, LobbyChatChangedCb onChat) {
