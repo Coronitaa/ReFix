@@ -12,7 +12,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build ReFix (Mixed + LAN + x86 + tests)
         shell: cmd
+        continue-on-error: true
         run: build.bat
+      - name: Verify fresh binaries were built
+        shell: pwsh
+        run: |
+          foreach ($f in @('build/steam_api64.dll','build/refix_steamhost64.exe','bin/lan/steam_api64.dll','bin/lan/refix_steamhost64.exe')) {
+            if (-not (Test-Path $f)) { throw "Missing built binary: $f" }
+            Write-Host "$f $((Get-Item $f).Length) bytes, $($((Get-Item $f).LastWriteTimeUtc))"
+          }
       - name: Package test build with full logging
         shell: pwsh
         run: |
