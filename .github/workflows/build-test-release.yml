@@ -1,0 +1,49 @@
+name: Build test release (issue 78)
+on:
+  push:
+    branches: [fix/issue-78-genuine-auth-ticket]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ReFix (Mixed + LAN + x86 + tests)
+        shell: cmd
+        run: build.bat
+      - name: Package test build with full logging
+        shell: pwsh
+        run: |
+          $stage = "stage/ReFix_v2.8.1-test-issue78"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item AutoDeploy.bat, AutoDeploy.sh, Uninstall_ReFix.bat, Uninstall_ReFix.sh, ReFix.ini $stage
+          Copy-Item bin "$stage/bin" -Recurse
+          Get-ChildItem "$stage/bin" -Recurse -Include test_*.exe, *.pdb, *.map | Remove-Item -Force
+          foreach ($ini in @("$stage/ReFix.ini", "$stage/bin/ReFix.ini")) {
+            if (Test-Path $ini) {
+              $c = Get-Content $ini -Raw
+              $c = $c -replace '(?m)^EnableLog\s*=.*$', 'EnableLog = true'
+              $c = $c -replace '(?m)^VerboseArbitrationLog\s*=.*$', 'VerboseArbitrationLog = true'
+              $c = $c -replace '(?m)^ForwardGameLog\s*=.*$', 'ForwardGameLog = true'
+              if ($c -notmatch '(?m)^EnableLog\s*=') { $c += "`n[Debug]`nEnableLog = true`nGCTrace = 1`n" }
+              Set-Content $ini $c -NoNewline
+            }
+          }
+          Compress-Archive -Path "$stage/*" -DestinationPath ReFix_v2.8.1-test-issue78.zip
+          Get-FileHash ReFix_v2.8.1-test-issue78.zip -Algorithm SHA256 | Format-List
+      - name: Publish prerelease with asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Test build for issue #78 (DungeonBox Steam ticket rejected). Not a stable release.
+
+          - Genuine Steam WebAPI/encrypted auth ticket in Mixed mode via an on-demand mask helper under the game's AppID, with emulated fallback.
+          - GetAppID returns the AppID the game declares.
+          - Full logging is enabled in the packaged ReFix.ini; please attach ReFix.log after testing.
+          "@
+          gh release delete v2.8.1-test-issue78 --yes --cleanup-tag 2>$null
+          gh release create v2.8.1-test-issue78 ReFix_v2.8.1-test-issue78.zip --prerelease --target $env:GITHUB_SHA --title "ReFix v2.8.1 test build (issue #78)" --notes $notes
