@@ -199,6 +199,7 @@ static void ApplyMonoConfigOverrides(const std::unordered_map<std::string, void*
     char buf[1024] = {0};
     GetPrivateProfileStringA("Mono", "ForceBoolGetter", "", buf, sizeof(buf), iniPath.c_str());
     std::string spec(buf);
+    ReFixLog("[ReFixMono] Mono overrides ini: %s ForceBoolGetter='%s'", iniPath.c_str(), spec.c_str());
     if (!spec.empty()) {
         auto parts = SplitMonoSpec(spec, '|');
         if (parts.size() == 4) {

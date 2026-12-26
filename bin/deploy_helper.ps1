@@ -443,6 +443,28 @@ function Generate-UNAE-ReFixIni {
     if ($eosTunnelLines.Count -gt 0) {
         $eosTunnelSection = "`r`n[EosTunnel]`r`n" + ($eosTunnelLines -join "`r`n") + "`r`n"
     }
+    # Preserve [Mono] overrides (ForceBoolGetter/ResetStaticFields) from the
+    # existing game ini, or seed them from the package ini on first deploy,
+    # so a redeploy does not silently drop them.
+    $monoLines = @()
+    foreach ($mk in @("ForceBoolGetter", "ResetStaticFields")) {
+        $mv = & $Pick "Mono" $mk ""
+        if ($mv -eq "" -and $BinDir) {
+            $pkgIni = Join-Path $BinDir "ReFix.ini"
+            if (Test-Path $pkgIni) {
+                $inMono = $false
+                foreach ($pl in (Get-Content $pkgIni -ErrorAction SilentlyContinue)) {
+                    if ($pl -match "^\[(.*)\]") { $inMono = ($Matches[1].Trim() -eq "Mono"); continue }
+                    if ($inMono -and $pl -match "^\s*$mk\s*=\s*(.+)$") { $mv = $Matches[1].Trim(); break }
+                }
+            }
+        }
+        if ($mv -ne "") { $monoLines += "$mk = $mv" }
+    }
+    $monoSection = ""
+    if ($monoLines.Count -gt 0) {
+        $monoSection = "`r`n[Mono]`r`n" + ($monoLines -join "`r`n") + "`r`n"
+    }
     # ReFix decides the Photon backend: a detected Photon stack (PUN2/Realtime/Voice/Fusion) in a
     # no-third-party mode uses the local emulator (ReFixCloud over Steam P2P); otherwise real Photon.
     $photonDefault = if ($P.UsesPhoton -and ($P.OnlineMode -in @("valve","goldberg","offline","lan","mixed"))) { "ReFixCloud" } else { "OfficialPhoton" }
@@ -741,7 +763,7 @@ LocalSave = saves
 Mode = $eosMode
 DeviceIdAuth = $eosAuth
 UnlockDLCs = $bypassVal$eosExtraLines
-$msStoreSection$eosTunnelSection
+$msStoreSection$eosTunnelSection$monoSection
 [Mods]
 Enabled = $modsEnabled
 DevMode = $modsDevMode
