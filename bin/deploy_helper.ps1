@@ -447,7 +447,7 @@ function Generate-UNAE-ReFixIni {
     # existing game ini, or seed them from the package ini on first deploy,
     # so a redeploy does not silently drop them.
     $monoLines = @()
-    foreach ($mk in @("ForceBoolGetter", "ResetStaticFields")) {
+    foreach ($mk in @("ForceBoolGetter", "ForceStringMethod", "ResetStaticFields")) {
         $mv = & $Pick "Mono" $mk ""
         if ($mv -eq "" -and $BinDir) {
             $pkgIni = Join-Path $BinDir "ReFix.ini"

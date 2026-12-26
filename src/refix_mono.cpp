@@ -161,6 +161,11 @@ static const CatalogDef kCatalogDefs[] = {
 //            [Mono] ResetStaticFields = Assembly|Namespace.Class|field;Assembly|Namespace.Class|field
 static bool g_forcedBoolValue = true;
 static bool __cdecl Hook_ForcedBoolGetter() { return g_forcedBoolValue; }
+static std::string g_forcedStringValue;
+static void* __cdecl Hook_ForcedStringMethod(void*, void*) {
+    void* domain = g_pfn_domain_get ? g_pfn_domain_get() : nullptr;
+    return (domain && g_pfn_string_new) ? g_pfn_string_new(domain, g_forcedStringValue.c_str()) : nullptr;
+}
 
 static std::vector<std::string> SplitMonoSpec(const std::string& spec, char sep) {
     std::vector<std::string> parts;
@@ -219,6 +224,34 @@ static void ApplyMonoConfigOverrides(const std::unordered_map<std::string, void*
                 }
             } else {
                 ReFixLog("[ReFixMono] ForceBoolGetter: %s in %s not found (assembly loaded?)", parts[1].c_str(), parts[0].c_str());
+            }
+        }
+    }
+
+    char bufStr[1024] = {0};
+    GetPrivateProfileStringA("Mono", "ForceStringMethod", "", bufStr, sizeof(bufStr), iniPath.c_str());
+    std::string specStr(bufStr);
+    if (!specStr.empty()) {
+        auto parts = SplitMonoSpec(specStr, '|');
+        if (parts.size() == 4) {
+            void* klass = FindMonoClass(images, parts[0], parts[1]);
+            void* method = nullptr;
+            if (klass && g_pfn_class_get_method_from_name) {
+                for (int argc = 0; argc <= 2 && !method; ++argc)
+                    method = g_pfn_class_get_method_from_name(klass, parts[2].c_str(), argc);
+            }
+            void* native = (method && g_pfn_compile_method) ? g_pfn_compile_method(method) : nullptr;
+            if (native) {
+                g_forcedStringValue = parts[3];
+                MH_Initialize();
+                void* orig = nullptr;
+                if (MH_CreateHook(native, (void*)&Hook_ForcedStringMethod, &orig) == MH_OK && MH_EnableHook(native) == MH_OK) {
+                    ReFixLog("[ReFixMono] ForceStringMethod: %s.%s -> '%s'", parts[1].c_str(), parts[2].c_str(), parts[3].c_str());
+                } else {
+                    ReFixLog("[ReFixMono] ForceStringMethod: hook failed for %s.%s", parts[1].c_str(), parts[2].c_str());
+                }
+            } else {
+                ReFixLog("[ReFixMono] ForceStringMethod: %s in %s not found", parts[1].c_str(), parts[0].c_str());
             }
         }
     }
